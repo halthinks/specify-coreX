@@ -298,7 +298,8 @@ Unanswered lengths and locations appear in `questions --open`, MCP, and the save
 list of requirements still open. CLI `write` saves the approved edits while leaving other gaps open.
 
 Plane lengths use `length:planes:<side>-<side>` with their two face groups in canonical
-order. Unowned hole locations use `location:holes:<reference>-<located>`, with a planner
+order, and an axis suffix where the same two curved faces give the part more than one overall size
+([ids.md](ids.md)). Unowned hole locations use `location:holes:<reference>-<located>`, with a planner
 axis suffix for offsets between hole axes. Each face group lists its sorted face numbers
 separated by dots. These IDs identify measurements within one geometry revision.
 

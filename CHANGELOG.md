@@ -15,6 +15,12 @@ All notable changes to specify-pmi (formerly specify-core and specify-core-rust)
 
 ### Fixed
 
+- **Two overall sizes between the same two round faces each have an id of their own (#477).** On two
+  overlapping discs, 52 mm along x and 54 mm along y, both sizes had the id `length:planes:0-6`.
+  Neither suggested value could be saved, a tolerance of your own (`±0.05`) was written on one size
+  while the other was no longer asked, and "none" turned down both. They are `length:planes:0-6-0`
+  and `length:planes:0-6-1` now. Every id that named one size stays as it was. A saved answer under the old id goes to the
+  size whose length it names; if it names none, it is reported and both sizes are asked again.
 - **A part keeps its feature table when a flat face has no area.** quiddity 0.7.4 gives none where
   the face's holes overlap. No datum is proposed on such a face; one the file already has there stays,
   and you can put one there yourself.

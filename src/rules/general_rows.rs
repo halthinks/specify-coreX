@@ -215,10 +215,14 @@ fn identity(row: &Dimension, from: &BTreeSet<i64>, to: &BTreeSet<i64>) -> Option
     } else {
         "length:planes"
     };
-    // Distinct offsets can share the same pair of hole axes, but a plane fixes the axis.
+    // Distinct offsets can share the same pair of hole axes, but a plane fixes the axis. Two
+    // curved ends can bound the part along more than one axis (#477): only those sizes carry it.
     let axis = row.get("planner").and_then(|p| {
+        if !hole {
+            return p["shared_ends"]["axis"].as_u64();
+        }
         let location = &p["required"]["kind"]["location"];
-        (hole && location["from"]["plane"] == false)
+        (location["from"]["plane"] == false)
             .then(|| {
                 // quiddity 0.7 states a direction; a principal one keeps its axis's id.
                 location["axis"].as_u64().or_else(|| {
@@ -261,6 +265,39 @@ pub(crate) fn plane_length_id(from: &[usize], to: &[usize]) -> String {
         &to.iter().collect(),
         None,
     )
+}
+
+/// The id of the size along `axis` between two curved ends that bound the part along more than
+/// one axis (#477).
+pub(crate) fn shared_length_id(a: &BTreeSet<usize>, b: &BTreeSet<usize>, axis: usize) -> String {
+    row_id("length:planes", a, b, Some(axis as u64))
+}
+
+/// A length's id without the axis of a size on shared curved ends: `length:planes:0-6` for
+/// `length:planes:0-6-1`. Any other id is as given.
+pub(crate) fn without_axis(id: &str) -> &str {
+    match id.rsplit_once('-') {
+        Some((sides, _)) if is_shared_length(id) => sides,
+        _ => id,
+    }
+}
+
+/// Whether `id` is a size on shared curved ends (#477): a length with an axis.
+pub(crate) fn is_shared_length(id: &str) -> bool {
+    shared_axis(id).is_some()
+}
+
+/// The axis of a size on shared curved ends, of the part's frame.
+pub(crate) fn shared_axis(id: &str) -> Option<usize> {
+    let measured = measured(id).filter(|m| !m.hole)?;
+    usize::try_from(measured.axis?).ok()
+}
+
+/// The faces on both sides of measurement `id`.
+pub(crate) fn faces_between(id: &str) -> BTreeSet<usize> {
+    let sides = measured(id).map(|m| m.from.into_iter().chain(m.to));
+    let faces = sides.into_iter().flatten();
+    faces.filter_map(|f| usize::try_from(f).ok()).collect()
 }
 
 /// Rebind both supports of a measurement to a new revision, keeping its direction.
@@ -535,6 +572,65 @@ fn stated_measurement<'c>(ctx: &'c Ctx<'_>, old: &Measured) -> Option<(&'c str, 
         })
 }
 
+/// The sizes `old` can have meant: an id saved before #477 for two curved ends that bound the
+/// part along more than one axis. Each size's id and its length; empty for any other id.
+fn shared_sizes<'a>(
+    old: &Measured,
+    rows: impl IntoIterator<Item = &'a Dimension>,
+) -> Vec<(String, f64)> {
+    if old.hole || old.axis.is_some() {
+        return Vec::new();
+    }
+    rows.into_iter()
+        .find_map(|row| {
+            let shared: crate::dimensioning::SharedEnds =
+                serde_json::from_value(row.get("planner")?.get("shared_ends")?.clone()).ok()?;
+            let from: BTreeSet<_> = face_ids(row, "reference").collect();
+            let to: BTreeSet<_> = face_ids(row, "faces").collect();
+            let same = (from == old.from && to == old.to) || (from == old.to && to == old.from);
+            same.then(|| {
+                shared
+                    .lengths
+                    .iter()
+                    .map(|&(axis, length)| {
+                        let id = row_id("length:planes", &from, &to, Some(axis as u64));
+                        (id, length)
+                    })
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
+/// Which of `sizes` the saved `value` was given for: the one whose nominal it names. A "none"
+/// or a bare tolerance names none, and a nominal two sizes have does not say which: `Err` says
+/// what to answer instead.
+fn shared_size_meant<'a>(
+    sizes: &'a [(String, f64)],
+    value: Option<&Value>,
+) -> Result<&'a str, String> {
+    let given = value
+        .and_then(measure_text)
+        .and_then(|text| text.split_whitespace().next());
+    let meant: Vec<&str> = sizes
+        .iter()
+        .filter(|(_, length)| given == Some(nominal_text(*length).as_str()))
+        .map(|(id, _)| id.as_str())
+        .collect();
+    if let [one] = meant[..] {
+        return Ok(one);
+    }
+    let rows: Vec<String> = sizes
+        .iter()
+        .map(|(id, length)| format!("{id} ({})", nominal_text(*length)))
+        .collect();
+    Err(format!(
+        "is not asked: the same two faces bound the part along more than one axis, each size \
+         has its own row now ({}), and the answer does not say which it was for; answer each row",
+        rows.join(", ")
+    ))
+}
+
 /// Saved answers to general rows the plan no longer has, because the reference they were
 /// measured from moved (a datum given to another face, a reference plane grown by a coplanar
 /// face): each follows the one offered row that measures the same thing from the new
@@ -546,6 +642,7 @@ pub(super) fn follow(
     offered: &mut [Suggestion],
     answers: &Map<String, Value>,
 ) -> Vec<(String, String)> {
+    let rows = planned;
     let planned: BTreeSet<String> = planned.iter().filter_map(measurement_id).collect();
     let stated = ctx.table_stated();
     let saved: Vec<(&String, Measured)> = answers
@@ -572,6 +669,24 @@ pub(super) fn follow(
     let mut unfollowed = Vec::new();
     let mut follows = Vec::new();
     for ((id, old), found) in saved.iter().zip(&candidates) {
+        let sizes = shared_sizes(old, rows.iter().chain(offered.iter().map(|s| &s.dimension)));
+        if !sizes.is_empty() {
+            let why = match shared_size_meant(&sizes, answers.get(*id)) {
+                Ok(row) if answers.contains_key(row) => {
+                    format!("is not asked: {row} now measures it, with its own answer")
+                }
+                Ok(row) => match offered.iter().position(|s| s.question.id == row) {
+                    Some(i) => {
+                        follows.push((i, (*id).clone()));
+                        continue;
+                    }
+                    None => format!("is not asked: {row} now measures it, and is not open"),
+                },
+                Err(why) => why,
+            };
+            unfollowed.push(((*id).clone(), why));
+            continue;
+        }
         let ids = |rows: &[usize]| {
             rows.iter()
                 .map(|&i| offered[i].question.id.as_str())

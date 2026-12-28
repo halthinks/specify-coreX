@@ -92,7 +92,7 @@ with quiddity#627.
 
 | Form | Measurement |
 |---|---|
-| `length:planes:<side>-<side>` | Plane-to-plane length, including step levels along any part axis. The two sides are sorted. |
+| `length:planes:<side>-<side>` | Plane-to-plane length, including step levels along any part axis. The two sides are sorted. Overall sizes that share both sides also end in `-<axis>` (below). |
 | `location:holes:<reference>-<located>` | Hole location. The second group is the located side. |
 
 <!-- ids:end -->
@@ -121,6 +121,21 @@ feature recognition, and can grow with it.
 Each measurement side is a sorted, dot-separated face group. Between two hole axes, the
 location id also ends in `-<axis>` (`0` for x, `1` for y, `2` for z). These ids use the same
 revision-local face numbers as feature ids.
+
+A length id ends in `-<axis>` in one case only: its two sides are curved faces that bound the
+part along more than one of its axes, so the faces alone do not say which size is meant. Two
+overlapping discs, 52 mm along x and 54 mm along y, have `length:planes:0-6-0` and
+`length:planes:0-6-1`. The axes are those of the part's own frame, which can lie another way
+round in another export of the part. So a saved "none" for one of these sizes keeps its length
+beside it (`lengths` in the stored answers): where the length no longer matches, the answer is
+reported and the size asked again. `carry` takes a requirement or a "none" over only where the size
+is the same in both revisions and the other one differs from it in both; otherwise it lists it as
+not carried.
+
+Specify up to 0.5.1 gave both sizes the id `length:planes:0-6`. An answer saved in a file under
+that id is taken by the size whose length it names; one that does not say which ("none", or two
+equal sizes) is reported, and both sizes are asked again. An edit list with the old id is refused
+and told the two new ones.
 
 ## An item of the file's other PMI has an id from its STEP entity
 

@@ -304,6 +304,34 @@ pub fn datum_candidates(
     serde_json::to_value(quiddity::datums::candidates(&loaded.part, recognition))
 }
 
+/// Each length the file states between two curved ends that several sizes share (#477), where
+/// it does not say which one it is: its value is no size's, or two sizes have it.
+fn neither_shared_size(table: &crate::feature_table::FeatureTable) -> Vec<String> {
+    use crate::rules::general_rows::{faces_between, is_shared_length};
+    let shared = || table.rows.iter().filter(|r| is_shared_length(&r.id));
+    let lengths = table
+        .file_pmi
+        .iter()
+        .filter(|r| r.r#type == "Location_LinearDistance");
+    lengths
+        .filter_map(|req| {
+            let faces = req.faces.iter().copied().collect();
+            let ids: Vec<&str> = shared()
+                .map(|r| r.id.as_str())
+                .filter(|id| faces_between(id) == faces)
+                .collect();
+            (!ids.is_empty()).then(|| {
+                format!(
+                    "the file's length {} cannot be told to be one of {}, between the same \
+                     faces; it is kept, and is the answer to none of them",
+                    req.text,
+                    ids.join(", ")
+                )
+            })
+        })
+        .collect()
+}
+
 /// The analysis of `loaded`, with every part of its file (`assembly`) for a part of an
 /// assembly and its file's part definitions (`definitions`) when they are already read. The
 /// file is parsed as Part 21 once, for its stored answers and its PMI.
@@ -466,6 +494,10 @@ fn analyse_with(
     // requirements) are read back; those that repeat the file's PMI are ignored (dropped at
     // the next save). One with no requirement for it in the file leaves its question open
     // again: the deletion stands, and is mentioned here, once per answer.
+    let mut resumed = resumed;
+    if let Some(resumed) = &mut resumed {
+        resume::drop_turned_lengths(loaded, resumed);
+    }
     let stored = resumed
         .as_ref()
         .map(|r| crate::feature_table::storable(&r.answers))
@@ -498,8 +530,17 @@ fn analyse_with(
         warnings.push(note.clone());
         analysis.insert("resume_warning".into(), Value::String(note));
     }
+    warnings.extend(neither_shared_size(&table));
     let mut table = table;
     if let Some(mut resumed) = resumed {
+        for dropped in &resumed.dropped_answers {
+            warnings.push(format!(
+                "saved answer {} ({}): {}",
+                dropped.id,
+                crate::choices::short_repr(&dropped.value, 6),
+                dropped.reason
+            ));
+        }
         let mut nothing = crate::feature_table::wrote_nothing(&resumed.answers);
         let (mut twin_followed, mut twin_changed) = (Vec::new(), false);
         if let Ok(rekey) = rules::rekey_twin_answers(

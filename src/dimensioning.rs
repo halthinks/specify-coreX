@@ -323,6 +323,138 @@ pub(crate) struct Planned {
     /// 1.2); never set now, read from older rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub witnesses: Option<[Support; 2]>,
+    /// Set only on an overall size whose two curved ends bound the part along another axis
+    /// too (#477): its faces alone do not say which size it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_ends: Option<SharedEnds>,
+}
+
+/// One of several overall sizes between the same two curved ends (two overlapping discs, 52
+/// along x and 54 along y between the same two cylinders).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SharedEnds {
+    /// The axis this size is along, in the part's frame.
+    pub axis: usize,
+    /// Every size between the two ends: its axis and its length in mm.
+    pub lengths: Vec<(usize, f64)>,
+}
+
+impl SharedEnds {
+    /// Whether a dimension the file states between the two ends is this size: the one its
+    /// value is, or, where several sizes have that value, the one along `along`, the axis
+    /// Specify recorded with it. A value no size has, or one several have with no recorded
+    /// axis, is none of them.
+    pub(crate) fn is_stated_by(&self, value: f64, along: Option<usize>) -> bool {
+        let near: Vec<usize> = self
+            .lengths
+            .iter()
+            .filter(|(_, length)| (length - value).abs() < crate::feature_table::SAME_VALUE)
+            .map(|(axis, _)| *axis)
+            .collect();
+        match near[..] {
+            [axis] => axis == self.axis,
+            _ => near.contains(&self.axis) && along == Some(self.axis),
+        }
+    }
+}
+
+/// The pairs of curved ends that bound the part along more than one axis, by their sorted
+/// faces, with each axis and the length along it. It is read from the part's geometry alone:
+/// an id must not depend on which sizes are answered or in the file. The ends are those the
+/// planner measures the overall size between (its `overall`): of several faces on one bound it
+/// takes one, and a plane there before any curved face. An end with no tangent is left out, as
+/// no size to it is asked ([`filters::tangentless_ends`]).
+pub(crate) fn shared_ends(input: &Input) -> BTreeMap<[BTreeSet<usize>; 2], Vec<(usize, f64)>> {
+    let mut pairs: BTreeMap<_, Vec<(usize, f64)>> = BTreeMap::new();
+    // Curved ends across a turned or stock part are its outer diameter, not an overall size.
+    if !input.cartesian_envelope {
+        return pairs;
+    }
+    for axis in 0..3 {
+        let on = |support: &Support, bound: usize, within: f64| {
+            (support.at[axis] - input.bounds[bound][axis]).abs() < within
+        };
+        let end = |bound: usize| {
+            let mut planes = input.planes.iter().filter(|p| p.axis == axis);
+            if planes.any(|p| on(&p.support, bound, 0.005)) {
+                return None;
+            }
+            input
+                .ends
+                .iter()
+                .filter(|e| e.axis == axis && on(&e.support, bound, 1e-4))
+                .map(|e| &e.support)
+                .min_by(|a, b| a.feature.cmp(&b.feature))
+                .filter(|support| support.tangent.is_some())
+        };
+        if let (Some(min), Some(max)) = (end(0), end(1)) {
+            let length = input.bounds[1][axis] - input.bounds[0][axis];
+            pairs
+                .entry(sides_of(min, max))
+                .or_default()
+                .push((axis, length));
+        }
+    }
+    pairs.retain(|_, lengths| lengths.len() > 1);
+    pairs
+}
+
+fn sides_of(a: &Support, b: &Support) -> [BTreeSet<usize>; 2] {
+    let mut sides = [a, b].map(|s| s.faces.iter().copied().collect::<BTreeSet<_>>());
+    sides.sort();
+    sides
+}
+
+/// The length of each size of `part` whose id carries an axis (#477), by that id.
+pub(crate) fn shared_lengths(part: &haecceity::Part) -> BTreeMap<String, f64> {
+    let Ok(input) = input(part) else {
+        return BTreeMap::new();
+    };
+    shared_ends(&input)
+        .into_iter()
+        .flat_map(|([a, b], lengths)| {
+            lengths.into_iter().map(move |(axis, length)| {
+                (
+                    crate::rules::general_rows::shared_length_id(&a, &b, axis),
+                    length,
+                )
+            })
+        })
+        .collect()
+}
+
+/// The plan Specify stored with dimension `index` of `pmi`, if it wrote it.
+pub(crate) fn stored_plan(pmi: &haecceity::pmi::PartPmi, index: usize) -> Option<Planned> {
+    use haecceity::pmi::{AttributeValue, DimensionId, NoteOwner};
+    let owner = Some(NoteOwner::Dimension(DimensionId(index)));
+    pmi.attributes
+        .iter()
+        .filter(|a| a.name == "specify dimension plan" && a.on == owner)
+        .flat_map(|a| &a.items)
+        .find_map(|(key, value)| match value {
+            AttributeValue::Text(text) if key == "requirement" => serde_json::from_str(text).ok(),
+            _ => None,
+        })
+}
+
+/// Whether dimension `new` of `planned` is another size than dimension `old` of `before` on
+/// the same two curved ends (#477): the two have the same faces, and measure different things.
+pub(crate) fn another_shared_size(
+    planned: &haecceity::pmi::PartPmi,
+    new: usize,
+    before: &haecceity::pmi::PartPmi,
+    old: usize,
+) -> bool {
+    let Some(shared) = stored_plan(planned, new).and_then(|p| p.shared_ends) else {
+        return false;
+    };
+    let value = before
+        .dimensions
+        .get(old)
+        .and_then(|d| d.nominal.as_ref())
+        .map(crate::existing::value);
+    let along = stored_plan(before, old).and_then(|p| p.required.kind.axis());
+    !value.is_some_and(|value| shared.is_stated_by(value, along))
 }
 
 /// Lower the shared slice-one requirements, accounting for existing carriers and

@@ -996,6 +996,83 @@ fn carry_part(old: &LoadedPart, new: &LoadedPart) -> Result<Outcome, Error> {
         }
     };
 
+    // A size on two curved ends that bound the part along more than one axis (#477) is told
+    // from the other by an axis of the part's frame, which can turn between revisions: it is
+    // carried only where the size is the same, and is that of one id alone in both revisions.
+    let lengths = reader
+        .table
+        .rows
+        .iter()
+        .any(|r| r.state != State::Gap && crate::rules::general_rows::is_shared_length(&r.id))
+        .then(|| [old, new].map(|p| crate::dimensioning::shared_lengths(&p.part)));
+    let same = |a: &f64, b: &f64| (a - b).abs() < crate::feature_table::SAME_VALUE;
+    let other_length = |old_id: &str, new_id: &str| -> Option<String> {
+        let [olds, news] = lengths.as_ref()?;
+        let (was, now) = (olds.get(old_id)?, news.get(new_id)?);
+        (!same(was, now)).then(|| {
+            format!(
+                "it was given for a size of {} mm, and {new_id} measures {} mm in the new revision",
+                crate::pyfmt::g(*was),
+                crate::pyfmt::g(*now)
+            )
+        })
+    };
+    let another_size = |old_id: &str, new_id: &str| -> Option<String> {
+        use crate::rules::general_rows::without_axis;
+        if let Some(why) = other_length(old_id, new_id) {
+            return Some(why);
+        }
+        let [olds, news] = lengths.as_ref()?;
+        let (was, now) = (olds.get(old_id)?, news.get(new_id)?);
+        let twin = |sizes: &BTreeMap<String, f64>, own: &str, size: &f64| {
+            let mut others = sizes.iter().filter(|(id, _)| id.as_str() != own);
+            let twin =
+                others.find(|(id, mm)| without_axis(id) == without_axis(own) && same(mm, size));
+            twin.map(|(id, _)| id.clone())
+        };
+        let (own, twin, revision) = match twin(news, new_id, now) {
+            Some(twin) => (new_id, twin, "new"),
+            None => (old_id, twin(olds, old_id, was)?, "old"),
+        };
+        Some(format!(
+            "{own} and {twin} both measure {} mm between the same two curved faces in the \
+             {revision} revision, so which size it is for in the new one cannot be told",
+            crate::pyfmt::g(*now)
+        ))
+    };
+
+    // An answer OLD's own reading dropped because it does not say which of these sizes it is
+    // for has no row to carry: it is listed with that reason.
+    for dropped in reader.analysis["resume"]["dropped_answers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        use crate::rules::general_rows::{faces_between, is_shared_length, without_axis};
+        let (Some(id), Some(reason)) = (dropped["id"].as_str(), dropped["reason"].as_str()) else {
+            continue;
+        };
+        // One the file states instead is carried, or listed, as its row.
+        if reader.table.row(id).is_some_and(|r| r.state != State::Gap) {
+            continue;
+        }
+        let mut rows = reader.table.rows.iter();
+        if rows.any(|r| is_shared_length(&r.id) && without_axis(&r.id) == without_axis(id)) {
+            report.not_carried.push(NotCarried {
+                id: Some(id.to_owned()),
+                number: None,
+                kind: "length".into(),
+                r#type: String::new(),
+                faces: faces_between(id).into_iter().collect(),
+                text: dropped["value"]
+                    .as_str()
+                    .map_or_else(|| dropped["value"].to_string(), str::to_owned),
+                part: None,
+                reason: reason.to_owned(),
+            });
+        }
+    }
+
     // Stated rows no answer restates, with their row in NEW.
     let mut unanswered = Vec::new();
     for row in &reader.table.rows {
@@ -1010,6 +1087,13 @@ fn carry_part(old: &LoadedPart, new: &LoadedPart) -> Result<Outcome, Error> {
             }
         };
         if target.state != State::Gap {
+            // One size turned down in OLD and the other in NEW are two answers, not the same.
+            if (row.state, target.state) == (State::DecidedNone, State::DecidedNone)
+                && let Some(why) = other_length(&row.id, &target.id)
+            {
+                report.not_carried.push(not_carried_row(row, why));
+                continue;
+            }
             // NEW states it, or decided it none: NEW's stands.
             let same = match (row.state, target.state) {
                 (State::DecidedNone, State::DecidedNone) => true,
@@ -1037,6 +1121,10 @@ fn carry_part(old: &LoadedPart, new: &LoadedPart) -> Result<Outcome, Error> {
                     new_value: text_of(&new_stated, target),
                 });
             }
+            continue;
+        }
+        if let Some(why) = another_size(&row.id, &target.id) {
+            report.not_carried.push(not_carried_row(row, why));
             continue;
         }
         if let Some(why) = crate::rules::unresolved_carry_reason(&new_analysis, &target.id) {

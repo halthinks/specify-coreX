@@ -263,6 +263,10 @@ pub trait FileState {
     fn listed(&self, _id: &str) -> bool {
         false
     }
+    /// The ids that replace `id`, one an earlier version gave to several rows (#477).
+    fn replaced_by(&self, _id: &str) -> Vec<String> {
+        Vec::new()
+    }
     /// The requirement numbered `number`, or `None` if the file has none by that number.
     fn requirement(&self, number: u64) -> Option<Requirement>;
     /// Whether the file's other PMI has an item with id `id` (`file_pmi:#1234`).
@@ -729,7 +733,7 @@ pub fn validate(list: &EditList, state: &dyn FileState) -> Outcome {
     for (id, value) in &list.fill {
         let entry = key("fill", id);
         match state.kind(id) {
-            None => failures.push(unknown_id(entry, id)),
+            None => failures.push(unknown_id(entry, id, state)),
             // The list takes out every requirement stating it: a gap once they are gone, so
             // the fill is written after the removals (#350).
             Some(KindState::Stated { .. }) if removes_all_of(list, state, id) => {}
@@ -770,7 +774,7 @@ pub fn validate(list: &EditList, state: &dyn FileState) -> Outcome {
     for (id, change) in &list.change {
         let entry = key("change", id);
         match state.kind(id) {
-            None => failures.push(unknown_id(entry, id)),
+            None => failures.push(unknown_id(entry, id, state)),
             Some(KindState::Stated { value }) => {
                 if !same_for(id, &value, &change.expect) {
                     failures.push(failure(
@@ -847,7 +851,7 @@ pub fn validate(list: &EditList, state: &dyn FileState) -> Outcome {
             continue;
         }
         match state.kind(id) {
-            None => failures.push(unknown_id(entry, id)),
+            None => failures.push(unknown_id(entry, id, state)),
             Some(_) if id.starts_with("bom.") => failures.push(failure(
                 entry,
                 format!("{id} is a BOM field; use change to replace the file's value"),
@@ -868,7 +872,7 @@ pub fn validate(list: &EditList, state: &dyn FileState) -> Outcome {
     for id in &list.none {
         let entry = key("none", id);
         match state.kind(id) {
-            None => failures.push(unknown_id(entry, id)),
+            None => failures.push(unknown_id(entry, id, state)),
             Some(_) if id.starts_with("bom.") => failures.push(failure(
                 entry,
                 format!("{id} is a BOM field; use fill for a gap or change for a stated value"),
@@ -894,7 +898,7 @@ pub fn validate(list: &EditList, state: &dyn FileState) -> Outcome {
     for id in &list.accept_suggestions {
         let entry = key("accept_suggestions", id);
         match state.kind(id) {
-            None => failures.push(unknown_id(entry, id)),
+            None => failures.push(unknown_id(entry, id, state)),
             Some(KindState::Gap {
                 suggestion: Some(_),
             }) => {}
@@ -921,7 +925,7 @@ pub fn validate(list: &EditList, state: &dyn FileState) -> Outcome {
         let entry = key("clear", id);
         match state.kind(id) {
             None if state.listed(id) => {}
-            None => failures.push(unknown_id(entry, id)),
+            None => failures.push(unknown_id(entry, id, state)),
             Some(KindState::DecidedNone { .. } | KindState::StoredChoice { .. }) => {}
             // Nothing stored, as the clear would leave it: it changes nothing.
             Some(KindState::Gap { .. }) => unchanged.push(entry),
@@ -956,7 +960,17 @@ pub fn validate(list: &EditList, state: &dyn FileState) -> Outcome {
     }
 }
 
-fn unknown_id(entry: String, id: &str) -> Failure {
+fn unknown_id(entry: String, id: &str, state: &dyn FileState) -> Failure {
+    let now = state.replaced_by(id);
+    if !now.is_empty() {
+        return failure(
+            entry,
+            format!(
+                "{id} stood for more than one size, and each has an id of its own now: use {}",
+                now.join(" or ")
+            ),
+        );
+    }
     failure(
         entry,
         format!("the file has no feature-and-kind {id:?}; use an id from the file's feature table"),
