@@ -67,6 +67,12 @@ pub const NAME: &str = "pmi-assist answers";
 /// answers' `_specify.unresolved`, so a block applies again once its question is asked.
 pub const UNRESOLVED: &str = "unresolved";
 
+/// The payload member giving the length each answer on shared curved ends was given for
+/// (`{answer ID: mm}`, #477), beside `answers`; older builds ignore it. Such an ID ends in an
+/// axis of the part's frame, which a later quiddity may turn: an answer whose size is no
+/// longer the one saved ([`drop_turned_lengths`]) is asked again.
+pub const LENGTHS: &str = "lengths";
+
 /// The payload member keeping saved answers that were not reused when the answers were last
 /// written (`{answer ID: answer}`), beside `answers` and never inside it. A later edit carries
 /// them forward unchanged, and reading them reports them as not reused, so they survive with
@@ -270,7 +276,61 @@ pub fn payload(loaded: &LoadedPart, answers: &Map<String, Value>) -> Result<Valu
             payload[key] = value.clone();
         }
     }
+    if answers
+        .keys()
+        .any(|id| crate::rules::general_rows::is_shared_length(id))
+    {
+        let mut lengths = crate::dimensioning::shared_lengths(&loaded.part);
+        lengths.retain(|id, _| answers.contains_key(id));
+        if !lengths.is_empty() {
+            payload[LENGTHS] = json!(lengths);
+        }
+    }
     Ok(payload)
+}
+
+/// Takes out of `resumed` each answer on shared curved ends whose size is not the one it was
+/// saved for ([`LENGTHS`]), and reports it: it must not move to the other size.
+pub(crate) fn drop_turned_lengths(loaded: &LoadedPart, resumed: &mut Resumed) {
+    let ids: Vec<String> = resumed
+        .answers
+        .keys()
+        .filter(|id| crate::rules::general_rows::is_shared_length(id))
+        .cloned()
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let Some(payload) = stored(&loaded.bytes).remove(&loaded.binding.part) else {
+        return;
+    };
+    let saved = map_in(&payload, LENGTHS);
+    let now = crate::dimensioning::shared_lengths(&loaded.part);
+    for id in ids {
+        let from = resumed
+            .migrated
+            .iter()
+            .find(|(_, to)| *to == id)
+            .map_or(id.as_str(), |(from, _)| from.as_str());
+        let Some((saved, now)) = saved.get(from).and_then(Value::as_f64).zip(now.get(&id)) else {
+            continue;
+        };
+        if (saved - now).abs() < crate::feature_table::SAME_VALUE {
+            continue;
+        }
+        if let Some(value) = resumed.answers.shift_remove(&id) {
+            resumed.dropped_answers.push(DroppedAnswer {
+                reason: format!(
+                    "it was given for a size of {} mm, and {id} now measures {} mm; the question \
+                     is open again",
+                    crate::pyfmt::g(saved),
+                    crate::pyfmt::g(*now)
+                ),
+                id,
+                value,
+            });
+        }
+    }
 }
 
 /// `payload` as stored: compact JSON (`separators=(",", ":")`), base64.

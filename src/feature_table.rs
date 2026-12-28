@@ -611,7 +611,7 @@ fn states(kind: &str, faces: &BTreeSet<usize>, item: &Value) -> bool {
 }
 
 /// A dimension's value and a distance measured on the part (mm) closer than this agree.
-const SAME_VALUE: f64 = 1e-2;
+pub(crate) const SAME_VALUE: f64 = 1e-2;
 /// Unit directions whose dot product is within this of 0 are perpendicular (quiddity's).
 const PERPENDICULAR: f64 = 1e-6;
 /// Unit directions whose dot product is within this of ±1 are the same direction.
@@ -1103,16 +1103,18 @@ fn general_matches(
         }
     }
     if id.starts_with("length:planes:") {
+        let between = crate::rules::general_rows::without_axis(id);
         return existing
             .iter()
             .enumerate()
             .filter(|(_, item)| {
                 item["type"] == "Location_LinearDistance"
-                    && id
+                    && between
                         == crate::rules::general_rows::plane_length_id(
                             &faces_of(item, "faces"),
                             &faces_of(item, "faces2"),
                         )
+                    && (between == id || states_shared_size(req, item))
             })
             .map(|(i, _)| i)
             .collect();
@@ -1131,6 +1133,35 @@ fn general_matches(
         })
         .map(|(i, _)| i)
         .collect()
+}
+
+/// The axis Specify recorded with a location dimension of the file (`location.length.x`).
+pub(crate) fn recorded_axis(item: &Value) -> Option<usize> {
+    let axis = item
+        .pointer("/source/parameter")?
+        .as_str()?
+        .strip_prefix("location.length.")?;
+    ["x", "y", "z"].iter().position(|a| *a == axis)
+}
+
+/// Whether `item`, between the same two curved ends as `req`, states that size and not the
+/// other the ends bound (#477).
+fn states_shared_size(req: &Map<String, Value>, item: &Value) -> bool {
+    let Some(value) = item["value"].as_f64() else {
+        return false;
+    };
+    let shared = req
+        .get("planner")
+        .and_then(|p| p.get("shared_ends"))
+        .and_then(|s| serde_json::from_value::<crate::dimensioning::SharedEnds>(s.clone()).ok());
+    match shared {
+        Some(shared) => shared.is_stated_by(value, recorded_axis(item)),
+        // A changed tolerance keeps the file's own nominal and no plan.
+        None => req
+            .get("distance")
+            .and_then(Value::as_f64)
+            .is_some_and(|distance| (distance - value).abs() < SAME_VALUE),
+    }
 }
 
 /// Whether `item` is a position tolerance.

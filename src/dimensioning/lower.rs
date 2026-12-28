@@ -81,6 +81,7 @@ pub(super) fn lower(
     supports: &[Support],
     unresolved: &mut Vec<Map<String, Value>>,
 ) -> Result<(), String> {
+    let shared_ends = super::shared_ends(input);
     for mut required in required {
         // The datum's own faces carry a location from its plane (written and asked as "from B").
         if let Kind::Location { from, .. } = &mut required.kind {
@@ -276,6 +277,17 @@ pub(super) fn lower(
                 _ => s.clone(),
             })
             .collect();
+        let shared_ends = match &required.kind {
+            Kind::Location { from, to, .. } if !from.plane && !to.plane => shared_ends
+                .get(&super::sides_of(from, to))
+                .zip(required.kind.axis())
+                .filter(|(lengths, axis)| lengths.iter().any(|(a, _)| a == axis))
+                .map(|(lengths, axis)| super::SharedEnds {
+                    axis,
+                    lengths: lengths.clone(),
+                }),
+            _ => None,
+        };
         row.insert(
             "planner".into(),
             serde_json::to_value(Planned {
@@ -284,6 +296,7 @@ pub(super) fn lower(
                 groups: used_groups,
                 frame: input.frame,
                 witnesses: None,
+                shared_ends,
             })
             .map_err(|e| e.to_string())?,
         );

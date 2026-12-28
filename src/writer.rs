@@ -1068,12 +1068,12 @@ fn drop_stated(
 ) -> Vec<((String, usize), String)> {
     use pmi::{DimensionId, ToleranceId};
     let before_values = crate::characteristics::statements(before);
-    let stated: Vec<(String, &crate::characteristics::Statement)> =
+    let stated: Vec<(usize, String, &crate::characteristics::Statement)> =
         crate::characteristics::measures(before)
             .into_iter()
             .zip(&before_values)
             .filter(|(((collection, _), _), _)| *collection != "datums")
-            .map(|((_, key), value)| (key, value))
+            .map(|(((_, i), key), value)| (i, key, value))
             .collect();
     let planned_values = crate::characteristics::statements(planned);
     let mut drop: BTreeSet<(&'static str, usize)> = BTreeSet::new();
@@ -1087,9 +1087,12 @@ fn drop_stated(
         // 40 deep bores from the face NIST's 25 deep holes are measured from).
         let faceless =
             value.r#type.starts_with("Location_") && (key.contains(" [] ") || key.ends_with(" []"));
-        let is_stated = stated
-            .iter()
-            .any(|(k, v)| *k == key && (!faceless || v.same_value(value)));
+        let is_stated = stated.iter().any(|(old, k, v)| {
+            *k == key
+                && (!faceless || v.same_value(value))
+                && !(collection == "dimensions"
+                    && crate::dimensioning::another_shared_size(planned, i, before, *old))
+        });
         if collection != "datums" && (is_stated || also.contains(&(collection.to_string(), i))) {
             drop.insert((collection, i));
             said.push(((collection.to_string(), i), key));

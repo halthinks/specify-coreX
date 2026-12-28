@@ -41,16 +41,12 @@ pub(super) fn bare(analysis: &Json) -> Json {
     bare
 }
 
-/// A guarded change preserves the original measurement and replaces its tolerance.
-pub(super) fn plane_length_change(
-    table: &FeatureTable,
-    analysis: &Json,
+/// The row of plane length `id` and the one dimension of the file that states it.
+fn stated_plane_length<'a>(
+    table: &'a FeatureTable,
+    analysis: &'a Json,
     id: &str,
-    value: &Json,
-) -> Result<Map<String, Json>, String> {
-    // Read as Call Out reads it ("±0.05", "±0.05 mm"): one parser, one set of refusals.
-    let tolerance = crate::rules::general_rows::called_out(value)
-        .ok_or_else(|| format!("{id}: give a positive ± tolerance in millimetres, such as ±0.2"))?;
+) -> Result<(&'a crate::feature_table::Row, &'a Json), String> {
     let row = table
         .row(id)
         .ok_or_else(|| format!("{id}: no such plane length"))?;
@@ -74,7 +70,7 @@ pub(super) fn plane_length_change(
                 && crate::rules::general_rows::plane_length_id(
                     &crate::feature_table::faces_of(item, "faces"),
                     &crate::feature_table::faces_of(item, "faces2"),
-                ) == id
+                ) == crate::rules::general_rows::without_axis(id)
                 && match &req.number {
                     Some(number) => item["number"]
                         .as_u64()
@@ -83,6 +79,20 @@ pub(super) fn plane_length_change(
                 }
         })
         .ok_or_else(|| format!("{id}: cannot find its measured plane supports"))?;
+    Ok((row, item))
+}
+
+/// A guarded change preserves the original measurement and replaces its tolerance.
+pub(super) fn plane_length_change(
+    table: &FeatureTable,
+    analysis: &Json,
+    id: &str,
+    value: &Json,
+) -> Result<Map<String, Json>, String> {
+    // Read as Call Out reads it ("±0.05", "±0.05 mm"): one parser, one set of refusals.
+    let tolerance = crate::rules::general_rows::called_out(value)
+        .ok_or_else(|| format!("{id}: give a positive ± tolerance in millimetres, such as ±0.2"))?;
+    let (row, item) = stated_plane_length(table, analysis, id)?;
     Ok(Map::from_iter([
         ("kind".into(), Json::from("location")),
         ("question".into(), Json::from(id)),
@@ -95,11 +105,27 @@ pub(super) fn plane_length_change(
     ]))
 }
 
-pub(super) fn changes_plane_length(id: &str, value: &Json) -> bool {
+/// Whether changing plane length `id` to `value` is a [`plane_length_change`]. One of two sizes
+/// between the same curved ends (#477) that Specify wrote is planned again instead, as a fill
+/// is: its ends' points and its axis, which tell it from the other size, stay with it. One
+/// with another axis recorded, or none, is not Specify's plan of this size.
+pub(super) fn changes_plane_length(
+    table: &FeatureTable,
+    analysis: &Json,
+    id: &str,
+    value: &Json,
+) -> bool {
+    let planned = || {
+        crate::rules::general_rows::shared_axis(id).is_some_and(|axis| {
+            stated_plane_length(table, analysis, id)
+                .is_ok_and(|(_, item)| crate::feature_table::recorded_axis(item) == Some(axis))
+        })
+    };
     id.starts_with("length:planes:")
         && value
             .as_str()
             .is_some_and(|text| text.trim_start().starts_with('±'))
+        && !planned()
 }
 
 pub(super) fn remaining_choices(analysis: &Json, clear: &BTreeSet<String>) -> Map<String, Json> {
@@ -160,7 +186,7 @@ pub(super) fn answers_refused(
         .into_iter()
         .filter(|(entry, _, _)| !unchanged.contains(entry))
         .filter_map(|(entry, id, value)| {
-            if list.change.contains_key(id) && changes_plane_length(id, &value) {
+            if list.change.contains_key(id) && changes_plane_length(table, analysis, id, &value) {
                 return plane_length_change(table, analysis, id, &value)
                     .err()
                     .map(|why| entry_failure(entry, why));
@@ -259,6 +285,13 @@ impl edits::FileState for WithChoices<'_> {
     }
     fn listed(&self, id: &str) -> bool {
         crate::rules::has_unresolved_id(self.analysis, id)
+    }
+    fn replaced_by(&self, id: &str) -> Vec<String> {
+        use crate::rules::general_rows::{is_shared_length, without_axis};
+        let rows = self.table.rows.iter().map(|r| r.id.as_str());
+        rows.filter(|row| is_shared_length(row) && without_axis(row) == id)
+            .map(str::to_owned)
+            .collect()
     }
     fn requirement(&self, number: u64) -> Option<edits::Requirement> {
         self.table.requirement(number)

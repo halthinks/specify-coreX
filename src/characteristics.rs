@@ -513,19 +513,30 @@ pub(crate) fn against(
     let stated = items(before, Some(prov), Some(doc));
     let mut planned_items = items(planned, None, None);
     as_the_file_keys_its_target_datums(&mut planned_items, planned, before);
+    // The items are the datums, then the dimensions, in their collections' order.
     planned_items
         .into_iter()
-        .map(|item| {
+        .enumerate()
+        .map(|(new, item)| {
             let k = &item.key;
             let text = format!("{} {} {:?} {:?}", k.kind, k.r#type, k.faces, k.reference);
             let same_key: Vec<&Item> = stated
                 .iter()
-                .filter(|s| {
+                .enumerate()
+                .filter(|(old, s)| {
                     s.key.kind == k.kind
                         && s.key.r#type == k.r#type
                         && s.key.faces == k.faces
                         && s.key.reference == k.reference
+                        && !(k.kind == "dimension"
+                            && crate::dimensioning::another_shared_size(
+                                planned,
+                                new - planned.datums.len(),
+                                before,
+                                old - before.datums.len(),
+                            ))
                 })
+                .map(|(_, s)| s)
                 .collect();
             if same_key.is_empty() {
                 return (text, None);

@@ -756,7 +756,7 @@ pub(super) fn prepared(
         let mut planned = given.clone();
         let mut lengths = Vec::new();
         for (id, change) in &list.change {
-            if changes_plane_length(id, &change.to) {
+            if changes_plane_length(&table, &analysis, id, &change.to) {
                 lengths
                     .push(plane_length_change(&table, &analysis, id, &change.to).map_err(whole)?);
                 planned.remove(id);

@@ -437,6 +437,7 @@ fn drill_point_depth_ends_at_the_cylindrical_shoulder_not_the_cone_length() {
         groups: Default::default(),
         frame: input.frame,
         witnesses: None,
+        shared_ends: None,
     };
     let mut features = Vec::new();
     let kind = planned_depth_kind(
@@ -553,6 +554,7 @@ fn enlargement_depth_roles_measure_between_their_own_parallel_planes() {
             groups: Default::default(),
             frame: input.frame,
             witnesses: None,
+            shared_ends: None,
         };
         let mut features = Vec::new();
         let kind = planned_depth_kind(
@@ -625,6 +627,7 @@ fn an_oblique_counterbore_entry_uses_a_derived_axial_point() {
         groups: Default::default(),
         frame: input.frame,
         witnesses: None,
+        shared_ends: None,
     };
     let mut intent = Intent::new(serde_json::to_value(&loaded.binding).unwrap());
     intent.general.push(
@@ -809,6 +812,7 @@ fn unresolved_pattern_depth_rolls_back_its_partial_endpoint_geometry() {
         groups: Default::default(),
         frame: input.frame,
         witnesses: None,
+        shared_ends: None,
     };
     let mut features = vec![Feature::Items(vec![Anchor::Face(FaceIndex(0))])];
     let prior = features.clone();
@@ -859,6 +863,7 @@ fn a_circular_entry_wins_over_a_conservative_cylinder_trim_bound() {
         groups: Default::default(),
         frame: input.frame,
         witnesses: None,
+        shared_ends: None,
     };
     let mut features = Vec::new();
     let mut model = PartPmi::default();
@@ -1049,6 +1054,7 @@ fn equal_counterbores_at_opposite_ends_have_distinct_mouth_to_floor_depths() {
             groups: Default::default(),
             frame: input.frame,
             witnesses: None,
+            shared_ends: None,
         };
         let mut features = Vec::new();
         let kind = planned_depth_kind(
