@@ -1,0 +1,101 @@
+/* The app's frame: a header, the review filling the rest, an About line. The review's panes
+   (.pmi-lab-pane) fill the nearest positioned container: here the main area. */
+:root { --specify-mono-font: 'IBM Plex Mono', ui-monospace, monospace; }
+html, body, #root { height: 100%; margin: 0; }
+body { background: #fff; color: #1a1d21; font: 13px/1.45 ui-sans-serif, -apple-system, "Segoe UI", Roboto, sans-serif; }
+.app { display: flex; flex-direction: column; height: 100%; }
+.app-header { display: grid; grid-template-columns: 1fr auto; gap: 2px 16px; align-items: center;
+  padding: 8px 14px; border-bottom: 1px solid #d9dee4; background: #fff; }
+.app-title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.app-brand { font-size: 16px; font-weight: 700; }
+.app-file { font-size: 15px; font-weight: 600; color: #2f6fb5; white-space: nowrap; }
+.app-path { color: #707880; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.app-badge { font-size: 11px; padding: 1px 6px; border-radius: 3px; background: #eef1f5; color: #3a4450; }
+.app-dirty { font-size: 12px; color: #a86500; }
+.app-actions { display: flex; align-items: center; gap: 8px; }
+.app-exports { display: flex; flex-wrap: wrap; gap: 6px; }
+.app-inspection-source { flex-basis: 100%; max-width: 44em; color: #707880; font-size: 11.5px; }
+.app button { font: inherit; padding: 5px 10px; border: 1px solid #c4ccd6; border-radius: 4px; background: #fff; color: #1a1d21; cursor: pointer; }
+.app button:disabled { opacity: .5; cursor: default; }
+.app .app-save { background: #2f6fb5; border-color: #2f6fb5; color: #fff; font-weight: 600; padding: 5px 16px; }
+.app-paths { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px 18px; color: #707880; font-size: 12px; }
+.app-paths code, .app-path { font-family: var(--specify-mono-font); }
+.app-saved { color: #2c6650; }
+.app-open-questions summary { cursor: pointer; }
+.app-open-questions ul { margin: 4px 0; padding-left: 20px; max-height: 160px; overflow: auto; }
+.app-problem { margin: 0; padding: 6px 14px; background: #fbeaea; color: #b3261e; white-space: pre-wrap; }
+.app-main { position: relative; flex: 1; min-height: 0; overflow: hidden; }
+.app-loading { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; color: #707880; }
+.app-drop-area { position: absolute; inset: 0; z-index: 3; display: grid; place-items: center; padding: 24px; background: #f7f8fa; }
+.app-drop-card { display: flex; flex-direction: column; align-items: center; gap: 8px; max-width: 480px; width: 100%;
+  padding: 40px 28px; border: 2px dashed #c4ccd6; border-radius: 10px; background: #fff; text-align: center;
+  transition: border-color .12s ease, background-color .12s ease; }
+.app-drop-area.drag-over .app-drop-card { border-color: #2f6fb5; background: #eef4fc; }
+.app-drop-prompt { margin: 0; font-size: 15px; color: #1a1d21; display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px; }
+.app .app-choose-file { background: #2f6fb5; border-color: #2f6fb5; color: #fff; font-weight: 600; padding: 6px 14px; }
+.app-drop-hint { margin: 0; font-size: 12px; color: #707880; }
+.app-drop-hint code { font-family: var(--specify-mono-font); }
+.app-file-input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.app-slot { position: absolute; inset: 0; }
+.app-panel { pointer-events: none; }
+/* The view stops where the panel (358px, 10px in) starts, as in the editor: under it, the view's own
+   controls (Show, the turning and zoom buttons) could not be reached. On a phone the panel is below. */
+@media (min-width: 701px) { .app-main .app-view { right: 378px; } }
+.app-panel .pmi-lab { background: transparent; pointer-events: none; }
+.app-panel .pmi-lab-panel { pointer-events: auto; }
+.app-about { padding: 4px 14px; border-top: 1px solid #d9dee4; color: #707880; font-size: 11.5px; }
+.app-about a { color: #2f6fb5; }
+@media (max-width: 700px) {
+  .app-header { grid-template-columns: 1fr; }
+  .app-path { display: none; }
+}
+.app-agent { margin: 0; padding: 6px 14px; background: #e8f3ee; color: #2c6650; animation: app-agent-in 1.2s ease-out; }
+@keyframes app-agent-in { from { background: #bfe3cf; } to { background: #e8f3ee; } }
+.app-old { color: #707880; font-weight: 500; }
+.app-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 6px 14px; border-bottom: 1px solid #d9dee4; background: #f7f8fa; }
+.app-tabs [role="tab"][aria-selected="true"] { background: #2f6fb5; border-color: #2f6fb5; color: #fff; }
+.app-decide { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: 12px; color: #a86500; }
+.app .app-decision { border-color: #e0b56a; background: #fff8ea; max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-diff { position: absolute; inset: 0; z-index: 2; overflow: auto; background: #fff; }
+.app-diff[hidden] { display: none; }
+/* The answers stay laid out under the changes, so their view keeps its size. */
+.app-slot.app-under, .app-slot.app-under * { visibility: hidden !important; }
+.app-part { font-size: 12px; color: #3a4450; } .app-part select { font: inherit; max-width: 240px; }
+.app-agent-lit { outline: 2px solid #3d9a6e; outline-offset: 2px; border-radius: 4px; background: #e8f3ee; animation: app-agent-in 1.2s ease-out; }
+.app-offline { margin: 0; padding: 6px 14px; background: #fff4e0; color: #8a5300; }
+.app .app-dismiss { margin-left: 8px; padding: 1px 8px; font-size: 12px; }
+.app-defaults { margin: 0; padding: 8px 14px; background: #fff8ea; border-bottom: 1px solid #e0b56a; }
+.app-defaults p { margin: 0 0 4px; }
+.app-defaults ul { margin: 0 0 8px; padding-left: 20px; max-height: 240px; overflow: auto; }
+/* The review's colours, shared by the edit bar. */
+.app { --spec-accent: #2f5fb3; --spec-accent-soft: #e6edf9; --spec-gap: #8a5a00; --spec-gap-soft: #fdf3dc;
+  --spec-none: #6b7482; --spec-danger: #a8322d; --spec-danger-soft: #fbe9e8; --spec-ok: #1f6b3a; --spec-line: #d9dee4; }
+.spec-chars .pmi-lab.pmi-lab-pane { position: static; background: transparent; }
+.spec-chars .pmi-lab-panel { position: static; width: auto; border: 0; border-radius: 0; box-shadow: none; background: #fff; }
+.spec-chars .pmi-lab-panel > header { display: none; }
+.spec-feat > .name { font-weight: 600; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; padding-top: 2px; }
+.spec-feat .balloon, .spec-row .num { font: 500 11.5px var(--specify-mono-font); border: 1px solid #1a1d21; border-radius: 10px; padding: 0 6px; }
+.spec-row .num { margin-left: 6px; }
+.app .spec-row > .k { flex: 0 0 104px; text-align: left; padding: 0; border: 0; background: none; color: #707880; font-size: 12.5px; cursor: pointer; }
+.spec-row > .v { flex: 1 1 110px; min-width: 0; overflow-wrap: anywhere; }
+.app .spec-row .acts button { padding: 2px 8px; font-size: 12.5px; }
+.app .spec-row .acts button.spec-icon { padding: 4px 5px; line-height: 0; color: #1a1d21; border-color: var(--spec-line); background: #fff; }
+.app .spec-row .acts button.spec-icon:hover:not(:disabled) { background: #f3f5f8; border-color: #707880; }
+.spec-row.stated > .v::before { content: "✓ "; color: var(--spec-ok); }
+.spec-row.gap { background: var(--spec-gap-soft); border-radius: 6px; padding: 4px 6px; margin: 2px -6px; }
+.spec-row.gap > .v { color: var(--spec-gap); }
+.spec-row > .v > .t { white-space: normal; }
+.spec-row.nonerow > .v { color: var(--spec-none); font-style: italic; }
+.spec-row.changed > .v { color: var(--spec-accent); font-weight: 600; }
+.spec-row.changed { box-shadow: inset 3px 0 0 var(--spec-accent); padding-left: 6px; }
+.spec-row.removed > .v { text-decoration: line-through; color: var(--spec-danger); }
+.spec-edit .now { font-size: 12.5px; }
+.spec-edit .foot { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.app .spec-edit button.primary { background: var(--spec-accent); border-color: var(--spec-accent); color: #fff; font-weight: 600; }
+.app .spec-edit button.danger { color: var(--spec-danger); border-color: var(--spec-danger); }
+.spec-edit .muted, .spec-bar .muted { color: #707880; font-size: 12px; }
+.app .spec-gt-row button { padding: 1px 7px; }
+.app .spec-gt-add { justify-self: start; padding: 2px 9px; font-size: 12.5px; }
+.spec-bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 8px 14px; border-top: 1px solid var(--spec-line); background: #fff; }
+.spec-bar ul { margin: 0; padding: 0; list-style: none; display: flex; gap: 4px 14px; flex-wrap: wrap; flex: 1 1 240px; min-width: 0; font-size: 12.5px; }
+.spec-bar li { overflow-wrap: anywhere; }

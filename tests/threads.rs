@@ -1,5 +1,5 @@
-//! Tapped holes, external threads and knurls as intent: the rules side of specify-core's
-//! `tests/test_threads.py`, on the oracle's captured analysis of the pin.
+//! Tapped holes, external threads and knurls as intent: the rules side of specify-pmi's
+//! `tests/test_threads.py`, on the captured analysis of the pin.
 //!
 //! Not here: writing a typed thread depth and reading it back (`test_a_typed_thread_depth_is_
 //! written_and_read_back`'s second half) is the writer's (stage 3); `test_the_serve_child_
@@ -9,8 +9,8 @@
 mod common;
 
 use serde_json::{Map, Value, json};
-use specify_core::rules::{Error, apply_with_defaults, questions};
-use specify_core::standards;
+use specify_pmi::rules::{Error, apply_with_defaults, questions};
+use specify_pmi::standards;
 
 fn pin() -> Value {
     common::case("parts/pin")
@@ -35,7 +35,7 @@ fn feature(analysis: &Value, family: &str, diameter: f64) -> String {
         .to_string()
 }
 
-fn requirements_of(intent: &specify_core::rules::Intent, kind: &str) -> Vec<Map<String, Value>> {
+fn requirements_of(intent: &specify_pmi::rules::Intent, kind: &str) -> Vec<Map<String, Value>> {
     intent
         .requirements
         .iter()
@@ -90,8 +90,8 @@ fn a_tapped_hole_carries_its_thread_and_drill() {
     ] {
         assert_eq!(thread[key], value, "{key}");
     }
-    assert_eq!(thread["drill_diameter"].as_f64(), Some(4.2));
-    assert_eq!(thread["drill_depth"].as_f64(), Some(8.0));
+    common::assert_near(thread["drill_diameter"].as_f64(), Some(4.2));
+    common::assert_near(thread["drill_depth"].as_f64(), Some(8.0));
     assert_eq!(thread["full_thread"].as_f64(), Some(5.5));
     assert_eq!(thread["through"], json!(false));
 }
@@ -109,7 +109,7 @@ fn a_typed_thread_depth_is_written_and_read_back() {
     let intent = apply_with_defaults(&pin, &given, true).unwrap();
     let threads = requirements_of(&intent, "thread");
     assert_eq!(threads.len(), 1);
-    assert_eq!(threads[0]["drill_depth"].as_f64(), Some(8.0));
+    common::assert_near(threads[0]["drill_depth"].as_f64(), Some(8.0));
     assert_eq!(threads[0]["full_thread"].as_f64(), Some(5.6));
 }
 
@@ -138,13 +138,13 @@ fn external_thread_and_knurl_from_turned_answers() {
     assert_eq!(thread["side"], "external");
     assert_eq!(thread["spec"], "M6x1");
     assert_eq!(thread["class"], "6g");
-    assert_eq!(thread["length"].as_f64(), Some(12.0));
-    assert_eq!(thread["nominal"].as_f64(), Some(6.0));
+    common::assert_near(thread["length"].as_f64(), Some(12.0));
+    common::assert_near(thread["nominal"].as_f64(), Some(6.0));
     let knurl = of(&ten);
     assert_eq!(knurl["kind"], "knurl");
     assert_eq!(knurl["pattern"], "diamond");
     assert_eq!(knurl["pitch"].as_f64(), Some(1.0));
-    assert_eq!(knurl["diameter"].as_f64(), Some(10.0));
+    common::assert_near(knurl["diameter"].as_f64(), Some(10.0));
     // Beyond Python: turned_knurl's parameters from DIN 82, each with its source (Q4, Q15).
     assert_eq!(knurl["teeth"], json!(31)); // π × 10 / 1 = 31.4
     assert_eq!(knurl["tooth_depth"].as_f64(), Some(0.5));

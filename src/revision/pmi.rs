@@ -4,6 +4,7 @@ use crate::{api, part::LoadedPart, pmi_scene::Scene};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone)]
 struct Item {
     id: String,
     number: Option<u64>,
@@ -12,6 +13,8 @@ struct Item {
     dimension_role: Option<String>,
     reference_faces: Vec<usize>,
     on_faces: Vec<usize>,
+    /// The datums it cites, by their row ids.
+    cited: Vec<String>,
     status: String,
     faces: Vec<usize>,
     text: String,
@@ -139,54 +142,484 @@ fn supports(
     }
 }
 
-// Reuse scene notation and feature labels; no new requirement classification.
-pub(super) fn check_lines(
-    checks: &[super::Check],
+/// The requirements *scene* states on a feature of *changed* (new feature id → its changes):
+/// those whose controlled faces (a location's target, not its reference) are the feature's. A
+/// location is listed only when its feature moved.
+pub(super) fn checks(
+    changed: &BTreeMap<String, BTreeMap<String, quiddity::correspondence::Change>>,
     features: &[Feature],
     scene: &Value,
-) -> Vec<String> {
-    if checks.is_empty() {
-        return Vec::new();
+    placed: &BTreeMap<String, super::Placed>,
+) -> Vec<super::Check> {
+    let mut checks = Vec::new();
+    for item in items(scene) {
+        let on = if item.on_faces.is_empty() {
+            &item.faces
+        } else {
+            &item.on_faces
+        };
+        if on.is_empty() || item.kind == "datum" {
+            continue;
+        }
+        // A location is checked when its feature moved, not when it only changed size.
+        let location = item.match_kind.starts_with("dimension:location");
+        let Some(f) = features.iter().find(|f| {
+            changed
+                .get(&f.id)
+                .is_some_and(|c| !location || c.contains_key("position"))
+                && on.iter().all(|face| f.faces.contains(face))
+        }) else {
+            continue;
+        };
+        checks.push(super::Check {
+            number: item.number,
+            id: item.id.clone(),
+            requirement: item.text.clone(),
+            feature: f.id.clone(),
+            changes: changed[&f.id].clone(),
+            axis: super::axis_of(f, placed),
+            face: None,
+        });
     }
-    let requirements = items(scene);
+    checks.sort_by(|a, b| {
+        (a.number.is_none(), a.number, &a.id).cmp(&(b.number.is_none(), b.number, &b.id))
+    });
     checks
-        .iter()
-        .map(|c| {
-            let feature = features
-                .iter()
-                .find(|f| f.id == c.feature)
-                .map(|f| super::describe(f).0)
-                .unwrap_or_else(|| c.feature.clone());
-            let notation = requirements
-                .iter()
-                .filter(|r| scene["specify"][&r.id]["question"] == c.id)
-                .map(|r| r.text.as_str())
-                .filter(|t| !t.is_empty())
-                .collect::<Vec<_>>()
-                .join("; ");
-            let notation = if notation.is_empty() {
-                super::fmt(&c.answer)
-            } else {
-                notation
-            };
-            let changes = [
-                super::sizes(&c.changes),
-                super::moved(&c.changes, c.axis)
-                    .map(|m| format!("moved {m}"))
-                    .unwrap_or_default(),
-            ]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("; ");
-            let changes = if changes.is_empty() {
-                "changed"
-            } else {
-                &changes
-            };
-            format!("{feature} {changes}, so its {notation} requirement may no longer fit")
-        })
+}
+
+/// The faces *scene*'s requirements state something on: each requirement's faces, its own and
+/// those it is measured from (datum references aside, as for pairing). A part-level requirement
+/// (a general tolerance) holds no face.
+pub(super) fn stated_faces(scene: &Value) -> BTreeSet<usize> {
+    items(scene)
+        .into_iter()
+        .flat_map(|i| i.faces.into_iter().chain(i.on_faces))
         .collect()
+}
+
+// One line per feature and change: `… diameter 3 → 3.4, so its ⌀3.4 H11 and ⌖ ⌀0.2Ⓜ A B C
+// requirements may no longer fit`.
+pub(super) fn check_lines(checks: &[super::Check], features: &[Feature]) -> Vec<String> {
+    let mut lines: Vec<(String, String, Vec<String>)> = Vec::new();
+    // Those listed for a face, a line per face: `face 4 (datum A) moved 2 mm outward, so these
+    // may no longer fit: #1 A (on it), #2 ∥ 0.05 A (cites A)`.
+    let mut faces: Vec<(String, Vec<String>)> = Vec::new();
+    for c in checks {
+        let Some(f) = &c.face else { continue };
+        let mut head = format!("face {}", f.old);
+        if !f.datums.is_empty() {
+            head += &format!(" (datum {})", f.datums.join(", "));
+        }
+        head += &format!(" {}", f.change);
+        let named = format!(
+            "{}{} ({})",
+            c.number.map_or(String::new(), |n| format!("#{n} ")),
+            c.requirement,
+            f.how
+        );
+        match faces.iter_mut().find(|(h, _)| *h == head) {
+            Some((_, named_)) => named_.push(named),
+            None => faces.push((head, vec![named])),
+        }
+    }
+    for c in checks.iter().filter(|c| c.face.is_none()) {
+        let feature = features
+            .iter()
+            .find(|f| f.id == c.feature)
+            .map(|f| super::describe(f).0)
+            .unwrap_or_else(|| c.feature.clone());
+        let notation = c.requirement.clone();
+        let changes = [
+            super::sizes(&c.changes),
+            super::moved(&c.changes, c.axis)
+                .map(|m| format!("moved {m}"))
+                .unwrap_or_default(),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+        let changes = if changes.is_empty() {
+            "changed".to_string()
+        } else {
+            changes
+        };
+        match lines
+            .iter_mut()
+            .find(|(f, ch, _)| *f == feature && *ch == changes)
+        {
+            Some((_, _, notations)) => {
+                if !notations.contains(&notation) {
+                    notations.push(notation);
+                }
+            }
+            None => lines.push((feature, changes, vec![notation])),
+        }
+    }
+    lines
+        .into_iter()
+        .map(|(feature, changes, notations)| {
+            let (last, rest) = notations.split_last().expect("one at least");
+            let (named, requirement) = if rest.is_empty() {
+                (last.clone(), "requirement")
+            } else {
+                (format!("{} and {last}", rest.join(", ")), "requirements")
+            };
+            // A size change follows a colon; a move or a bare change reads on: `… blind holes:
+            // diameter 3 → 3.4`, `… through hole moved X −15`.
+            let sep = if changes == "changed" || changes.starts_with("moved") {
+                " "
+            } else {
+                ": "
+            };
+            format!("{feature}{sep}{changes}, so its {named} {requirement} may no longer fit")
+        })
+        .chain(
+            faces
+                .into_iter()
+                .map(|(head, named)| format!("{head}, so {} may no longer fit", named.join(", "))),
+        )
+        .collect()
+}
+
+// The datum row ids a tolerance's datum system cites, in order.
+fn cited_datums(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(object) => {
+            for (key, v) in object {
+                match (key.as_str(), v.as_str()) {
+                    ("datum", Some(id)) if !out.iter().any(|o| o == id) => out.push(id.into()),
+                    _ => cited_datums(v, out),
+                }
+            }
+        }
+        Value::Array(array) => array.iter().for_each(|v| cited_datums(v, out)),
+        _ => {}
+    }
+}
+
+/// What happened to an old face that changed (see [`face_changes`]).
+#[derive(Clone, Debug)]
+pub(crate) struct FaceChanged {
+    /// In words: `moved 2 mm outward`, `trimmed, area 5921.46 → 5696.46 mm²`.
+    pub change: String,
+    /// What it became: one face, the candidates where that can't be told, none where gone.
+    pub new: Vec<usize>,
+    /// Only its boundary changed (trimmed or extended): it counts only where a datum is on it.
+    pub trimmed: bool,
+}
+
+/// Each old face that changed, by its index (#408), for [`face_checks`] and for `carry`: it
+/// moved or turned, is gone, can't be told, or became another kind of surface. A radius alone
+/// is a size, its feature's own check, and is left out. A face only trimmed or extended (the
+/// same surface, another boundary) is listed with `trimmed`: it counts only where a datum is on
+/// it, since what the datum locates is then a different face (Paul, 3 Dec: always `decide`).
+pub(crate) fn face_changes(
+    corr: &quiddity::correspondence::Correspondence,
+    analyses: (&Value, &Value),
+) -> BTreeMap<usize, FaceChanged> {
+    use quiddity::correspondence::Class;
+    let area = |analysis: &Value, face: usize| analysis["faces"][face]["area"].as_f64();
+    let kind = |analysis: &Value, face: usize| analysis["faces"][face]["kind"].clone();
+    let mut changed = BTreeMap::new();
+    for e in &corr.faces {
+        let mut says = Vec::new();
+        match e.class {
+            Class::Orphaned => says.push("removed".to_string()),
+            Class::Ambiguous => says.push("can't tell which face it became".to_string()),
+            Class::Carried | Class::Adapted | Class::New => {}
+            // A class this build does not know is a change, never a known one (as
+            // `other_faces` reports it).
+            _ => says.push("changed in a way this build does not know".to_string()),
+        }
+        if let Some(d) = e.offset.filter(|d| d.abs() >= 0.005) {
+            says.push(format!(
+                "moved {} mm {}",
+                super::num(d.abs()),
+                if d > 0.0 { "outward" } else { "inward" }
+            ));
+        }
+        if let Some(t) = e.tilt {
+            says.push(format!("turned {}°", super::num(t)));
+        }
+        if e.axis_move.is_some() {
+            says.push("its axis moved".to_string());
+        }
+        if says.is_empty() && e.moved == Some(true) {
+            says.push("moved".to_string());
+        }
+        // Only an adapted face is trimmed: in an unaligned result quiddity marks every carried
+        // face `trimmed` (the same surface in the same place), which is no change at all.
+        let trimmed = says.is_empty() && e.trimmed && e.class == Class::Adapted;
+        if let Some(n) = e.new
+            && kind(analyses.0, e.old) != kind(analyses.1, n)
+        {
+            says.push(format!(
+                "became a {}",
+                kind(analyses.1, n).as_str().unwrap_or("other surface")
+            ));
+        }
+        let areas = e
+            .new
+            .and_then(|n| Some([area(analyses.0, e.old)?, area(analyses.1, n)?]))
+            .filter(|[a, b]| (a - b).abs() >= 0.005);
+        if trimmed {
+            says.push(
+                match areas {
+                    Some([a, b]) if b > a => "extended",
+                    Some(_) => "trimmed",
+                    None => "boundary changed",
+                }
+                .to_string(),
+            );
+        }
+        if says.is_empty() {
+            continue;
+        }
+        if let Some([a, b]) = areas {
+            says.push(format!("area {} → {} mm²", super::num(a), super::num(b)));
+        }
+        let new = match (e.new, e.class) {
+            (_, Class::Ambiguous) => e.candidates.clone(),
+            (Some(n), _) => vec![n],
+            _ => Vec::new(),
+        };
+        changed.insert(
+            e.old,
+            FaceChanged {
+                change: says.join(", "),
+                new,
+                trimmed,
+            },
+        );
+    }
+    changed
+}
+
+/// The old file's requirements resting on an old face that changed (see [`face_changes`]),
+/// each as the new file states it: on the face, measured from it, or citing a datum on it. A
+/// requirement the new file no longer states is not listed: its removal is a change of its own.
+fn face_checks(
+    old: &[Item],
+    new: &[Item],
+    pairs: &BTreeMap<usize, usize>,
+    changes: &BTreeMap<usize, FaceChanged>,
+) -> Vec<super::Check> {
+    // Each old datum's letter by its faces.
+    let mut datums: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for d in old.iter().filter(|i| i.kind == "datum") {
+        for &f in &d.faces {
+            datums.entry(f).or_default().push(d.text.clone());
+        }
+    }
+    let changed: BTreeMap<usize, (FaceCheck, bool)> = changes
+        .iter()
+        .map(|(&f, c)| {
+            let face = FaceCheck {
+                old: f,
+                new: c.new.clone(),
+                datums: datums.get(&f).cloned().unwrap_or_default(),
+                change: c.change.clone(),
+                how: String::new(),
+            };
+            (f, (face, c.trimmed))
+        })
+        .collect();
+    let datum_faces = |id: &str| -> Vec<usize> {
+        old.iter()
+            .filter(|d| d.kind == "datum" && d.id == id)
+            .flat_map(|d| d.faces.iter().copied())
+            .collect()
+    };
+    let mut checks = Vec::new();
+    for (i, was) in old.iter().enumerate() {
+        let Some(now) = pairs.get(&i).map(|&j| &new[j]) else {
+            continue;
+        };
+        let own = if was.on_faces.is_empty() {
+            &was.faces
+        } else {
+            &was.on_faces
+        };
+        let mut rests: Vec<(usize, String)> = own.iter().map(|&f| (f, "on it".into())).collect();
+        rests.extend(
+            was.reference_faces
+                .iter()
+                .map(|&f| (f, "measured from it".into())),
+        );
+        for id in &was.cited {
+            let letter = old
+                .iter()
+                .find(|d| d.kind == "datum" && &d.id == id)
+                .map_or_else(|| id.clone(), |d| d.text.clone());
+            rests.extend(
+                datum_faces(id)
+                    .into_iter()
+                    .map(|f| (f, format!("cites {letter}"))),
+            );
+        }
+        let Some((face, how)) = rests.into_iter().find_map(|(f, how)| {
+            let (face, trimmed) = changed.get(&f)?;
+            (!*trimmed || !face.datums.is_empty()).then(|| (face.clone(), how))
+        }) else {
+            continue;
+        };
+        checks.push(super::Check {
+            number: now.number,
+            id: now.id.clone(),
+            requirement: now.text.clone(),
+            feature: String::new(),
+            changes: BTreeMap::new(),
+            axis: None,
+            face: Some(FaceCheck { how, ..face }),
+        });
+    }
+    checks
+}
+
+/// The old face a requirement rests on that changed (see [`super::Check::face`]).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct FaceCheck {
+    /// The face's index on the old part.
+    pub old: usize,
+    /// What it became on the new part: one face, the candidates where that can't be told, or
+    /// none where it is gone.
+    pub new: Vec<usize>,
+    /// The datums the old file states on it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub datums: Vec<String>,
+    /// What happened to it, in words: `moved 2 mm outward`, `trimmed, area 5921.46 → 5696.46
+    /// mm²`.
+    pub change: String,
+    /// How the requirement rests on it: `on it`, `measured from it`, `cites A`.
+    pub how: String,
+}
+
+/// What a file states of the whole part outside the PMI rows, which have ids: its material, the
+/// standards it applies and its default number of decimal places. Each is compared by its words.
+fn part_statements(pmi: &Value, rows: &BTreeMap<&str, (&str, &Value)>) -> Vec<Item> {
+    let item = |id: String, kind: &str, text: String| Item {
+        // A different standard is a different requirement, never the old one changed.
+        match_kind: id.clone(),
+        id,
+        number: None,
+        kind: kind.into(),
+        dimension_role: None,
+        reference_faces: Vec::new(),
+        on_faces: Vec::new(),
+        cited: Vec::new(),
+        status: "stated".into(),
+        faces: Vec::new(),
+        text,
+        cells: json!([]),
+        semantic: Value::Null,
+    };
+    let mut result = Vec::new();
+    let material = &pmi["material"];
+    if let Some(id) = material["id"].as_str() {
+        let mut text = format!("MATERIAL: {id}");
+        if let Some(name) = material["name"].as_str().filter(|name| *name != id) {
+            text += &format!(" ({name})");
+        }
+        let density = resolve(&material["density"], rows, 0, false);
+        if let Some(value) = density["value"].as_str() {
+            text += &format!(
+                ", density {} {}",
+                plain(value),
+                unit_words(&density["unit"])
+            );
+        }
+        result.push(item("part.material".into(), "material", text));
+    }
+    // One item per document, with each edition of it the file applies.
+    let mut documents: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for standard in pmi["standards"].as_array().into_iter().flatten() {
+        let edition = standard["edition"].as_str();
+        let document = standard["document"].as_str().filter(|d| !d.is_empty());
+        let Some(document) = document.or(edition) else {
+            continue;
+        };
+        documents.entry(document).or_default().extend(edition);
+    }
+    for (document, editions) in documents {
+        let editions: Vec<_> = editions.into_iter().collect();
+        let text = if editions.is_empty() {
+            document.to_owned()
+        } else if editions.iter().all(|e| e.contains(document)) {
+            editions.join(", ")
+        } else {
+            format!("{document} {}", editions.join(", "))
+        };
+        let id = format!("standard:{document}");
+        result.push(item(id, "standard", format!("STANDARD: {text}")));
+    }
+    if let Some(n) = pmi["decimal_places"].as_u64() {
+        let text = format!("DEFAULT DECIMAL PLACES: {n}");
+        result.push(item("part.decimal_places".into(), "decimal_places", text));
+    }
+    result
+}
+
+/// A decimal written out, however the file spells it, with every digit it states: `+4.430` and
+/// `443E-2` are `4.43`.
+fn plain(decimal: &str) -> String {
+    let (mantissa, exponent) = decimal.split_once(['e', 'E']).unwrap_or((decimal, "0"));
+    let (sign, mantissa) = match mantissa.strip_prefix('-') {
+        Some(mantissa) => ("-", mantissa),
+        None => ("", mantissa.trim_start_matches('+')),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    // An exponent no density or unit has is left as it is spelled.
+    let Some(exponent) = exponent
+        .parse::<i32>()
+        .ok()
+        .filter(|e| e.unsigned_abs() <= 40)
+    else {
+        return decimal.to_owned();
+    };
+    let shift = exponent.unsigned_abs() as usize;
+    let (mut whole, mut fraction) = (whole.to_owned(), fraction.to_owned());
+    for _ in 0..shift {
+        if exponent > 0 {
+            whole.push(if fraction.is_empty() {
+                '0'
+            } else {
+                fraction.remove(0)
+            });
+        } else {
+            fraction.insert(0, whole.pop().unwrap_or('0'));
+        }
+    }
+    let whole = whole.trim_start_matches('0');
+    let whole = if whole.is_empty() { "0" } else { whole };
+    match fraction.trim_end_matches('0') {
+        "" => format!("{sign}{whole}"),
+        fraction => format!("{sign}{whole}.{fraction}"),
+    }
+}
+
+/// A derived unit in words, whatever the order and case the file gives it: `gram/centimetre^3`.
+fn unit_words(unit: &Value) -> String {
+    let (mut over, mut under) = (Vec::new(), Vec::new());
+    for factor in unit.as_array().into_iter().flatten() {
+        let name = factor[0].as_str().unwrap_or_default().to_lowercase();
+        let power = plain(factor[1].as_str().unwrap_or_default());
+        let (side, power) = match power.strip_prefix('-') {
+            Some(power) => (&mut under, power),
+            None => (&mut over, power.as_str()),
+        };
+        side.push(match power {
+            "1" => name,
+            _ => format!("{name}^{power}"),
+        });
+    }
+    over.sort();
+    under.sort();
+    let mut text = over.join(" ");
+    for name in under {
+        text += &format!("/{name}");
+    }
+    text
 }
 
 fn items(scene: &Value) -> Vec<Item> {
@@ -248,7 +681,7 @@ fn items(scene: &Value) -> Vec<Item> {
         } else {
             text
         };
-        let cells = if notation.is_some() {
+        let cells = if notation.is_some() && collection != "dimensions" {
             // The block's cells include other requirements. Own notation and
             // semantic fields already capture every change to this note.
             json!([])
@@ -314,7 +747,12 @@ fn items(scene: &Value) -> Vec<Item> {
                 primary.dedup();
                 primary
             },
-            status: meta["status"].as_str().unwrap_or("existing").into(),
+            cited: {
+                let mut cited = Vec::new();
+                cited_datums(&value["datums"], &mut cited);
+                cited
+            },
+            status: meta["status"].as_str().unwrap_or("stated").into(),
             faces,
             text,
             cells,
@@ -336,7 +774,87 @@ fn items(scene: &Value) -> Vec<Item> {
             },
         });
     }
+    // A thread manufacturing attribute is the thread's own note only when its
+    // scene identity, support and drawing wording all agree. Fold before pairing,
+    // retaining its semantics so a manufacturing-only edit still changes the
+    // thread. Keep the scenes themselves intact for callouts and semantic clients.
+    let threads: BTreeMap<_, _> = result
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.kind == "thread")
+        .map(|(i, item)| (item.id.as_str(), i))
+        .collect();
+    let mut folded = BTreeSet::new();
+    let mut manufacturing = BTreeMap::<usize, Vec<Value>>::new();
+    for (i, note) in result.iter().enumerate() {
+        if !rows
+            .get(note.id.as_str())
+            .is_some_and(|(collection, value)| {
+                *collection == "attributes" && value["name"] == "thread manufacturing"
+            })
+        {
+            continue;
+        }
+        let Some((owner, occurrence)) = note
+            .id
+            .strip_prefix("attribute:")
+            .and_then(|id| id.rsplit_once(":thread manufacturing:"))
+        else {
+            continue;
+        };
+        let Some(&thread) = threads.get(owner) else {
+            continue;
+        };
+        if occurrence.parse::<usize>().is_ok()
+            && !note.text.is_empty()
+            && note.text == result[thread].text
+            && note.faces == result[thread].faces
+        {
+            folded.insert(i);
+            manufacturing
+                .entry(thread)
+                .or_default()
+                .push(note.semantic.clone());
+        }
+    }
     result
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, mut item)| {
+            if folded.contains(&i) {
+                return None;
+            }
+            if let Some(notes) = manufacturing.remove(&i) {
+                item.semantic = json!({"thread":item.semantic, "manufacturing":notes});
+            }
+            Some(item)
+        })
+        .chain(part_statements(&scene["pmi"]["pmi"], &rows))
+        .collect()
+}
+
+// Whether two requirements of one kind measure different things: the old one's controlled
+// faces or reference, each face found on the new part, are not the new one's. The last-resort
+// pairing by kind is for requirements whose faces cannot be followed, never for these.
+fn measures_elsewhere(was: &Item, now: &Item, faces: &BTreeMap<usize, Bind>) -> bool {
+    let exactly = |support: &[usize]| -> Option<Vec<usize>> {
+        let mut result = support
+            .iter()
+            .map(|f| match faces.get(f) {
+                Some(Bind::To(n)) => Some(*n),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        result.sort_unstable();
+        result.dedup();
+        Some(result)
+    };
+    [
+        (&was.on_faces, &now.on_faces),
+        (&was.reference_faces, &now.reference_faces),
+    ]
+    .into_iter()
+    .any(|(a, b)| !a.is_empty() && exactly(a).is_some_and(|m| m != *b))
 }
 
 fn mapped(support: &[usize], faces: &BTreeMap<usize, Bind>) -> Option<Vec<usize>> {
@@ -353,6 +871,23 @@ fn mapped(support: &[usize], faces: &BTreeMap<usize, Bind>) -> Option<Vec<usize>
     result.sort_unstable();
     result.dedup();
     Some(result)
+}
+
+// Whether a same-id pairing of items whose support did not map whole contradicts the known
+// face correspondence: a surviving face mapped outside the new support, or a new face that is
+// another old face's image (recognition reused a face-derived id for another feature).
+fn contradicts(was: &Item, now: &Item, faces: &BTreeMap<usize, Bind>) -> bool {
+    was.faces.iter().any(|face| match faces.get(face) {
+        Some(Bind::To(to)) => !now.faces.contains(to),
+        _ => false,
+    }) || now.faces.iter().any(|to| {
+        let mut from = faces
+            .iter()
+            .filter(|(_, bind)| **bind == Bind::To(*to))
+            .map(|(old, _)| old)
+            .peekable();
+        from.peek().is_some() && !from.any(|old| was.faces.contains(old))
+    })
 }
 
 // Missing provenance in a CAD requirement is not evidence of a different role.
@@ -393,12 +928,28 @@ fn rotate_roles(items: &mut [Item], rotation: &[[f64; 3]; 3]) {
 // the same hole can support both a member pitch and a location to the whole pattern.
 // Stated measurement roles distinguish bore/counterbore sizes and location axes;
 // values, generated ids and fresh characteristic numbers are never growth evidence.
+//
+// A dimension with no stated role (a general plane length) grows only on one side, the other
+// side exactly its mapped faces: the same measurement from a support that gained a face, such
+// as a curved end the chamfer now also touches (gramil's end:0 to end:0.1, #314).
 fn support_growth(was: &Item, now: &Item, faces: &BTreeMap<usize, Bind>) -> bool {
-    if !compatible(was, now)
-        || was.dimension_role.is_none()
-        || was.dimension_role != now.dimension_role
-    {
+    if !compatible(was, now) || was.dimension_role != now.dimension_role {
         return false;
+    }
+    if was.dimension_role.is_none() {
+        let exact = |old: &[usize], new: &[usize]| {
+            !old.is_empty() && mapped(old, faces).is_some_and(|m| m == new)
+        };
+        let grown = |old: &[usize], new: &[usize]| {
+            mapped(old, faces).is_some_and(|m| {
+                !m.is_empty() && m.len() < new.len() && m.iter().all(|f| new.contains(f))
+            })
+        };
+        return was.kind == "dimension"
+            && ((exact(&was.on_faces, &now.on_faces)
+                && grown(&was.reference_faces, &now.reference_faces))
+                || (grown(&was.on_faces, &now.on_faces)
+                    && exact(&was.reference_faces, &now.reference_faces)));
     }
     let subset = |old: &[usize], new: &[usize]| {
         mapped(old, faces).is_some_and(|mapped| {
@@ -425,6 +976,49 @@ fn compare(
     new_features: &[Feature],
     carried_numbers: bool,
 ) -> Vec<PmiItemChange> {
+    let pairs = pair(old, new, faces, carried_numbers);
+    let used: BTreeSet<usize> = pairs.values().copied().collect();
+    compare_paired(
+        old,
+        new,
+        faces,
+        (old_features, new_features),
+        carried_numbers,
+        (&pairs, &used),
+    )
+}
+
+// Whether a paired requirement is unchanged: the same notation, cells, semantic fields and
+// (mapped) support.
+fn same(was: &Item, now: &Item, faces: &BTreeMap<usize, Bind>) -> bool {
+    was.text == now.text
+        && was.cells == now.cells
+        && was.semantic == now.semantic
+        && !support_changed(was, now, faces)
+}
+
+fn support_changed(was: &Item, now: &Item, faces: &BTreeMap<usize, Bind>) -> bool {
+    was.faces
+        .iter()
+        .map(|face| match faces.get(face) {
+            Some(Bind::To(face)) => Some(*face),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .is_some_and(|mut mapped| {
+            mapped.sort_unstable();
+            mapped.dedup();
+            mapped != now.faces
+        })
+}
+
+// Old requirement index → new requirement index, strongest evidence first.
+fn pair(
+    old: &[Item],
+    new: &[Item],
+    faces: &BTreeMap<usize, Bind>,
+    carried_numbers: bool,
+) -> BTreeMap<usize, usize> {
     let mut pairs = BTreeMap::new();
     let mut used = BTreeSet::new();
     // Complete each stronger pass before any weaker match can consume its candidate.
@@ -436,6 +1030,20 @@ fn compare(
             .collect::<Vec<_>>()
         {
             let mapped = mapped(&was.faces, faces);
+            // A fresh characteristic number is the id of a numbered requirement, and no evidence:
+            // it may not choose between new requirements the face matching cannot tell apart
+            // (a replaced pattern's bore and bolt-circle diameters on the same holes).
+            let fresh_tie = !carried_numbers
+                && was.number.is_some_and(|n| was.id == n.to_string())
+                && mapped.as_ref().is_some_and(|f| {
+                    new.iter()
+                        .enumerate()
+                        .filter(|(j, now)| {
+                            !used.contains(j) && now.match_kind == was.match_kind && now.faces == *f
+                        })
+                        .count()
+                        > 1
+                });
             let candidates: Vec<_> = new
                 .iter()
                 .enumerate()
@@ -445,17 +1053,24 @@ fn compare(
                             0 => was.number.is_some() && was.number == now.number,
                             1 => {
                                 was.id == now.id
+                                    && !fresh_tie
                                     && ((carried_numbers
                                         && was.number.is_some()
                                         && now.number.is_some())
-                                        || mapped.as_ref().is_none_or(|f| *f == now.faces))
+                                        || match &mapped {
+                                            Some(f) => *f == now.faces,
+                                            None => !contradicts(was, now, faces),
+                                        })
                             }
                             2 => {
+                                // A datum is its faces: one relettered on them is that datum
+                                // changed, though the writer numbered it afresh.
                                 mapped.as_ref().is_some_and(|f| *f == now.faces)
-                                    && !(carried_numbers
-                                        && was.number.is_some()
-                                        && now.number.is_some()
-                                        && was.number != now.number)
+                                    && (was.kind == "datum"
+                                        || !(carried_numbers
+                                            && was.number.is_some()
+                                            && now.number.is_some()
+                                            && was.number != now.number))
                             }
                             3 => {
                                 support_growth(was, now, faces)
@@ -466,6 +1081,7 @@ fn compare(
                             }
                             _ => {
                                 was.match_kind == now.match_kind
+                                    && !measures_elsewhere(was, now, faces)
                                     && !(carried_numbers
                                         && was.number.is_some()
                                         && now.number.is_some()
@@ -528,6 +1144,17 @@ fn compare(
             }
         }
     }
+    pairs
+}
+
+fn compare_paired(
+    old: &[Item],
+    new: &[Item],
+    faces: &BTreeMap<usize, Bind>,
+    (old_features, new_features): (&[Feature], &[Feature]),
+    carried_numbers: bool,
+    (pairs, used): (&BTreeMap<usize, usize>, &BTreeSet<usize>),
+) -> Vec<PmiItemChange> {
     let change = |class: &str, was: Option<&Item>, now: Option<&Item>, reason: Option<String>| {
         let Some(item) = now.or(was) else {
             unreachable!("a change has an item")
@@ -565,57 +1192,50 @@ fn compare(
             old: was.map(|p| p.text.clone()),
             new: now.map(|p| p.text.clone()),
             reason,
+            detail: None,
         }
     };
     let mut result = Vec::new();
     for (i, was) in old.iter().enumerate() {
         if let Some(&j) = pairs.get(&i) {
             let now = &new[j];
-            let support_changed = was
-                .faces
-                .iter()
-                .map(|face| match faces.get(face) {
-                    Some(Bind::To(face)) => Some(*face),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()
-                .is_some_and(|mut mapped| {
-                    mapped.sort_unstable();
-                    mapped.dedup();
-                    mapped != now.faces
-                });
-            if was.text != now.text
-                || was.cells != now.cells
-                || was.semantic != now.semantic
-                || support_changed
-            {
-                let reason = (was.text == now.text).then(|| {
+            let support_changed = support_changed(was, now, faces);
+            let renumbered = (was.number != now.number).then(|| {
+                format!(
+                    "characteristic number {} → {}",
+                    was.number.map_or("none".into(), |n| format!("#{n}")),
+                    now.number.map_or("none".into(), |n| format!("#{n}"))
+                )
+            });
+            // One row per requirement: a changed requirement that was also renumbered is
+            // `changed`, its reason naming the number change; `renumbered` is a number change
+            // alone (the requirement itself unchanged).
+            if !same(was, now, faces) {
+                let why = (was.text == now.text).then(|| {
                     if support_changed {
-                        "support changed".into()
+                        "support changed".to_string()
                     } else {
-                        "semantic fields changed".into()
+                        "semantic fields changed".to_string()
                     }
                 });
+                let reason = match (why, renumbered) {
+                    (Some(why), Some(number)) => Some(format!("{why}; {number}")),
+                    (why, number) => why.or(number),
+                };
                 result.push(change("changed", Some(was), Some(now), reason));
-            }
-            if was.number != now.number {
-                result.push(change(
-                    "renumbered",
-                    Some(was),
-                    Some(now),
-                    Some(format!(
-                        "characteristic number {} → {}",
-                        was.number.map_or("none".into(), |n| format!("#{n}")),
-                        now.number.map_or("none".into(), |n| format!("#{n}"))
-                    )),
-                ));
+            } else if renumbered.is_some() {
+                result.push(change("renumbered", Some(was), Some(now), renumbered));
             }
         } else {
+            // Only a carried history retires a number. Fresh plan numbers are reserved by
+            // nothing: the new plan may give the removed item's number to another item.
             result.push(change(
                 "removed",
                 Some(was),
                 None,
-                was.number.map(|_| "retired".into()),
+                was.number
+                    .filter(|_| carried_numbers)
+                    .map(|_| "retired".into()),
             ));
         }
     }
@@ -633,106 +1253,235 @@ fn compare(
     result
 }
 
+/// The comparison of the two files' requirements (see [`diff`]).
+pub(super) struct Compared {
+    pub items: Vec<PmiItemChange>,
+    /// Each file's `pmiScene`, whose ids the items use.
+    pub scenes: PmiScenes,
+    /// The new file's requirements as compared (its own PMI, its own ids).
+    pub new_file: Value,
+    /// The new file's scene ids by its own ids.
+    pub new_ids: BTreeMap<String, String>,
+    /// Its requirements resting on a face that changed (see [`face_checks`]).
+    pub face_checks: Vec<super::Check>,
+}
+
+/// Each row's `pmiScene` id by its id in the file's own scene: the two read the same PMI
+/// rows in the same order (the file scene leaves out the stored answers' row). Rows are matched
+/// by position only while both scenes hold the same collections, the same number of rows in
+/// each and rows of the same kind; otherwise none is renamed and the file's own ids stand.
+fn scene_ids(file: &Value, scene: &Value) -> BTreeMap<String, String> {
+    let answers = |row: &&Value| row["value"]["name"] == crate::resume::NAME;
+    let rows = |s: &Value| -> BTreeMap<String, Vec<Value>> {
+        s["pmi"]["pmi"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(collection, rows)| {
+                let kept = rows
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| !answers(r))
+                    .cloned()
+                    .collect();
+                (collection.clone(), kept)
+            })
+            .filter(|(_, rows): &(String, Vec<Value>)| !rows.is_empty())
+            .collect()
+    };
+    let (mine, theirs) = (rows(file), rows(scene));
+    let alike = mine.len() == theirs.len()
+        && mine.iter().all(|(collection, rows)| {
+            theirs.get(collection).is_some_and(|other| {
+                other.len() == rows.len()
+                    && rows
+                        .iter()
+                        .zip(other)
+                        .all(|(a, b)| a["value"]["kind"] == b["value"]["kind"])
+            })
+        });
+    if !alike {
+        return BTreeMap::new();
+    }
+    let mut ids = BTreeMap::new();
+    for (collection, rows) in &mine {
+        for (a, b) in rows.iter().zip(&theirs[collection]) {
+            if let (Some(a), Some(b)) = (a["id"].as_str(), b["id"].as_str()) {
+                ids.insert(a.to_owned(), b.to_owned());
+            }
+        }
+    }
+    ids
+}
+
+/// Each file's own requirements, compared through the face matching: the files' PMI and nothing
+/// else (ADR P11), read the same whoever wrote it. Characteristic numbers pair requirements only
+/// where the new file continues the old file's number history. The pairing never reads stored
+/// answers; the items then take each file's `pmiScene` ids and statuses, as the editor shows them.
 pub(super) fn diff(
     old: &LoadedPart,
     new: &LoadedPart,
     analyses: (&Value, &Value),
-    given: Option<&Map<String, Value>>,
-    carried: &Map<String, Value>,
+    corr: &quiddity::correspondence::Correspondence,
     correspondence: (&BTreeMap<usize, Bind>, Option<&[[f64; 3]; 3]>),
     features: (&[Feature], &[Feature]),
-) -> api::Result<(Vec<PmiItemChange>, PmiScenes)> {
+) -> api::Result<Compared> {
     let (faces, rotation) = correspondence;
-    let old_items = |scene: &Value| {
-        let mut items = items(scene);
-        if let Some(rotation) = rotation {
-            rotate_roles(&mut items, rotation);
-        }
-        items
+    let error = |e: String| api::Error::Analysis(e);
+    let before = Scene::of_file(old)
+        .map_err(error)?
+        .file_comparison(old)
+        .map_err(error)?;
+    let destination = Scene::of_file(new).map_err(error)?;
+    let after = destination.file_comparison(new).map_err(error)?;
+    let mut before_items = items(&before);
+    if let Some(rotation) = rotation {
+        rotate_roles(&mut before_items, rotation);
+    }
+    let after_items = items(&after);
+    // The old file's number history, read on the new part through the face matching.
+    let mut transport = Map::new();
+    crate::characteristics::carry_revision(old, new, corr, &mut transport).map_err(error)?;
+    let carried_numbers = after_items.iter().any(|i| i.number.is_some())
+        && destination.carries_numbers(&transport).map_err(error)?;
+    let face_checks = face_checks(
+        &before_items,
+        &after_items,
+        &pair(&before_items, &after_items, faces, carried_numbers),
+        &face_changes(corr, analyses),
+    );
+    let mut changes = compare(
+        &before_items,
+        &after_items,
+        faces,
+        features.0,
+        features.1,
+        carried_numbers,
+    );
+    // The editor's scenes, for the ids and statuses the report gives.
+    let labelled = |part: &LoadedPart, analysis: &Value, features: &[Feature]| {
+        Scene::with(part, Some(features))
+            .and_then(|scene| scene.comparison(part, analysis, None))
+            .map_err(error)
     };
-    let destination = Scene::new(new).map_err(api::Error::Analysis)?;
-    let carried_numbers = destination
-        .carries_numbers(carried)
-        .map_err(api::Error::Analysis)?;
-    let scene = |part: &LoadedPart, analysis: &Value, answers| {
-        if std::ptr::eq(part, new) {
-            destination.comparison(part, analysis, answers)
+    let (old_scene, new_scene) = (
+        labelled(old, analyses.0, features.0)?,
+        labelled(new, analyses.1, features.1)?,
+    );
+    let (old_ids, new_ids) = (
+        scene_ids(&before, &old_scene),
+        scene_ids(&after, &new_scene),
+    );
+    let named =
+        |ids: &BTreeMap<String, String>, id: &str| ids.get(id).cloned().unwrap_or(id.into());
+    for c in &mut changes {
+        let status =
+            |scene: &Value, id: &str| scene["specify"][id]["status"].as_str().map(str::to_owned);
+        if c.class == "removed" {
+            c.id = named(&old_ids, &c.id);
+            if let Some(s) = status(&old_scene, &c.id) {
+                c.status = s;
+            }
+        } else if c.class == "added" {
+            c.id = named(&new_ids, &c.id);
+            if let Some(s) = status(&new_scene, &c.id) {
+                c.status = s;
+            }
         } else {
-            Scene::new(part).and_then(|scene| scene.comparison(part, analysis, answers))
-        }
-        .map_err(api::Error::Analysis)
-    };
-    let (old_analysis, new_analysis) = analyses;
-    let before = scene(old, old_analysis, given)?;
-    let before_items = old_items(&before);
-    let projected = scene(new, new_analysis, (!carried.is_empty()).then_some(carried))?;
-    let (mut changes, after) = if new_analysis["resume"].is_object() {
-        let actual = scene(new, new_analysis, None)?;
-        let mut changes = compare(
-            &before_items,
-            &items(&actual),
-            faces,
-            features.0,
-            features.1,
-            carried_numbers,
-        );
-        // Compare the two plans too: generated requirements can follow geometry
-        // without any answer changing. File edits own the final requirement when
-        // they differ; otherwise retain the geometry-derived change from the plan.
-        let source = given.or_else(|| old_analysis["resume"]["answers"].as_object());
-        if let Some(source) = source {
-            let old_plan = scene(old, old_analysis, Some(source))?;
-            for mut change in compare(
-                &old_items(&old_plan),
-                &items(&projected),
-                faces,
-                features.0,
-                features.1,
-                carried_numbers,
-            ) {
-                if !changes.iter().any(|actual| {
-                    actual.id == change.id
-                        || (actual.number.is_some() && actual.number == change.number)
-                }) {
-                    change.reason = Some("carried requirement differs from the new file".into());
-                    changes.push(change);
-                }
+            let was = named(&old_ids, c.old_id.as_deref().unwrap_or(&c.id));
+            c.id = named(&new_ids, &c.id);
+            c.old_id = (was != c.id).then_some(was);
+            if let Some(s) = status(&new_scene, &c.id) {
+                c.status = s;
             }
         }
-        (changes, actual)
-    } else {
-        (
-            compare(
-                &before_items,
-                &items(&projected),
-                faces,
-                features.0,
-                features.1,
-                carried_numbers,
-            ),
-            projected,
-        )
-    };
-    changes.sort_by(|a, b| {
-        (a.number.is_none(), a.number, &a.id, &a.class).cmp(&(
-            b.number.is_none(),
-            b.number,
-            &b.id,
-            &b.class,
-        ))
-    });
-    Ok((
-        changes,
-        PmiScenes {
-            old: before,
-            new: after,
+    }
+    Ok(Compared {
+        items: changes,
+        scenes: PmiScenes {
+            old: old_scene,
+            new: new_scene,
         },
-    ))
+        new_file: after,
+        new_ids,
+        face_checks,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_decimal_reads_the_same_however_it_is_spelled_and_keeps_every_digit() {
+        for (spelled, read) in [
+            ("4.43", "4.43"),
+            ("+4.430", "4.43"),
+            ("443E-2", "4.43"),
+            ("0.0443e+2", "4.43"),
+            ("-3.", "-3"),
+            ("1.", "1"),
+            ("7.85E-3", "0.00785"),
+            ("2.7E3", "2700"),
+            ("0.0", "0"),
+            ("4.4300000000000001", "4.4300000000000001"),
+            ("1E999999999", "1E999999999"),
+            ("1.0E-2147483648", "1.0E-2147483648"),
+        ] {
+            assert_eq!(plain(spelled), read);
+        }
+    }
+
+    #[test]
+    fn scene_ids_rename_only_scenes_that_hold_the_same_rows() {
+        let scene = |rows: Value| json!({"pmi": {"pmi": rows}});
+        let file = scene(json!({
+            "dimensions": [{"id": "7", "value": {"kind": {"size": {}}}}],
+            "tolerances": [{"id": "8", "value": {"kind": "flatness"}}],
+        }));
+        let same = scene(json!({
+            "dimensions": [{"id": "size:holes:9", "value": {"kind": {"size": {}}}}],
+            "tolerances": [{"id": "flatness:4", "value": {"kind": "flatness"}}],
+        }));
+        assert_eq!(scene_ids(&file, &same)["7"], "size:holes:9");
+        assert_eq!(scene_ids(&file, &same)["8"], "flatness:4");
+        // A row more, a row of another kind or another collection: the file's own ids stand.
+        for other in [
+            json!({
+                "dimensions": [{"id": "a", "value": {"kind": {"size": {}}}},
+                               {"id": "b", "value": {"kind": {"size": {}}}}],
+                "tolerances": [{"id": "c", "value": {"kind": "flatness"}}],
+            }),
+            json!({
+                "dimensions": [{"id": "a", "value": {"kind": {"size": {}}}}],
+                "tolerances": [{"id": "c", "value": {"kind": "parallelism"}}],
+            }),
+            json!({
+                "dimensions": [{"id": "a", "value": {"kind": {"size": {}}}}],
+                "datums": [{"id": "c", "value": {"kind": null}}],
+            }),
+        ] {
+            assert!(scene_ids(&file, &scene(other)).is_empty());
+        }
+    }
+
+    fn thread_scene(text: &str, depth: &str) -> Value {
+        json!({
+            "pmi": {"pmi": {
+                "features": [{"id":"support", "value":{"items":[{"face":14}]}}],
+                "threads": [{"id":"thread:holes:14", "value":{"feature":"support", "fit_class":"6H"}}],
+                "attributes": [{"id":"attribute:thread:holes:14:thread manufacturing:0", "value":{
+                    "name":"thread manufacturing", "on":{"feature":"support"},
+                    "items":[["minimum full thread", depth]]
+                }}]
+            }},
+            "specify": {
+                "thread:holes:14":{"status":"stated", "notation":text},
+                "attribute:thread:holes:14:thread manufacturing:0":{"status":"stated", "notation":text}
+            }
+        })
+    }
 
     fn control(id: &str, faces: Vec<usize>, text: &str) -> Item {
         Item {
@@ -742,12 +1491,128 @@ mod tests {
             match_kind: "flatness".into(),
             dimension_role: None,
             reference_faces: Vec::new(),
-            status: "existing".into(),
+            cited: Vec::new(),
+            status: "stated".into(),
             on_faces: faces.clone(),
             faces,
             text: text.into(),
             cells: json!([text]),
             semantic: json!({"magnitude":text}),
+        }
+    }
+
+    #[test]
+    fn thread_notes_fold_on_addition_removal_and_change() {
+        let old = items(&thread_scene("M4×0.7-6H ↧ 2", "2"));
+        let mut new = thread_scene("M4×0.7-6G ↧ 2", "2");
+        new["pmi"]["pmi"]["threads"][0]["value"]["fit_class"] = json!("6G");
+        let new = items(&new);
+        let faces = BTreeMap::from([(14, Bind::To(14))]);
+        for (before, after, class) in [
+            (&[][..], old.as_slice(), "added"),
+            (old.as_slice(), &[][..], "removed"),
+            (old.as_slice(), new.as_slice(), "changed"),
+        ] {
+            let changes = compare(before, after, &faces, &[], &[], false);
+            assert_eq!(changes.len(), 1, "{changes:?}");
+            let change = &changes[0];
+            assert_eq!(change.class, class);
+            assert_eq!(change.id, "thread:holes:14");
+            assert_eq!(change.kind, "thread");
+            assert_eq!(
+                change.old.as_deref(),
+                before.first().map(|i| i.text.as_str())
+            );
+            assert_eq!(
+                change.new.as_deref(),
+                after.first().map(|i| i.text.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn folded_note_edits_survive_unchanged_thread_semantics() {
+        for (wording, property) in [
+            ("M4×0.7-6H ↧ 1.8", "minimum full thread"),
+            ("M4×0.7-6H ↧ 2", "tapping drill diameter"),
+        ] {
+            let mut before = thread_scene("M4×0.7-6H ↧ 2", "2");
+            let mut after = thread_scene(wording, "1.8");
+            before["pmi"]["pmi"]["attributes"][0]["value"]["items"][0][0] = json!(property);
+            after["pmi"]["pmi"]["attributes"][0]["value"]["items"][0][0] = json!(property);
+            assert_eq!(
+                before["pmi"]["pmi"]["threads"],
+                after["pmi"]["pmi"]["threads"]
+            );
+            let changes = compare(
+                &items(&before),
+                &items(&after),
+                &BTreeMap::from([(14, Bind::To(14))]),
+                &[],
+                &[],
+                false,
+            );
+            assert_eq!(changes.len(), 1, "{changes:?}");
+            assert_eq!(changes[0].id, "thread:holes:14");
+            assert_eq!(changes[0].class, "changed");
+            assert_eq!(changes[0].old.as_deref(), Some("M4×0.7-6H ↧ 2"));
+            assert_eq!(changes[0].new.as_deref(), Some(wording));
+            if wording == "M4×0.7-6H ↧ 2" {
+                assert_eq!(
+                    changes[0].reason.as_deref(),
+                    Some("semantic fields changed")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thread_notes_fold_only_with_the_same_owner_faces_and_wording() {
+        let own_note = "attribute:thread:holes:14:thread manufacturing:0";
+        let other_note = "attribute:thread:holes:14:thread manufacturing:1";
+        let own = thread_scene("M4×0.7-6H THRU", "2");
+        for mismatch in ["owner", "faces", "wording", "missing", "name"] {
+            let mut scene = own.clone();
+            let mut extra = scene["pmi"]["pmi"]["attributes"][0].clone();
+            extra["id"] = json!(other_note);
+            scene["pmi"]["pmi"]["attributes"]
+                .as_array_mut()
+                .unwrap()
+                .push(extra);
+            scene["specify"][other_note] = scene["specify"][own_note].clone();
+            let mut note = other_note;
+            match mismatch {
+                "owner" => {
+                    let id = "attribute:thread:holes:15:thread manufacturing:0";
+                    scene["pmi"]["pmi"]["attributes"][1]["id"] = json!(id);
+                    let meta = scene["specify"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(note)
+                        .unwrap();
+                    scene["specify"][id] = meta;
+                    note = id;
+                }
+                "faces" => scene["pmi"]["pmi"]["attributes"][1]["value"]["on"] = json!({"face":15}),
+                "wording" => scene["specify"][note]["notation"] = json!("Use forming tap"),
+                "missing" => scene["pmi"]["pmi"]["threads"] = json!([]),
+                "name" => {
+                    scene["pmi"]["pmi"]["attributes"][1]["value"]["name"] = json!("inspection")
+                }
+                _ => unreachable!(),
+            }
+            let changes = compare(&[], &items(&scene), &BTreeMap::new(), &[], &[], false);
+            assert_eq!(changes.len(), 2, "{mismatch}: {changes:?}");
+            assert!(
+                changes.iter().any(|i| i.kind == "note" && i.id == note),
+                "{mismatch}: {changes:?}"
+            );
+            if mismatch == "missing" {
+                assert!(changes.iter().all(|i| i.kind == "note"));
+            } else {
+                assert!(changes.iter().any(|i| i.kind == "thread"));
+                assert!(!changes.iter().any(|i| i.id == own_note));
+            }
         }
     }
 
@@ -837,7 +1702,7 @@ mod tests {
         let scene = |kind| {
             json!({
                 "pmi":{"pmi":{"dimensions":[{"id":"same", "value":{"kind":kind}}]}, "units":{}},
-                "specify":{"same":{"status":"existing", "number":16}},
+                "specify":{"same":{"status":"stated", "number":16}},
                 "presentation":{"items":{}}
             })
         };
@@ -917,18 +1782,17 @@ mod tests {
         new[1].number = Some(2);
         let faces = BTreeMap::from([(0, Bind::To(10)), (1, Bind::To(11))]);
         let changes = compare(&old, &new, &faces, &[], &[], false);
-        assert_eq!(changes.len(), 2);
-        assert!(
-            changes
-                .iter()
-                .all(|c| c.old_id.as_deref() == Some("old-grow") && c.id == "new-grow")
+        // One row: the grown requirement changed, its renumbering named in the reason.
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        let c = &changes[0];
+        assert_eq!(
+            (c.class.as_str(), c.old_id.as_deref(), c.id.as_str()),
+            ("changed", Some("old-grow"), "new-grow")
         );
-        assert!(
-            changes
-                .iter()
-                .any(|c| c.class == "changed" && c.reason.as_deref() == Some("support changed"))
+        assert_eq!(
+            c.reason.as_deref(),
+            Some("support changed; characteristic number #1 → #20")
         );
-        assert!(changes.iter().any(|c| c.class == "renumbered"));
         // #96 still keeps differently numbered items distinct on weak matches.
         let carried = compare(&old, &new, &faces, &[], &[], true);
         assert_eq!(carried.len(), 2);
@@ -1101,12 +1965,16 @@ mod tests {
         new[0].number = Some(7);
         let faces = BTreeMap::from([(0, Bind::To(0))]);
         let changes = compare(&old, &new, &faces, &[], &[], true);
-        assert_eq!(changes.len(), 2);
-        for class in ["changed", "renumbered"] {
-            let item = changes.iter().find(|c| c.class == class).unwrap();
-            assert_eq!(item.old_id.as_deref(), Some("old"));
-            assert_eq!(item.id, "new");
-        }
+        // A changed requirement that was also numbered is one `changed` row.
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        let item = &changes[0];
+        assert_eq!(item.class, "changed");
+        assert_eq!(
+            item.reason.as_deref(),
+            Some("characteristic number none → #7")
+        );
+        assert_eq!(item.old_id.as_deref(), Some("old"));
+        assert_eq!(item.id, "new");
         new[0].id = "old".into();
         for item in compare(&old, &new, &faces, &[], &[], true) {
             assert!(serde_json::to_value(item).unwrap().get("old_id").is_none());

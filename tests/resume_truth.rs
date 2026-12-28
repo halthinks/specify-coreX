@@ -1,0 +1,119 @@
+//! ADR P11 (which replaced P9 §3's reconciliation): the file's PMI is the only copy. The edited
+//! plate is the fixture the feature table's tests (`tests/feature_table.rs`) reopen; that a
+//! written file resumes every answer it stores is the corpus pass's (`tests/corpus_pass.rs`).
+
+mod common;
+
+use std::path::PathBuf;
+
+use serde_json::{Map, Value, json};
+use specify_pmi::api;
+use specify_pmi::part::{LoadedPart, load_bytes};
+
+fn plate() -> PathBuf {
+    common::fixtures().join("parts").join("plate.step")
+}
+
+/// The plate written with `file`'s PMI (defaults taken) while storing `stored` as its
+/// answers: a file Specify wrote whose PMI was then edited elsewhere.
+const EDITED: &str = "resume-p9/edited-plate.step.gz";
+
+fn map(value: Value) -> Map<String, Value> {
+    value.as_object().unwrap().clone()
+}
+
+/// The answers the edited plate stores.
+fn stored() -> Map<String, Value> {
+    map(json!({
+        "part.material": "6082-T6",
+        "part.locating": "position tolerances",
+        "datum.A": [2], "datum.B": [1], "datum.C": [0],
+        "datum.A.flatness": "0.05",
+        "datum.B.control": "0.1",
+        "hole.position:holes:12": "0.1",
+    }))
+}
+
+/// The answers its PMI was written from: the hole's position changed and the flatness
+/// removed. Another tool then added a fit on another hole (unmarked PMI).
+fn edited() -> Map<String, Value> {
+    let mut answers = stored();
+    answers["hole.position:holes:12"] = json!("0.2");
+    answers["datum.A.flatness"] = json!("none");
+    answers
+}
+
+/// `bytes` with hole 9's ⌀8 H7, as Specify writes it, added by another tool: haecceity's own
+/// writer, so it carries no Specify provenance marker.
+fn with_foreign_fit(bytes: Vec<u8>, analysis: &Value) -> Vec<u8> {
+    use haecceity::p21::Document;
+    use haecceity::pmi;
+    let mut fitted = stored();
+    fitted.insert("hole.function:holes:9".into(), json!("fit:H7"));
+    let source = write(std::fs::read(plate()).unwrap(), analysis, &fitted, &fitted);
+    let defs = haecceity::step::read_part_definitions(&source).unwrap();
+    let read = pmi::read(&Document::parse(source.clone()).unwrap(), &defs).unwrap();
+    // The hole's size: `read_existing` lists Specify's toleranced dimensions in order.
+    let listed = specify_pmi::existing::read_existing(&load(source.clone())).unwrap();
+    let k = listed
+        .iter()
+        .filter(|e| e.kind == "dimension")
+        .position(|e| e.r#type == "Size_Diameter" && e.faces == [9])
+        .unwrap();
+    let fit = read.parts[0]
+        .dimensions
+        .iter()
+        .filter(|d| !matches!(d.tolerance, pmi::DimTolerance::None))
+        .nth(k)
+        .unwrap()
+        .clone();
+    let mut added = pmi::PartPmi::default();
+    added.features = read.parts[0].features.clone();
+    added.dimensions = vec![fit];
+    let doc = Document::parse(bytes).unwrap();
+    let defs = haecceity::step::read_part_definitions(doc.bytes()).unwrap();
+    let (edit, _) = pmi::write(
+        &doc,
+        &defs,
+        &[(pmi::PartId(0), added)],
+        pmi::write::Mode::Add,
+        pmi::write::PresentationPolicy::RemovePresentation,
+    )
+    .unwrap();
+    doc.apply(&edit).unwrap().bytes
+}
+
+fn write(
+    loaded_bytes: Vec<u8>,
+    analysis: &Value,
+    answers: &Map<String, Value>,
+    stored: &Map<String, Value>,
+) -> Vec<u8> {
+    let intent = api::apply(analysis, answers, true).unwrap();
+    common::whole_intent::write_bytes(loaded_bytes, &[(intent, Some(stored.clone()))])
+        .unwrap()
+        .0
+}
+
+fn load(bytes: Vec<u8>) -> LoadedPart {
+    load_bytes("plate.step", bytes).unwrap()
+}
+
+/// Writes `tests/fixtures/resume-p9/edited-plate.step` (run with `--ignored` to make it again).
+#[test]
+#[ignore]
+fn regenerate_the_edited_plate() {
+    let analysis = api::analyse_file(&plate(), None).unwrap();
+    let bytes = write(
+        std::fs::read(plate()).unwrap(),
+        &analysis,
+        &edited(),
+        &stored(),
+    );
+    let bytes = with_foreign_fit(bytes, &analysis);
+    let path = common::fixtures().join(EDITED);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    std::io::Write::write_all(&mut gz, &bytes).unwrap();
+    std::fs::write(path, gz.finish().unwrap()).unwrap();
+}

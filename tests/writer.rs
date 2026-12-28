@@ -1,19 +1,19 @@
 //! The writer: specify-core's `tests/test_writer.py`, `test_requirements.py` (the semantic
 //! content), `test_resume.py`, `test_merge.py` (re-expressed for haecceity's add mode),
-//! `test_conformance.py` (as docs/design.md "Oracle and tests" keeps it), `test_drawn.py`
+//! `test_conformance.py` (as docs/design.md "Tests" keeps it), `test_drawn.py`
 //! (datum symbols) and the write side of `test_threads.py` and `test_mmc_finish_notes.py`.
 //!
-//! Each test names the Python test it ports. Analyses are the oracle's (Python's, captured), so
+//! Each test names the Python test it ports. Analyses are the captured ones (Python's), so
 //! intents come from the Rust rules on the analysis the Python test used; the analysis of a
 //! file the writer wrote is that analysis with the file's binding and its PMI as the Rust reader
 //! reads it (as `api.analyse` composes it: a file whose answers resume is analysed as its
 //! geometry alone). What Python asserted of the text route, OpenCascade's text fixes and
-//! leaders is not ported (not-applicable entries in `known_differences/writer.json`, raised by
-//! `tests/write_oracle.rs`); every other assertion is kept, or re-expressed where haecceity
+//! leaders is not ported; every other assertion is kept, or re-expressed where haecceity
 //! writes the same intent another way, which the comment says.
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use haecceity::p21::Document;
@@ -21,12 +21,12 @@ use haecceity::pmi::{self, DimTolerance};
 use haecceity::step::read_part_definitions;
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use specify_core::existing::{part_settings, read_existing};
-use specify_core::features::describe_faces;
-use specify_core::part::{LoadedPart, load};
-use specify_core::resume::{answers_for, stored};
-use specify_core::rules::{Intent, apply_with_defaults, questions};
-use specify_core::writer::{WriteError, WriteReport, write};
+use specify_pmi::existing::{part_settings, read_existing};
+use specify_pmi::features::describe_faces;
+use specify_pmi::part::{LoadedPart, load};
+use specify_pmi::resume::{answers_for, stored};
+use specify_pmi::rules::{Intent, apply_with_defaults, questions};
+use specify_pmi::writer::{WriteError, WriteReport, write};
 
 // --- helpers ---------------------------------------------------------------------------------
 
@@ -41,7 +41,7 @@ fn general_line(written: &[String]) -> usize {
 
 fn temp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir()
-        .join("specify-core-writer-tests")
+        .join("specify-pmi-writer-tests")
         .join(format!("{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -52,6 +52,146 @@ fn fixture(name: &str) -> PathBuf {
     common::fixtures()
         .join("parts")
         .join(format!("{name}.step"))
+}
+
+#[test]
+fn every_general_row_is_written_or_named_in_the_report() {
+    use specify_pmi::{api, writer};
+    for path in [
+        fixture("plate"),
+        fixture("pin"),
+        common::fixtures().join("spindle.step"),
+    ] {
+        let loaded = load(&path, None).unwrap();
+        let analysis = api::analyse(&loaded).unwrap();
+        let given = answers(json!({"part.material": "Steel"}));
+        let intent = api::apply(&analysis, &given, true).unwrap();
+        assert!(!intent.general.is_empty(), "{path:?}");
+        let (bytes, report) = writer::write_bytes(&loaded, &intent, Some(&given)).unwrap();
+        let output = specify_pmi::part::load_bytes("out.step", bytes).unwrap();
+        let read = api::analyse(&output).unwrap();
+        check_general_rows(&intent, &read, &report, &path);
+    }
+}
+
+#[test]
+fn legacy_accept_all_writes_a_recorded_measurement_the_new_planner_omits() {
+    let case = common::case("parts/wrapped");
+    let input = case.input().unwrap();
+    let part = load(&input, None).unwrap();
+    let mut captured = case.artifact("apply").unwrap();
+    let omitted = "general location 30 to faces [6] from faces [3]: the shared planner did not retain this dimension when upgrading the intent";
+    for approved in [false, true] {
+        if approved {
+            captured["accept_defaults"] = json!(true);
+        }
+        let intent = Intent::from_dict(&captured).unwrap();
+        let (bytes, report) = specify_pmi::writer::write_bytes(&part, &intent, None).unwrap();
+        let read = specify_pmi::part::load_bytes("legacy.step", bytes).unwrap();
+        let analysis = specify_pmi::api::analyse(&read).unwrap();
+        let read = analysis["existing"].as_array().unwrap();
+        let measured = read
+            .iter()
+            .filter(|pmi| {
+                pmi["type"] == "Location_LinearDistance"
+                    && pmi["value"]
+                        .as_f64()
+                        .is_some_and(|v| (v - 30.).abs() < 1e-6)
+                    && pmi["faces"] == json!([3])
+                    && pmi["faces2"] == json!([6])
+            })
+            .count();
+        assert_eq!(measured, usize::from(approved), "{report:?}\n{read:?}");
+        assert_eq!(
+            report.not_written.iter().any(|line| line == omitted),
+            !approved,
+            "{report:?}"
+        );
+    }
+}
+
+fn check_general_rows<'a>(
+    intent: &Intent,
+    read: &Value,
+    report: &'a WriteReport,
+    path: &Path,
+) -> BTreeSet<&'a str> {
+    use specify_pmi::{pyfmt, pyjson};
+    let faces = |v: &Value| -> BTreeSet<u64> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .collect()
+    };
+    let mut omitted = BTreeSet::new();
+    let dimensions = read["existing"].as_array().unwrap();
+    for row in &intent.general {
+        let location = row["kind"] == "location";
+        let value = row[if location { "distance" } else { "nominal" }]
+            .as_f64()
+            .unwrap();
+        let on = &row["faces"];
+        let to = faces(on);
+        let reference = row.get("reference").unwrap_or(&Value::Null);
+        let from = faces(reference);
+        let written = dimensions.iter().any(|d| {
+            d["kind"] == "dimension"
+                && d["value"]
+                    .as_f64()
+                    .is_some_and(|n| (n - value).abs() < 1e-6)
+                && if location {
+                    // A location the plan states once for coaxial holes (its `covers`) is
+                    // written on all their faces.
+                    let a = faces(&d["faces"]);
+                    let b = faces(&d["faces2"]);
+                    (a == from && b.is_superset(&to)) || (a.is_superset(&to) && b == from)
+                } else if row
+                    .get("planner")
+                    .and_then(|p| p.pointer("/required/kind/size/role"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|role| role.ends_with(".depth"))
+                {
+                    // A depth is written as the length from its start face (#451's rows), to
+                    // the holes it measures (their floors, or points on their axes).
+                    d["type"] == "Location_LinearDistance"
+                        && (!faces(&d["faces2"]).is_disjoint(&to)
+                            || (!faces(&d["measures"]).is_empty()
+                                && faces(&d["measures"]).is_subset(&to)))
+                } else {
+                    d["type"] == "Size_Diameter" && faces(&d["faces"]) == to
+                }
+        });
+        let value = pyfmt::g(value);
+        let on = pyjson::dumps(on);
+        let label = if location {
+            format!(
+                "general location {value} to faces {on} from faces {}: ",
+                pyjson::dumps(reference)
+            )
+        } else {
+            let feature = row["feature"].as_str().unwrap_or("");
+            let feature = if feature.is_empty() {
+                String::new()
+            } else {
+                format!(" on {feature}")
+            };
+            format!("general size {value}{feature} faces {on}: ")
+        };
+        let reason = report
+            .not_written
+            .iter()
+            .find(|line| line.starts_with(&label));
+        assert!(
+            written || reason.is_some(),
+            "{path:?}: unaccounted general dimension {label}{:?}",
+            report.not_written,
+        );
+        if let Some(reason) = reason {
+            omitted.insert(reason.as_str());
+        }
+    }
+    omitted
 }
 
 /// The oracle's analysis of a case (Python's).
@@ -70,21 +210,18 @@ fn apply(analysis: &Value, given: Value) -> Intent {
 }
 
 /// The analysis of `loaded` (a file the writer wrote, of the same faces as `base`'s): `base`
-/// with the file's binding and the file's PMI as the Rust reader reads it; a file whose
-/// answers resume is analysed as its geometry alone and carries them (as `api.analyse`).
+/// with the file's binding, and the file's PMI, settings, stored answers and feature table as
+/// `api.analyse` reads them (ADR P11: the same whoever wrote the file).
 fn reanalysed(base: &Value, loaded: &LoadedPart) -> Value {
     let mut out = base.clone();
     out["binding"] = serde_json::to_value(&loaded.binding).unwrap();
-    match answers_for(loaded).unwrap() {
-        Some(a) => {
-            out["existing"] = json!([]);
-            out["part"] = json!({});
-            out["resume"] = json!({ "answers": a });
-        }
-        None => {
-            out["existing"] = serde_json::to_value(read_existing(loaded).unwrap()).unwrap();
-            out["part"] = Value::Object(part_settings(loaded).unwrap());
-            out.as_object_mut().unwrap().remove("resume");
+    let real = specify_pmi::api::analyse(loaded).unwrap();
+    for key in ["existing", "part", "resume", "table"] {
+        match real.get(key) {
+            Some(value) => out[key] = value.clone(),
+            None => {
+                out.as_object_mut().unwrap().remove(key);
+            }
         }
     }
     out
@@ -172,7 +309,7 @@ fn datum_and_position(loaded: &LoadedPart) -> Intent {
     let plane = faces
         .iter()
         .filter(|f| f.kind == "plane")
-        .max_by(|a, b| a.area.total_cmp(&b.area))
+        .max_by(|a, b| a.area.unwrap().total_cmp(&b.area.unwrap()))
         .unwrap();
     let bore = faces.iter().find(|f| f.kind == "cylinder").unwrap();
     let mut intent = Intent::new(serde_json::to_value(&loaded.binding).unwrap());
@@ -236,10 +373,18 @@ fn the_spool_is_written_verified_and_read_back() {
     // and edges at their defaults, Q3), and the one line counting the dimensions under the general tolerance, #63).
     assert_eq!(
         report.written.len(),
-        // This frozen analysis predates the planner. Its missing Basic Ø90 radial
-        // location gets one report line of its own (#75); General dimensions
-        // still share the aggregate report line below (#63).
-        intent.datums.len() + intent.requirements.len() + 5 + general_line(&report.written)
+        // The part is read again (decision 4): the frozen capture's missing Basic Ø90
+        // radial location no longer takes a report line of its own, the Ø90 is the bolt
+        // circle's size requirement. The four settings; General dimensions share the
+        // aggregate report line below (#63).
+        intent.datums.len()
+            + intent
+                .requirements
+                .iter()
+                .filter(|r| r["kind"] != specify_pmi::rules::UNASKED)
+                .count()
+            + 4
+            + general_line(&report.written)
     );
     assert!(report.written.contains(&"material 6082-T6".to_string()));
     assert!(
@@ -247,7 +392,15 @@ fn the_spool_is_written_verified_and_read_back() {
             .written
             .contains(&"surface finish Ra 3.2".to_string())
     );
-    assert!(report.not_written.is_empty(), "{:?}", report.not_written);
+    // #126: the rules ask no flatness of this spool's datum A, so the given
+    // `datum.A.flatness` was dropped silently; it is now reported.
+    assert_eq!(
+        report.not_written,
+        [
+            "datum.A.flatness is not asked of this part given the other answers, so its answer \
+          was not written"
+        ]
+    );
     assert!(report.warnings.is_empty());
 
     // The limits: each fit is written as its ISO 286 class (Python wrote bare limits, as
@@ -260,7 +413,7 @@ fn the_spool_is_written_verified_and_read_back() {
                 && d.nominal
                     .as_ref()
                     .is_some_and(|n| matches!(&n.quantity,pmi::Quantity::Length(l)
-            if l.value.to_f64()==90.)))
+            if common::near(l.value.to_f64(), 90.))))
             .count(),
         1
     );
@@ -272,8 +425,12 @@ fn the_spool_is_written_verified_and_read_back() {
             _ => None,
         })
         .collect();
+    // The bolt circle's Ø90 is a size too, Basic (above), with no fit.
     for req in intent.requirements.iter().filter(|r| r["kind"] == "size") {
-        let fit = req["fit"].as_str().unwrap();
+        let Some(fit) = req.get("fit").and_then(Value::as_str) else {
+            common::assert_near_msg(&req["nominal"], 90.0, format!("{req:?}"));
+            continue;
+        };
         assert!(classes.iter().any(|c| c == fit), "{fit} not in {classes:?}");
     }
     assert!(classes.iter().any(|c| c == "g6") && classes.iter().any(|c| c == "p6"));
@@ -541,7 +698,7 @@ fn the_binding_is_checked_with_pythons_messages() {
     intent.binding.as_object_mut().unwrap().remove("part");
     assert!(write(&plate, &intent, &dir.join("old.step"), None).is_ok());
     assert!(matches!(
-        specify_core::writer::write_parts(&[], &dir.join("x.step")),
+        specify_pmi::writer::write_parts(&[], &dir.join("x.step")),
         Err(WriteError::Invalid(m)) if m == "nothing to write"
     ));
 }
@@ -659,6 +816,7 @@ fn a_finish_on_faces_is_not_a_second_default() {
     let pin = load(&fixture("pin"), None).unwrap();
     let out = dir.join("finishes.step");
     let report = write(&pin, &apply(&analysis, given), &out, None).unwrap();
+    // Every general dimension is written, the pin's datum A ⌀10 included (#339).
     assert!(report.not_written.is_empty(), "{:?}", report.not_written);
     assert!(
         report
@@ -686,14 +844,16 @@ fn a_finish_on_faces_is_not_a_second_default() {
 /// `enriched`: the plate with datums A, B, C and a fitted, positioned Ø8 bore, written without
 /// answers (so its PMI is, to a later write, the file's own).
 fn enriched(dir: &Path) -> PathBuf {
-    let analysis = analysis("parts/plate");
+    let plate = load(&fixture("plate"), None).unwrap();
+    // general dimensions are rows (Paul, 2026-11-21). Approve the current pattern's
+    // shared measurements as offered by the planner, then test the add on stated PMI.
+    let analysis = specify_pmi::api::analyse(&plate).unwrap();
     let given = json!({
         "part.material": "steel",
         question(&analysis, "hole.function", "Ø8"): "fit:H7",
         question(&analysis, "hole.function", "6×"): "general",
     });
     let out = dir.join("first.step");
-    let plate = load(&fixture("plate"), None).unwrap();
     write(&plate, &apply(&analysis, given), &out, None).unwrap();
     out
 }
@@ -747,21 +907,27 @@ fn pmi_is_added_to_a_part_that_has_some() {
         assert!(!ids.contains(&stated), "{stated} asked again");
     }
     // What the first pass wrote is read back, its notes too (Q3); "no coating" and "no heat
-    // treatment" and an empty free-text note list write nothing, so they are offered again.
+    // treatment" and an empty free-text note list write nothing, so they are offered again;
+    // so are the unanswered process and the optional drawing choices, which write nothing.
     for q in ids.iter().filter(|i| i.starts_with("part.")) {
         assert!(
-            ["part.coating", "part.heat_treatment", "part.notes"].contains(q),
+            [
+                "part.coating",
+                "part.heat_treatment",
+                "part.notes",
+                "part.process",
+                "part.units",
+                "part.standard",
+            ]
+            .contains(q),
             "{q}"
         );
     }
     assert!(!qs.iter().any(|q| q.prompt.contains("Ø8")));
-    let six = qs
-        .iter()
-        .find(|q| q.prompt.contains("6×"))
-        .unwrap()
-        .id
-        .clone();
-    let intent = apply(&analysis, json!({ six: "clearance:M6" }));
+    // D8: the first pass's 50 from C and 30 from B to the 6× pattern locate it in x and y, and
+    // its general size states its size, so it is not asked again; datum C's control is.
+    assert!(!qs.iter().any(|q| q.prompt.contains("6×")));
+    let intent = apply(&analysis, json!({ "datum.C.control": "0.05" }));
     let second = dir.join("second.step");
     let report = write(&loaded, &intent, &second, None).unwrap();
     assert!(
@@ -774,10 +940,18 @@ fn pmi_is_added_to_a_part_that_has_some() {
     // The new PMI cites the file's datums: none is written again.
     let joined = report.written.join(" ");
     assert!(
-        Regex::new(r"position [\d.]+ MMC on hole_patterns")
+        Regex::new(r"perpendicularity [\d.]+ on datum C")
             .unwrap()
-            .is_match(&joined)
+            .is_match(&joined),
+        "{joined}"
     );
+    let cited: Vec<Vec<String>> = read_existing(&load(&second, None).unwrap())
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.r#type == "Perpendicularity")
+        .map(|e| e.datums)
+        .collect();
+    assert_eq!(cited, [["A".to_string(), "B".to_string()]], "{cited:?}");
     assert!(!report.written.iter().any(|w| w.starts_with("datum ")));
     let letters: Vec<String> = Regex::new(r"DATUM\('[^']*',[^;]*'(\w)'\);")
         .unwrap()
@@ -794,6 +968,8 @@ fn pmi_is_added_to_a_part_that_has_some() {
         std::fs::read_to_string(&first).unwrap(),
         std::fs::read_to_string(&second).unwrap(),
     );
+    // quiddity 0.7.0-rc.9 (#418): the part's "PMI callouts" view is extended in place.
+    let before = common::with_callouts_from(&before, &after);
     let end = before.rfind("ENDSEC;").unwrap();
     assert!(after.starts_with(&before[..end]) && after.ends_with(&before[end..]));
     let old = read_existing(&loaded).unwrap();
@@ -859,6 +1035,23 @@ fn a_nist_part_keeps_all_its_pmi() {
         "part.notes",
         "datum.B.control",
         "datum.C.control",
+        // The rectangle of four Ø25 holes has no position in NIST's PMI (as main's table asks).
+        "hole.position",
+        // NIST sizes one of its four Ø25 holes (⌀25 ±0.15 on 91 and 92): that hole's alone
+        // (#449, Paul), so the rectangle's function is asked for the other three. Before #449
+        // the one callout stated it for all four and this was not asked.
+        "hole.function",
+        // NIST's PMI states no process. Drawing choices are optional settings.
+        "part.process",
+        "part.units",
+        "part.standard",
+        // Fillet rows wait for quiddity 0.5.6 radius groups (Paul, 2026-11-22).
+        // general dimensions are rows (Paul, 2026-11-21).
+        "length",
+        "location",
+        // NIST's ⌀20 ±… on the 50.51.56.57 pair states its function: its General 45 depth
+        // has a row (#451).
+        "hole.general_sizes",
     ];
     assert!(
         asked.iter().all(|a| allowed.contains(&a.as_str())),
@@ -867,20 +1060,24 @@ fn a_nist_part_keeps_all_its_pmi() {
     let given = json!({"part.material": "CZ121"});
     let loaded = load(&input, None).unwrap();
     let out = dir.join("ctc01.step");
-    let report = write(
-        &loaded,
-        &apply(&analysis, given.clone()),
-        &out,
-        given.as_object(),
-    )
-    .unwrap();
+    let intent = apply(&analysis, given.clone());
+    let report = write(&loaded, &intent, &out, given.as_object()).unwrap();
     assert_eq!(
         report.written,
         [
-            // #75: three raw counted General bore groups overlap stored fits and
-            // cannot replace their contracts. Report them; append the 14 reconciled
-            // requirements and preserve the 12 original dimensions.
-            "14 dimensions under the general tolerance",
+            // Accept-all on the part read again (decision 4; the frozen 0.2.x capture's 76 were
+            // general.rs's): the rectangle's position with its two basic pitches, and the
+            // plan's 31 general rows, the same rows main's table offered (by located faces;
+            // 13-17, 105-108 and 106-109 now from the other end). P11 keeps the 12 imported
+            // dimensions.
+            // The rectangle's function, asked for the three holes NIST does not size (#449),
+            // takes its clearance suggestion: ⌀25 H11 there, and the position at MMC.
+            "position 1 MMC on hole_patterns.rectangle:0.1.91.92.93.94.95.96",
+            "location 320 basic to holes:91.92 from faces [0, 1]",
+            "location 90 basic to holes:0.1 from faces [93, 94]",
+            "Ø25 H11 on hole_patterns.rectangle:0.1.91.92.93.94.95.96",
+            // The 45 deep pair's depth by its `hole.general_sizes` row (#451).
+            "32 dimensions under the general tolerance",
             "material CZ121",
             "general tolerance ISO 2768-m",
             "surface finish Ra 3.2",
@@ -889,26 +1086,95 @@ fn a_nist_part_keeps_all_its_pmi() {
     );
     let old = read_existing(&loaded).unwrap();
     let new = read_existing(&load(&out, None).unwrap()).unwrap();
-    assert_eq!(old, new);
-    assert_eq!(pmi_of(&out, 0).dimensions.len(), 26); // 12 original + 14 reconciled quantities.
-    assert_eq!(report.not_written.iter().cloned().collect::<std::collections::BTreeSet<_>>(),[
+    // NIST's own PMI reads back as it was; beside it only the rectangle's position and its
+    // two basics, Specify's.
+    assert!(old.iter().all(|o| new.contains(o)));
+    let added: Vec<_> = new.iter().filter(|n| !old.contains(n)).collect();
+    assert_eq!(
+        added.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(),
+        ["320 (basic)", "90 (basic)", "⌀25 H11", "⌖ ⌀1Ⓜ A B C"]
+    );
+    // The H11 is on the three holes NIST does not size; its own ⌀25 ±0.15 stays alone on 91
+    // and 92 (#449).
+    let h11: Vec<_> = added.iter().filter(|n| n.text == "⌀25 H11").collect();
+    assert_eq!(h11.len(), 1);
+    assert_eq!(
+        h11[0].faces.iter().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([0, 1, 93, 94, 95, 96])
+    );
+    assert!(
+        added
+            .iter()
+            .all(|n| n.provenance.as_deref() == Some("specify-core:written:v1"))
+    );
+    assert_eq!(pmi_of(&out, 0).dimensions.len(), 47); // 12 original, 2 basics, ⌀25 H11, 32 general.
+    // The new per-dimension diagnostics must identify rows of this legacy intent.
+    let read = specify_pmi::api::analyse_file(&out, None).unwrap();
+    let general = check_general_rows(&intent, &read, &report, &input);
+    let already_stated =
+        |line: &str| line.ends_with("the file already states it; not written again");
+    // The plan already leaves out what the file states: every general row is written. NIST
+    // states the two holes' diameters, not their 45 depth: #450 listed it unapproved, and its
+    // `hole.general_sizes` row, accepted, now writes it (#451).
+    assert!(general.is_empty(), "{general:?}");
+    // The 45 deep is the ⌀20 pair's own: it measures their holes.
+    let depth: Vec<BTreeSet<u64>> = read["existing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| {
+            d["type"] == "Location_LinearDistance"
+                && d["value"].as_f64().is_some_and(|v| (v - 45.0).abs() < 1e-6)
+        })
+        .map(|d| {
+            d["measures"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f.as_u64().unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        depth,
+        [BTreeSet::from([50, 51, 52, 53, 56, 57, 58, 59])],
+        "{depth:?}"
+    );
+    assert!(!report.not_written.iter().any(|line| already_stated(line)));
+    assert_eq!(report.not_written.iter().map(String::as_str).filter(|line| !already_stated(line)).collect::<BTreeSet<_>>(),[
         "shared planner dim:multiple[hole:50.51.56.57,hole:52.53.58.59]/bore.diameter: General contract conflicts with an answered requirement; retained answered intent instead",
         "shared planner dim:pattern[hole:0.1,hole:91.92,hole:93.94,hole:95.96]/bore.diameter: General contract conflicts with an answered requirement; retained answered intent instead",
         "shared planner dim:pattern[hole:71.72,hole:73.74,hole:75.76,hole:89.90]/bore.diameter: General contract conflicts with an answered requirement; retained answered intent instead",
-    ].into_iter().map(String::from).collect());
+        // The rectangle's position locates it by basics: its General origin is not written.
+    ].into_iter().collect());
     let text = std::fs::read_to_string(&out).unwrap();
     assert!(!text.contains("DRAUGHTING_CALLOUT('Datum "));
+    // ADR P11: answers that write PMI are not stored; the file states them.
     assert_eq!(
         answers_for(&load(&out, None).unwrap()).unwrap(),
-        given.as_object().cloned()
+        Some(specify_pmi::feature_table::storable(
+            given.as_object().unwrap()
+        ))
     );
     // #75 adds dimension-owned origin/planner UDAs. As for #77, AP242 ed1 excludes
     // those owners, so the existing writer policy upgrades only FILE_SCHEMA to ed4.
     // Require that exact header change and every other original byte to survive.
+    // v0.4.8 (#193) also appends the PMI RP 4.1 reference to FILE_DESCRIPTION, keeping the
+    // file's own descriptions; require exactly that change too.
     let original = std::fs::read_to_string(&input).unwrap();
     let schema = "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }";
     assert_eq!(original.matches(schema).count(), 1);
-    let expected = original.replacen(schema, haecceity::express::TARGET_SCHEMA, 1);
+    let described = "'from the NIST MBE PMI Validation and Conformance Testing Project'),'2;1');";
+    assert_eq!(original.matches(described).count(), 1);
+    let expected = original
+        .replacen(schema, haecceity::express::TARGET_SCHEMA, 1)
+        .replacen(
+            described,
+            "'from the NIST MBE PMI Validation and Conformance Testing Project',\
+             'CAx-IF Rec.Pracs.---Representation and Presentation of Product Manufacturing \
+             Information (PMI)---4.1---2024-06-20'),'2;1');",
+            1,
+        );
     let end = expected.rfind("ENDSEC;").unwrap();
     assert!(text.starts_with(&expected[..end]) && text.ends_with(&expected[end..]));
 }
@@ -920,11 +1186,14 @@ fn a_nist_part_keeps_all_its_pmi() {
 #[test]
 fn a_typed_thread_depth_is_written_and_read_back() {
     let dir = temp("depth");
-    let analysis = analysis("parts/pin");
+    let pin = load(&fixture("pin"), None).unwrap();
+    // This native save/reopen check needs the current question ID. The frozen
+    // Python ID already includes the floor that v0.4.9 has not yet claimed.
+    // Keep the exact 5.6/8 mm STEP and complete saved-answer assertions.
+    let analysis = specify_pmi::api::analyse(&pin).unwrap();
     let hole = format!("hole.function:{}", feature(&analysis, "holes", 4.2));
     let given = json!({"part.material": "brass", hole: "tapped:M5@5.6"});
     let out = dir.join("deep.step");
-    let pin = load(&fixture("pin"), None).unwrap();
     let report = write(
         &pin,
         &apply(&analysis, given.clone()),
@@ -932,13 +1201,17 @@ fn a_typed_thread_depth_is_written_and_read_back() {
         given.as_object(),
     )
     .unwrap();
+    // Writing the general diameter on datum A (#339) leaves the thread unchanged.
     assert!(report.not_written.is_empty(), "{:?}", report.not_written);
     let text = flat(&out);
     assert!(Regex::new(r"MEASURE_WITH_UNIT\(LENGTH_MEASURE\(5\.6\),#\d+\)REPRESENTATION_ITEM\('minimum full thread'\)").unwrap().is_match(&text));
     assert!(Regex::new(r"MEASURE_WITH_UNIT\(LENGTH_MEASURE\(8\.\),#\d+\)REPRESENTATION_ITEM\('tapping drill depth'\)").unwrap().is_match(&text));
+    // ADR P11: answers that write PMI are not stored; the file states them.
     assert_eq!(
         answers_for(&load(&out, None).unwrap()).unwrap(),
-        given.as_object().cloned()
+        Some(specify_pmi::feature_table::storable(
+            given.as_object().unwrap()
+        ))
     );
 }
 
@@ -986,6 +1259,7 @@ fn mmc_positions_are_written_and_notes_are_read_back() {
             .unwrap()
             .starts_with("Anodise black")
     );
+    // The upgraded planner can keep the same span with the two supports reversed.
     assert!(report.not_written.is_empty(), "{:?}", report.not_written);
     for line in [
         "surface finish Ra 1.6".to_string(),
@@ -1033,7 +1307,7 @@ fn mmc_positions_are_written_and_notes_are_read_back() {
 /// is violated.
 fn assert_conformant(path: &Path) {
     let doc = Document::parse(std::fs::read(path).unwrap()).unwrap();
-    let violations = haecceity::express::validate_document(doc.graph());
+    let violations = haecceity::express::validate_document(&doc);
     assert!(violations.is_empty(), "{}: {violations:?}", path.display());
     let rules = haecceity::express_rules::check_all(&doc);
     assert!(rules.is_empty(), "{}: {rules:?}", path.display());
@@ -1245,8 +1519,11 @@ fn a_datum_symbol_presents_its_datum_feature() {
         .map(|(i, _)| i)
         .collect();
     assert_eq!(symbols.len(), 2, "{names:?}");
-    let linked: std::collections::BTreeMap<String, String> =
-        Regex::new(r"DRAUGHTING_MODEL_ITEM_ASSOCIATION\('[^']*','',#(\d+),#\d+,#(\d+)\)")
+    // quiddity 0.7.1 (#416) links a datum's callout with a placeholder too: the
+    // `_WITH_PLACEHOLDER` subtype, which adds the placeholder after the callout.
+    let linked: std::collections::BTreeMap<String, String> = Regex::new(
+        r"DRAUGHTING_MODEL_ITEM_ASSOCIATION(?:_WITH_PLACEHOLDER)?\('[^']*','',#(\d+),#\d+,#(\d+)(?:,#\d+)?\)",
+    )
             .unwrap()
             .captures_iter(&text)
             .map(|c| (c[2].to_string(), c[1].to_string()))
@@ -1275,27 +1552,35 @@ fn writing_twice_gives_identical_bytes() {
     write(&plate, &intent, &a, given.as_object()).unwrap();
     write(&plate, &intent, &b, given.as_object()).unwrap();
     assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+
+    let saved = load(&a, None).unwrap();
+    let analysis = specify_pmi::api::analyse(&saved).unwrap();
+    let intent = apply(&analysis, given.clone());
+    let noop = dir.join("noop.step");
+    let report = write(&saved, &intent, &noop, given.as_object()).unwrap();
+    assert_eq!(saved.bytes.as_slice(), std::fs::read(noop).unwrap());
+    assert!(report.geometry_carrier_exemptions.is_empty());
+    assert!(report.presentation_warnings.is_empty());
+    assert!(report.preserved_normalizations.is_empty());
 }
 
 // --- requirements on no faces (question Q17) -----------------------------------------------------
 
-/// Python's own accept-defaults intent of a corpus case whose rules give a hole's requirements
-/// `faces: []` is reconciled by stable recognition identity where possible. Truly unbound
-/// requirements remain Q17 diagnostics; unsupported planner quantities are reported too.
+/// The accept-defaults intent of a corpus case, its analysis first changed by `edit`: a
+/// requirement whose rules give it `faces: []` is a Q17 diagnostic and the rest is written.
 /// Every writable requirement is verified by reading back. Skipped without the corpus.
-fn write_the_rest(name: &str, faceless: &[&str]) {
+fn write_the_rest(name: &str, edit: fn(&mut Value), faceless: &[&str]) {
     let case = common::case(name);
     let Some(input) = case.input() else {
         return;
     };
     let given = case.meta["answers"].as_object().cloned();
     let loaded = load(&input, None).unwrap();
-    // Retain the frozen radius-filter evidence. The shared input supplies exact
-    // recognition identities, so generated answered bores can recover their supports.
     let mut analysis = case.artifact("analysis").unwrap();
-    analysis["dimensioning"] = specify_core::api::analyse(&loaded).unwrap()["dimensioning"].clone();
+    analysis["dimensioning"] = specify_pmi::api::analyse(&loaded).unwrap()["dimensioning"].clone();
+    edit(&mut analysis);
     let intent =
-        specify_core::rules::apply_with_defaults(&analysis, given.as_ref().unwrap(), true).unwrap();
+        specify_pmi::rules::apply_with_defaults(&analysis, given.as_ref().unwrap(), true).unwrap();
     let dir = temp(&name.replace('/', "_"));
     let out = dir.join("written.step");
     let report = write(&load(&input, None).unwrap(), &intent, &out, given.as_ref()).unwrap();
@@ -1320,7 +1605,7 @@ fn write_the_rest(name: &str, faceless: &[&str]) {
     );
     // Reported deferrals do not masquerade as written requirements. Every other
     // requirement, datum, setting and note still contributes its exact report line.
-    let notes = specify_core::rules::NOTES
+    let notes = specify_pmi::rules::NOTES
         .iter()
         .filter(|k| intent.part.get(**k).is_some_and(|v| v.as_str() != Some("")))
         .count();
@@ -1371,8 +1656,21 @@ fn write_the_rest(name: &str, faceless: &[&str]) {
 
 #[test]
 fn a_pattern_on_no_faces_is_listed_and_the_rest_written() {
+    // A fresh analysis gives cgb217's pattern its bores (quiddity's HoleRecord.bore_faces);
+    // the Q17 refusals came from the frozen 0.2.x capture's radius filter, which is no longer
+    // read. The guard is kept by a pattern whose holes record no bore faces.
+    fn no_bores(analysis: &mut Value) {
+        for f in analysis["features"].as_array_mut().unwrap() {
+            if ["holes:105.106", "holes:107.108", "holes:109.110"]
+                .contains(&f["id"].as_str().unwrap())
+            {
+                f["record"]["bore_faces"] = json!([]);
+            }
+        }
+    }
     write_the_rest(
         "corpus/cadgenbench_inputs/cgb217",
+        no_bores,
         &[
             "the size on hole_patterns.set:105.106.107.108.109.110",
             "the position tolerance on hole_patterns.set:105.106.107.108.109.110",
@@ -1382,9 +1680,10 @@ fn a_pattern_on_no_faces_is_listed_and_the_rest_written() {
 
 #[test]
 fn a_recognised_bore_recovers_its_answered_supports_instead_of_becoming_q17() {
-    // Its H11 size, two basics and position were previously lost to an exact
-    // radius comparison. Stable face-derived identity makes them writable (#75).
-    write_the_rest("corpus/mfcadpp/1004", &[]);
+    // Its H11 size, two basics and position were once lost to an exact radius comparison.
+    // quiddity's exact bore faces (HoleRecord.bore_faces, joint list 1.10) now give the
+    // rules every bore; the capture predates them, so the case's analysis is read again.
+    write_the_rest("corpus/mfcadpp/1004", |_| {}, &[]);
 }
 
 #[test]
@@ -1472,11 +1771,11 @@ fn a_straight_knurl_is_written_through_turned_knurl() {
     );
     let (pattern, lengths, teeth, angle, hand) = knurl_back(&out);
     assert_eq!(pattern, pmi::KnurlPattern::Straight);
-    assert_eq!(lengths, [10.0, 10.0, 1.0, 0.5, 0.1]);
+    common::assert_near(&lengths, [10.0, 10.0, 1.0, 0.5, 0.1]);
     assert_eq!((teeth, angle, hand), (Some(31), None, false));
     assert!(flat(&out).contains(&format!(
         "TURNED_KNURL('{}','straight')",
-        specify_core::writer::PMI_PROVENANCE
+        specify_pmi::writer::PMI_PROVENANCE
     )));
     let existing = read_existing(&load(&out, None).unwrap()).unwrap();
     assert!(
@@ -1484,7 +1783,8 @@ fn a_straight_knurl_is_written_through_turned_knurl() {
             .iter()
             .any(|e| e.kind == "note" && e.r#type == "knurl")
     );
-    // Written again from its stored answers (a replace of a part with a knurl).
+    // Written again with its stored answers (ADR P11): the file's knurl stays as it is, and
+    // is not written a second time.
     let back = load(&out, None).unwrap();
     let given = answers_for(&back).unwrap().expect("answers stored");
     let again = dir.join("again.step");
@@ -1499,7 +1799,7 @@ fn a_straight_knurl_is_written_through_turned_knurl() {
     )
     .unwrap();
     assert!(
-        report
+        !report
             .written
             .contains(&"straight knurl on turned_steps:0".to_string())
     );
@@ -1519,7 +1819,7 @@ fn a_diamond_knurl_states_a_helix_angle_and_no_hand() {
     );
     let (pattern, lengths, teeth, angle, hand) = knurl_back(&out);
     assert_eq!(pattern, pmi::KnurlPattern::Diamond);
-    assert_eq!(lengths, [10.0, 10.0, 1.0, 0.5, 0.1]);
+    common::assert_near(&lengths, [10.0, 10.0, 1.0, 0.5, 0.1]);
     assert_eq!(teeth, Some(31));
     assert!((angle.unwrap() - 30.0).abs() < 1e-9, "{angle:?}");
     assert!(!hand);
@@ -1581,7 +1881,7 @@ fn a_knurl_without_its_parameters_is_filled_in_on_write() {
         report.warnings
     );
     let (_, lengths, teeth, _, _) = knurl_back(&out);
-    assert_eq!((teeth, lengths[3]), (Some(32), 0.42));
+    common::assert_near((teeth, lengths[3]), (Some(32), 0.42));
 }
 
 /// A knurl the standard does not give (a pitch off DIN 82's series, a pattern other than
@@ -1637,9 +1937,9 @@ fn a_knurl_off_the_standard_is_listed_not_guessed() {
 #[test]
 fn plus_minus_plate_writes_datum_features_without_geometric_tolerances() {
     let loaded = load(&fixture("plate"), None).unwrap();
-    let analysis = specify_core::api::analyse(&loaded).unwrap();
+    let analysis = specify_pmi::api::analyse(&loaded).unwrap();
     let mut given = answers(
-        json!({"part.material": "steel", "part.locating": specify_core::rules::LOCATING[1]}),
+        json!({"part.material": "steel", "part.locating": specify_pmi::rules::LOCATING[1]}),
     );
     let qs = questions(&analysis, &given).unwrap();
     for letter in ["A", "B", "C"] {

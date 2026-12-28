@@ -1,19 +1,16 @@
-//! Faces and features (`src/features.rs`, port of `features.py`), checked against specify-core.
+//! Faces and features (`src/features.rs`).
 //!
-//! Ports `tests/test_features.py` and the reading parts of `tests/test_load.py` (face indices
-//! are stable: the same bytes always describe the same faces), then sweeps every oracle case:
-//! `analysis.faces` and `analysis.features`, each difference matched by an entry of
-//! `tests/fixtures/known_differences/features.json`.
+//! The behaviour of recognition on the committed parts, and the reading parts of loading (face
+//! indices are stable: the same bytes always describe the same faces).
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use common::{Case, Difference, Tolerances, cases, check_known, compare, corpus_dir, is_error};
+use common::corpus_dir;
 use serde_json::{Value, json};
-use specify_core::features::{self, Feature};
-use specify_core::part::{self, LoadedPart};
+use specify_pmi::features::{self, Feature};
+use specify_pmi::part;
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -220,338 +217,44 @@ fn recognition_refuses_a_degraded_part() {
     assert!(features::recognise(&part::load(&path, Some(0)).unwrap()).is_ok());
 }
 
-/// quiddity #119: a failed discovery has source faces and a reason, but claims no feature.
+/// quiddity #119: a refusal has source faces and a reason, but claims no feature.
 #[test]
-fn discovery_refusals_are_not_question_targets() {
-    use quiddity::features::{Features, discovery::DiscoveryRefusal};
-    let loaded = part::load(&fixture("plate.step"), None).unwrap();
-    let mut recognition = quiddity::correspondence::recognise(&loaded.part);
-    let families = [
-        "pad_refusals",
-        "prismatic_pocket_refusals",
-        "section_passage_refusals",
-        "oriented_slot_refusals",
-        "polygonal_boss_refusals",
-        "reconciliation_refusals",
-    ];
-    recognition.features = Features {
-        discovery_refusals: families
-            .into_iter()
-            .map(|family| {
-                (
-                    family,
-                    vec![DiscoveryRefusal {
-                        faces: vec![0, 1],
-                        reason: "unproved source roles".into(),
-                    }],
-                )
-            })
-            .collect(),
-        ..Features::default()
-    }
-    .into();
-    let document = quiddity::recognition::document(&recognition, loaded.part.faces.len());
-    assert_eq!(document.records.len(), families.len());
-    assert!(document.records.iter().all(|r| r.is_refusal()));
-    let features = features::recognise_from(&loaded, &recognition).unwrap();
-    assert!(features.is_empty());
-    let analysis =
-        json!({"faces": features::describe_faces(&loaded).unwrap(), "features": features});
-    let questions = specify_core::rules::questions(&analysis, &Default::default()).unwrap();
-    assert!(questions.iter().all(|q| q.feature.is_none()));
-}
-
-// --- the oracle sweeps -----------------------------------------------------------------------
-
-/// The Rust part a case's analysis is of, or why there is none to compare.
-enum Subject {
-    Part(Box<LoadedPart>),
-    /// A corpus file this run does not have, or a case with no analysis.
-    Skip,
-    /// The case is a part Rust does not have (NIST files XCAF splits: question Q7).
-    Absent(String),
-}
-
-/// The case's analysis (Python's) and the Rust part it describes.
-fn subject(case: &Case) -> (Option<Value>, Subject) {
-    let Some(analysis) = case.artifact("analysis") else {
-        return (None, Subject::Skip);
-    };
-    if is_error(&analysis) {
-        return (None, Subject::Skip);
-    }
-    let Some(input) = case.input() else {
-        return (None, Subject::Skip);
-    };
-    let k = case.part();
-    // Python's parts of the file (the file-level case's listing) against Rust's.
-    let python_parts = case.meta["parts"].as_u64().unwrap_or(1) as usize;
-    let rust_parts = part::parts(&input).map_or(0, |p| p.len());
-    let part = match k {
-        Some(k) if rust_parts == 1 && python_parts > 1 => {
-            if k > 0 {
-                return (
-                    Some(analysis),
-                    Subject::Absent(format!(
-                        "Python's part {k} of {python_parts}; one part in Rust (Q7)"
-                    )),
-                );
-            }
-            part::load(&input, Some(0))
-        }
-        k => part::load(&input, k),
-    };
-    match part {
-        Ok(p) => (Some(analysis), Subject::Part(Box::new(p))),
-        Err(e) => (Some(analysis), Subject::Absent(e.to_string())),
-    }
-}
-
-fn absent(case: &Case, why: &str) -> Difference {
-    Difference {
-        case: case.name.clone(),
-        path: "part".into(),
-        python: Some(json!("analysed")),
-        rust: Some(json!(why)),
-    }
-}
-
-/// The features area's full sweep (one `check_known`): every case's faces and features.
-///
-/// Faces: kind and id exactly, area and centroid within 1e-6 relative (the centroid also within
-/// its 6-decimal rounding), direction and origin within their rounding. Features: by id where
-/// ids match (records within 1e-9), each feature only one side has paired where it can be
-/// (`paired`), plus the order of the features both have; a refusal (a degraded part) is one
-/// difference for the case.
-#[test]
-fn faces_and_features_match_the_oracle() {
-    let mut differences = Vec::new();
-    let mut compared = 0;
-    let mut refused = Vec::new();
-    for case in cases() {
-        let (analysis, subject) = subject(&case);
-        match subject {
-            Subject::Skip => continue,
-            Subject::Absent(why) => differences.push(absent(&case, &why)),
-            Subject::Part(loaded) => {
-                compared += 1;
-                let analysis = analysis.unwrap();
-                differences.extend(face_differences(&case, &analysis, &loaded));
-                match feature_differences(&case, &analysis, &loaded) {
-                    Ok(found) => differences.extend(found),
-                    Err(d) => {
-                        refused.push(case.name.clone());
-                        differences.push(*d);
-                    }
-                }
-            }
-        }
-    }
-    println!(
-        "{compared} parts compared; refused as degraded: {} {refused:?}",
-        refused.len()
-    );
-    let mut families: BTreeMap<String, usize> = BTreeMap::new();
-    for d in &differences {
-        if let Some(rest) = d.path.strip_prefix("features[id=") {
-            let family = rest.split([':', '.']).next().unwrap_or_default();
-            *families.entry(family.to_string()).or_default() += 1;
-        }
-    }
-    println!("feature differences by family: {families:?}");
-    dump("features", &differences);
-    check_area("features", &differences);
-}
-
-fn face_differences(case: &Case, analysis: &Value, loaded: &LoadedPart) -> Vec<Difference> {
-    let tolerances = Tolerances::default()
-        .with("faces[*].area", 1e-6, 0.0)
-        // One unit of the centroid's 6-decimal rounding, and a little for the float error of
-        // the difference: a value either side of a rounding boundary is not a difference.
-        .with("faces[*].centroid[*]", 1e-6, 1.000_001e-6)
-        .with("faces[*].direction[*]", 1e-9, 1e-9)
-        .with("faces[*].origin[*]", 1e-6, 1e-6)
-        .with("faces[*].radius", 1e-9, 1e-9);
-    // `contact` is the mates' (api.analyse adds it for a part of an assembly; the mates stream
-    // compares it), not describe_faces'.
-    let mut faces = analysis["faces"].clone();
-    for face in faces.as_array_mut().into_iter().flatten() {
-        face.as_object_mut().map(|f| f.remove("contact"));
-    }
-    let python = json!({ "faces": faces });
-    let rust = match features::describe_faces(loaded) {
-        Ok(faces) => json!({ "faces": faces }),
-        Err(e) => json!({"faces": e.to_string()}),
-    };
-    compare(&case.name, &python, &rust, &tolerances)
-}
-
-/// The case's feature differences, or the one difference of a refusal.
-fn feature_differences(
-    case: &Case,
-    analysis: &Value,
-    loaded: &LoadedPart,
-) -> Result<Vec<Difference>, Box<Difference>> {
-    let tolerances = Tolerances::default()
-        .align("features", "id")
-        .with("features*", 1e-9, 1e-9);
-    let python = &analysis["features"];
-    let found = features::recognise(loaded).map_err(|e| {
-        Box::new(Difference {
-            case: case.name.clone(),
-            path: "features".into(),
-            python: Some(json!(python.as_array().map_or(0, Vec::len))),
-            rust: Some(json!(e.to_string())),
-        })
-    })?;
-    let rust = serde_json::to_value(&found).unwrap();
-    let mut out = paired(
-        &case.name,
-        compare(
-            &case.name,
-            &json!({ "features": python }),
-            &json!({ "features": rust }),
-            &tolerances,
-        ),
-        &analysis["faces"],
-    );
-    out.extend(order(&case.name, python, &rust));
-    Ok(out)
-}
-
-/// The differences of one case with each feature only Python reports paired, where it can be,
-/// with one only Rust reports of the same family and an equal record (first come, first
-/// paired): the same feature with other faces, so other ids. Such a pair is one difference,
-/// at `features[id=<Python's id>].faces<how>`, where `<how>` says what the faces differ by:
-/// `+plane` when Python's faces are Rust's and planes besides (a blind hole's floor, a
-/// counterbore's seat: constituent faces, U2), `-cylinder` when Rust has cylinders Python has
-/// not, `±` when each has faces the other lacks. Kinds are those of Python's faces.
-fn paired(case: &str, differences: Vec<Difference>, faces: &Value) -> Vec<Difference> {
-    let whole = |d: &Difference| {
-        d.path
-            .strip_prefix("features[id=")
-            .and_then(|rest| rest.strip_suffix(']'))
-            .filter(|id| !id.contains(']'))
-            .map(str::to_string)
-    };
-    let family = |v: &Value| v["family"].as_str().unwrap_or_default().to_string();
-    // The same feature: records equal to a micron (recognisers measure from faces both
-    // engines read slightly differently); the record's own differences are then compared as
-    // any matched feature's are, under Python's id.
-    let same = Tolerances::default().with("*", 1e-6, 1e-3);
-    let exact = Tolerances::default().with("*", 1e-9, 1e-9);
-    let mut rust_only: Vec<(usize, Value)> = differences
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| d.python.is_none() && whole(d).is_some())
-        .map(|(i, d)| (i, d.rust.clone().unwrap()))
-        .collect();
-    let mut dropped = vec![false; differences.len()];
-    let mut out = Vec::new();
-    for (i, d) in differences.iter().enumerate() {
-        let (Some(id), Some(py), None) = (whole(d), &d.python, &d.rust) else {
-            continue;
-        };
-        let Some(k) = rust_only.iter().position(|(_, r)| {
-            family(r) == family(py) && compare(case, &py["record"], &r["record"], &same).is_empty()
-        }) else {
-            continue;
-        };
-        let (j, rust) = rust_only.remove(k);
-        dropped[i] = true;
-        dropped[j] = true;
-        let set = |v: &Value| -> Vec<u64> {
-            v["faces"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_u64)
-                .collect()
-        };
-        let (p, r) = (set(py), set(&rust));
-        let kinds = |ids: Vec<u64>| -> String {
-            let mut k: Vec<&str> = ids
-                .iter()
-                .map(|&i| faces[i as usize]["kind"].as_str().unwrap_or("?"))
-                .collect();
-            k.sort_unstable();
-            k.dedup();
-            k.join("+")
-        };
-        let extra: Vec<u64> = p.iter().copied().filter(|f| !r.contains(f)).collect();
-        let lacking: Vec<u64> = r.iter().copied().filter(|f| !p.contains(f)).collect();
-        let how = match (extra.is_empty(), lacking.is_empty()) {
-            (false, true) => format!("+{}", kinds(extra)),
-            (true, false) => format!("-{}", kinds(lacking)),
-            _ => "±".to_string(),
-        };
-        for mut d in compare(case, &py["record"], &rust["record"], &exact) {
-            d.path = format!("features[id={id}].record.{}", d.path);
-            out.push(d);
-        }
-        out.push(Difference {
-            case: case.to_string(),
-            path: format!("features[id={id}].faces{how}"),
-            python: Some(py["faces"].clone()),
-            rust: Some(json!({"id": rust["id"], "faces": rust["faces"]})),
-        });
-    }
-    differences
-        .into_iter()
-        .zip(dropped)
-        .filter(|(_, gone)| !gone)
-        .map(|(d, _)| d)
-        .chain(out)
-        .collect()
-}
-
-/// With `SPECIFY_DUMP` set to a directory, the sweep's differences in full, as JSON (for
-/// writing and checking known-difference entries; the test output truncates values).
-pub fn dump(name: &str, differences: &[Difference]) {
-    let Some(dir) = std::env::var_os("SPECIFY_DUMP") else {
+fn refusals_are_not_question_targets() {
+    // quiddity 0.5.0 keeps refusal construction inside the crate (and tests its discovery
+    // refusals there), so this uses parts whose recognition publishes refusal records:
+    // a section recess refusal and two interior void refusals.
+    let Some(dir) = corpus_dir() else {
         return;
     };
-    let rows: Vec<Value> = differences
-        .iter()
-        .map(|d| json!({"case": d.case, "path": d.path, "python": d.python, "rust": d.rust}))
-        .collect();
-    let path = PathBuf::from(dir).join(format!("{name}.json"));
-    std::fs::write(&path, serde_json::to_string_pretty(&rows).unwrap()).unwrap();
-}
-
-/// A difference when the features both engines report are not in the same relative order.
-fn order(case: &str, python: &Value, rust: &Value) -> Option<Difference> {
-    let ids = |v: &Value| -> Vec<String> {
-        v.as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|f| f["id"].as_str().map(str::to_string))
-            .collect()
-    };
-    let (p, r) = (ids(python), ids(rust));
-    let p: Vec<&String> = p.iter().filter(|id| r.contains(id)).collect();
-    let r: Vec<&String> = r.iter().filter(|id| p.contains(id)).collect();
-    (p != r).then(|| Difference {
-        case: case.to_string(),
-        path: "features(order)".into(),
-        python: Some(json!(p)),
-        rust: Some(json!(r)),
-    })
-}
-
-/// `check_known(area)`, but without the corpus the entries for corpus cases, and the
-/// cross-case (`*`) entries that then match nothing, are left out: their cases were skipped, so
-/// they cannot be stale. With the corpus, every entry must match.
-fn check_area(area: &str, differences: &[Difference]) {
-    if corpus_dir().is_some() {
-        return check_known(area, differences);
+    for name in ["mfcadpp_holdout/467.step", "mfcadpp_regressions/11512.step"] {
+        let loaded = part::load(&dir.join(name), None).unwrap();
+        let recognition = quiddity::correspondence::recognise(&loaded.part);
+        let document = quiddity::recognition::document(&recognition, loaded.part.faces.len());
+        let refused: Vec<String> = document
+            .records
+            .iter()
+            .filter(|r| r.is_refusal())
+            .map(|r| {
+                let mut faces = r.faces.clone();
+                faces.sort_unstable();
+                let faces: Vec<_> = faces.iter().map(usize::to_string).collect();
+                format!("{}:{}", r.family, faces.join("."))
+            })
+            .collect();
+        assert!(!refused.is_empty(), "{name} no longer publishes a refusal");
+        let features = features::recognise_from(&loaded, &recognition).unwrap();
+        assert!(
+            features.iter().all(|f| !refused.contains(&f.id)),
+            "a refusal became a feature: {refused:?}"
+        );
+        let analysis =
+            json!({"faces": features::describe_faces(&loaded).unwrap(), "features": features});
+        let questions = specify_pmi::rules::questions(&analysis, &Default::default()).unwrap();
+        assert!(
+            questions
+                .iter()
+                .filter_map(|q| q.feature.as_deref())
+                .all(|id| !refused.iter().any(|r| r == id))
+        );
     }
-    let path = common::known_differences_file(area);
-    let entries: Vec<_> = common::load_known(&path)
-        .into_iter()
-        .filter(|e| !e.case.starts_with("corpus/"))
-        .filter(|e| e.case != "*" || differences.iter().any(|d| e.matches(d)))
-        .collect();
-    println!("no corpus: corpus entries of {area} not checked");
-    common::check_known_with(&path.display().to_string(), &entries, differences);
 }

@@ -10,6 +10,9 @@
 //! circular    an added orientation on the faces of the datum it cites
 //! sized twice two sizes on one diameter, both of which would be written
 //! ```
+//!
+//! It also states, as `info`, a fact about the part no answer changes: each sealed interior
+//! void (`interior_void`), a cavity with no opening that no tool can reach as modelled.
 
 // Capture indexing below follows successful matches with mandatory groups; optional groups use get().
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -21,7 +24,9 @@ use serde_json::{Map, Value};
 use crate::choices::{GENERAL, code};
 use crate::extras;
 use crate::pyfmt::{g, signed_g};
-use crate::rules::datums::{axis_locates, chosen_datums, classify, coaxial, parallel, turned_axis};
+use crate::rules::datums::{
+    axis_locates, chosen_datums, classify, coaxial, direction, turned_seat,
+};
 use crate::rules::{self, Ctx, DatumKind, Error, LOCATING, Result, object, str_of, truthy};
 
 /// The problems with `answers` (defaults standing in for the rest) on `analysis`, each
@@ -45,12 +50,73 @@ pub fn problems(analysis: &Value, answers: &Map<String, Value>) -> Result<Vec<Va
         diagnostic["code"] = Value::from("saved_answers_unverified");
         out.push(diagnostic);
     }
+    if let Some(note) = analysis["resume_newer_schema"].as_str() {
+        let mut diagnostic = problem("warning", note.to_string(), Value::Array(vec![]), "");
+        diagnostic["code"] = Value::from("saved_answers_newer_schema");
+        out.push(diagnostic);
+    }
+    if let Some(note) = analysis["resume_warning"].as_str() {
+        let mut diagnostic = problem("warning", note.to_string(), Value::Array(vec![]), "");
+        diagnostic["code"] = Value::from("saved_answers_not_reused");
+        out.push(diagnostic);
+    }
+    for finding in analysis["unmeasured_faces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if let (Some(face), Some(detail)) = (finding["face"].as_i64(), finding["detail"].as_str()) {
+            // A flat face itself is not left out (`features::unmeasured_findings`).
+            let flat =
+                usize::try_from(face).is_ok_and(|i| analysis["faces"][i]["plane"].is_object());
+            let message = match detail.strip_prefix("face ") {
+                Some(rest) if flat => format!("Face {rest}."),
+                _ => format!("Face {face} is left out: {detail}."),
+            };
+            let mut diagnostic = problem(
+                "warning",
+                message,
+                Value::Array(vec![Value::from(face)]),
+                "",
+            );
+            diagnostic["code"] = Value::from("unmeasured_face");
+            out.push(diagnostic);
+        }
+    }
+    if let Some(note) = analysis
+        .as_object()
+        .and_then(crate::dimensioning::unplanned_in)
+    {
+        let faces: Vec<Value> = analysis["unmeasured_faces"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|f| f["face"].clone())
+            .collect();
+        // The note as a sentence: "Dimensions are not planned: …".
+        let why = note.strip_prefix("dimensions not planned").unwrap_or(&note);
+        let mut diagnostic = problem(
+            "warning",
+            format!("Dimensions are not planned{why}."),
+            Value::Array(faces),
+            "",
+        );
+        diagnostic["code"] = Value::from("dimensions_not_planned");
+        out.push(diagnostic);
+    }
+    let answered: std::collections::BTreeSet<String> = answers
+        .keys()
+        .filter(|k| !k.starts_with('_'))
+        .cloned()
+        .collect();
     for saved in analysis["resume"]["unresolved"]
         .as_array()
         .into_iter()
         .flatten()
     {
-        if let (Some(id), Some(reason)) = (saved["id"].as_str(), saved["reason"].as_str()) {
+        if let (Some(id), Some(reason)) = (saved["id"].as_str(), saved["reason"].as_str())
+            && !crate::rules::unresolved_id_resolved_by(analysis, id, &answered, answers)
+        {
             let mut diagnostic = problem(
                 "warning",
                 format!("Saved answer {id}: {reason}; review the open questions."),
@@ -71,7 +137,7 @@ pub fn problems(analysis: &Value, answers: &Map<String, Value>) -> Result<Vec<Va
         datum_faces.extend(face_ids(d.get("faces")));
     }
     let datums = chosen_datums(&ctx, &merged, &qs)?;
-    let turned = turned_axis(&ctx, &merged)?.is_some();
+    let turned = turned_seat(&ctx, &merged)?.is_some();
     for q in &qs {
         if !q.id.starts_with("hole.function:") || !by_position {
             continue;
@@ -136,10 +202,7 @@ pub fn problems(analysis: &Value, answers: &Map<String, Value>) -> Result<Vec<Va
         if by_position && !d.get("existing").is_some_and(truthy) && !used.contains(&letter(d)) {
             out.push(problem(
                 "info",
-                format!(
-                    "Datum {} is not used: no tolerance is measured from it.",
-                    letter(d)
-                ),
+                format!("No geometric tolerance refers to datum {}.", letter(d)),
                 d.get("faces").cloned().unwrap_or(Value::Null),
                 &format!("datum.{}", letter(d)),
             ));
@@ -161,7 +224,7 @@ pub fn problems(analysis: &Value, answers: &Map<String, Value>) -> Result<Vec<Va
             let theirs = faces.at(face_ids(earlier.get("faces"))[0])?;
             let same = match (kind, theirs_kind) {
                 (DatumKind::Plane, DatumKind::Plane) => {
-                    parallel(&mine.direction()?, &theirs.direction()?)
+                    haecceity::measure::parallel(direction(mine)?, direction(theirs)?)
                 }
                 (DatumKind::Axis, DatumKind::Axis) => coaxial(mine, theirs)?,
                 _ => false,
@@ -189,11 +252,13 @@ pub fn problems(analysis: &Value, answers: &Map<String, Value>) -> Result<Vec<Va
     }
 
     // Two sizes on one diameter (a fit asked for and one called out, say) would both be
-    // written, and disagree.
+    // written, and disagree. A basic size is not one of them: it is exact, a pattern's bolt
+    // circle say, and sits on its holes' faces beside their own size (#361).
     let sizes: Vec<&Map<String, Value>> = intent
         .requirements
         .iter()
         .filter(|r| r.get("kind").and_then(Value::as_str) == Some("size"))
+        .filter(|r| r.get("basic").and_then(Value::as_bool) != Some(true))
         .collect();
     let size_faces: Vec<HashSet<i64>> = sizes
         .iter()
@@ -205,11 +270,18 @@ pub fn problems(analysis: &Value, answers: &Map<String, Value>) -> Result<Vec<Va
         };
         // j ranges over sizes of this same list.
         let earlier = sizes[j];
-        let twice = format!("{} and {}", size_text(earlier)?, size_text(later)?);
-        let nominal = later
-            .get("nominal")
-            .and_then(Value::as_f64)
-            .ok_or_else(|| Error::Invalid("a size has no 'nominal'".to_string()))?;
+        // A warning that cannot be worded must not take the review down: say what it can.
+        let Some(nominal) = later.get("nominal").and_then(Value::as_f64) else {
+            continue;
+        };
+        let worded = |r: &Map<String, Value>| {
+            size_text(r).unwrap_or_else(|_| {
+                r.get("nominal")
+                    .and_then(Value::as_f64)
+                    .map_or_else(|| "a size".to_string(), |n| format!("⌀{}", g(n)))
+            })
+        };
+        let twice = format!("{} and {}", worded(earlier), worded(later));
         let question = |r: &Map<String, Value>| r.get("question").filter(|q| truthy(q)).map(str_of);
         let about = question(later)
             .or_else(|| question(earlier))
@@ -262,10 +334,47 @@ pub fn problems(analysis: &Value, answers: &Map<String, Value>) -> Result<Vec<Va
                 key,
             ));
         }
+        // On a file with datums of its own, a letter it lacks that the requirement cites: Save
+        // brings that datum's default with it (writer::apply's cited datums), where one exists.
+        // An empty answer for it is its suggestion, unless the file decided it none.
+        let brought: Vec<(String, Vec<i64>)> = if datumed && !ctx.in_file.is_empty() {
+            cited
+                .iter()
+                .map(str_of)
+                .filter(|x| {
+                    x.chars()
+                        .next()
+                        .is_some_and(|c| ctx.file_datum(c).is_none())
+                        && !answers.get(&format!("datum.{x}")).is_some_and(truthy)
+                })
+                .filter_map(|x| save_default(analysis, answers, &x).map(|f| (x, f)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for (x, faces) in &brought {
+            out.push(problem(
+                "warning",
+                format!(
+                    "The {kind_text} you added is measured from datum {x}; Save will add datum {x} \
+                     on face(s) {}. It is not drawn before Save on a file that already has PMI.",
+                    faces
+                        .iter()
+                        .map(i64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                extra
+                    .get("faces")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(Vec::new())),
+                &format!("datum.{x}"),
+            ));
+        }
         let missing: Vec<String> = cited
             .iter()
             .map(str_of)
-            .filter(|x| !letters.contains(x))
+            .filter(|x| !letters.contains(x) && !brought.iter().any(|(b, _)| b == x))
             .collect();
         if datumed && let Some(first) = missing.first() {
             out.push(problem(
@@ -283,7 +392,83 @@ pub fn problems(analysis: &Value, answers: &Map<String, Value>) -> Result<Vec<Va
             ));
         }
     }
+    out.extend(lost_to_a_toleranced_face(analysis, answers, &qs)?);
+    out.extend(interior_voids(analysis));
     Ok(out)
+}
+
+/// Each sealed interior void as an `info` fact (`code: "interior_void"`), with its feature,
+/// faces, the kernel's shell volume (`estimated_volume`) and, for a cylinder closed by caps
+/// square to its axis, its `diameter` and `length`. A void asks no question; this only states
+/// it. Sealed means the kernel measured it as a closed shell (`volume_method: "closed_shell"`,
+/// quiddity >= 0.4.7); an `interior_voids` chamber the air-sampling grid found behind an
+/// opening (`six_axis_grid`, non-empty `openings`) is not sealed and is not stated.
+fn interior_voids(analysis: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    for feature in analysis["features"].as_array().into_iter().flatten() {
+        if feature["family"] != "interior_voids"
+            || feature["record"]["volume_method"] != "closed_shell"
+        {
+            continue;
+        }
+        let ids = face_ids(feature.get("faces"));
+        let size = cylinder_size(&feature["record"]);
+        let what = match size {
+            Some((diameter, length)) => format!(" ⌀{} × {} long", g(diameter), g(length)),
+            None => String::new(),
+        };
+        let mut fact = problem(
+            "info",
+            format!(
+                "Closed internal cavity{what}: no opening to the outside; can't be drilled, \
+                 tapped or moulded as modelled."
+            ),
+            Value::from(ids.clone()),
+            "",
+        );
+        fact["code"] = Value::from("interior_void");
+        fact["feature"] = feature["id"].clone();
+        let volume = feature["record"]["estimated_volume"].as_f64();
+        if let Some(volume) = volume {
+            fact["estimated_volume"] = Value::from(volume);
+        }
+        match (size, volume) {
+            (Some((diameter, length)), _) => {
+                fact["diameter"] = Value::from(diameter);
+                fact["length"] = Value::from(length);
+            }
+            (None, Some(volume)) => {
+                fact["message"] = Value::from(format!(
+                    "Closed internal cavity (about {} mm³): no opening to the outside; \
+                     can't be drilled, tapped or moulded as modelled.",
+                    g(round_sig(volume, 3))
+                ));
+            }
+            (None, None) => {}
+        }
+        out.push(fact);
+    }
+    out
+}
+
+/// A void's diameter and length as quiddity reports them (`InteriorVoid.cylinder`: one
+/// cylinder closed by planar caps square to its axis), to the micron.
+fn cylinder_size(record: &Value) -> Option<(f64, f64)> {
+    let cylinder = &record["cylinder"];
+    let micron = |x: f64| (x * 1e6).round() / 1e6;
+    Some((
+        micron(cylinder["diameter"].as_f64()?),
+        micron(cylinder["length"].as_f64()?),
+    ))
+}
+
+/// `x` to `digits` significant figures.
+fn round_sig(x: f64, digits: i32) -> f64 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    let scale = 10f64.powi(digits - 1 - x.abs().log10().floor() as i32);
+    (x * scale).round() / scale
 }
 
 /// A datum item's letter.
@@ -314,8 +499,13 @@ fn what(prompt: &str) -> String {
         .map_or_else(|| "hole".to_string(), |caps| caps[1].to_string())
 }
 
-/// `_size_text`: a size as its fit, or its deviations.
+/// A size as its fit, absolute limits, or deviations.
 fn size_text(req: &Map<String, Value>) -> Result<String> {
+    if let Some(bounds) = req.get("limits") {
+        let [lower, upper]: [f64; 2] = serde_json::from_value(bounds.clone())
+            .map_err(|e| Error::Invalid(format!("a size has invalid limits: {e}")))?;
+        return Ok(format!("{}/{}", g(lower), g(upper)));
+    }
     if let Some(fit) = req.get("fit").filter(|f| truthy(f)) {
         return Ok(str_of(fit));
     }
@@ -410,6 +600,115 @@ fn awaiting_datum_frames(
         p["datum_frame"] = Value::from(frame);
         p["awaiting"] = Value::from(awaiting);
         out.push(p);
+    }
+    Ok(out)
+}
+
+/// The faces Save gives datum `letter` when a requirement in the list cites it and the file does
+/// not state it (`writer::apply`'s cited datums): its question's default, the answers' empty
+/// suggestion for it set aside; none where the file decided it none, or the default is the face
+/// being toleranced.
+fn save_default(analysis: &Value, answers: &Map<String, Value>, letter: &str) -> Option<Vec<i64>> {
+    let id = format!("datum.{letter}");
+    let decided_none = analysis["table"]["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|r| r["id"] == id && r["state"] == "decided_none");
+    if decided_none {
+        return None;
+    }
+    let mut answers = answers.clone();
+    if answers.get(&id).is_some_and(|v| !truthy(v)) {
+        answers.remove(&id);
+    }
+    let qs = rules::questions(analysis, &answers).ok()?;
+    let q = qs.iter().find(|q| q.id == id)?;
+    if q.basis.contains(rules::datums::TOLERANCED_FACE) {
+        return None;
+    }
+    let faces: Vec<i64> = q
+        .default
+        .as_ref()?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_i64)
+        .collect();
+    (!faces.is_empty()).then_some(faces)
+}
+
+/// A datum asked empty because its default face is the face an added requirement citing it
+/// tolerances (`rules::datums::TOLERANCED_FACE`): each question whose frame would cite it without
+/// that requirement (an off-axis position from A|B) is named, as it is now measured without it.
+fn lost_to_a_toleranced_face(
+    analysis: &Value,
+    answers: &Map<String, Value>,
+    qs: &[rules::Question],
+) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for q in qs {
+        let Some(letter) = q.id.strip_prefix("datum.").filter(|l| l.len() == 1) else {
+            continue;
+        };
+        if !q.basis.contains(rules::datums::TOLERANCED_FACE) {
+            continue;
+        }
+        let cites = |extra: &Map<String, Value>| {
+            extra
+                .get("datums")
+                .and_then(Value::as_array)
+                .is_some_and(|ds| ds.iter().any(|d| d.as_str() == Some(letter)))
+        };
+        // The plan without the requirements citing it: the letter's default and its frames.
+        let mut without = answers.clone();
+        without.retain(|key, extra| {
+            !(key.starts_with(extras::PREFIX) && extra.as_object().is_some_and(cites))
+        });
+        let others = rules::questions(analysis, &without)?;
+        let default: Vec<i64> = others
+            .iter()
+            .find(|o| o.id == q.id)
+            .and_then(|o| o.default.as_ref())
+            .and_then(Value::as_array)
+            .map(|ids| ids.iter().filter_map(Value::as_i64).collect())
+            .unwrap_or_default();
+        let on: Vec<&String> = extras::given(answers)
+            .into_iter()
+            .filter(|(_, extra)| {
+                cites(extra)
+                    && face_ids(extra.get("faces"))
+                        .iter()
+                        .any(|f| default.contains(f))
+            })
+            .map(|(key, _)| key)
+            .collect();
+        let Some(key) = on.first() else { continue };
+        let faces = default
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        for lost in others.iter().filter(|o| {
+            o.frame
+                .as_deref()
+                .is_some_and(|f| f.split('|').any(|x| x == letter))
+                && qs.iter().any(|now| now.id == o.id)
+        }) {
+            let frame = lost.frame.as_deref().unwrap_or_default();
+            let left: Vec<&str> = frame.split('|').filter(|x| *x != letter).collect();
+            out.push(problem(
+                "warning",
+                format!(
+                    "The {} is measured from {} alone, not {frame}: datum {letter}'s default face \
+                     ({faces}) is the face {key} tolerances, so {letter} is not proposed; choose \
+                     datum {letter} to measure it from {frame}.",
+                    lost.label(),
+                    left.join("|")
+                ),
+                Value::from(lost.faces.clone()),
+                &lost.id,
+            ));
+        }
     }
     Ok(out)
 }

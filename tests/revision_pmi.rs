@@ -1,6 +1,8 @@
 //! Requirement-level regression pairs; every public identity comes from pmiScene.
+mod common;
+
 use serde_json::{Map, Value, json};
-use specify_core::{api, part, pmi_scene, revision, writer};
+use specify_pmi::{api, part, pmi_scene, revision, writer};
 use std::path::Path;
 
 fn load(name: &str) -> part::LoadedPart {
@@ -26,6 +28,17 @@ fn write(part: &part::LoadedPart, answers: &Map<String, Value>) -> part::LoadedP
     .0;
     part::load_bytes("revision.step", bytes).unwrap()
 }
+/// The report's numbered items are the new file's: each number is one the file's pmiScene
+/// states, with the same review status. (Diff reads the file's PMI only, so its ids are the
+/// *part* written with every default, as `write --accept-defaults` writes a bare file.
+fn with_defaults(part: &part::LoadedPart) -> part::LoadedPart {
+    let analysis = api::analyse(part).unwrap();
+    write(
+        part,
+        &specify_pmi::rules::with_all_defaults(&analysis, &Map::new()).unwrap(),
+    )
+}
+
 fn assert_scene_ids(report: &revision::Revised, part: &part::LoadedPart) {
     let scene = pmi_scene::pmi_scene(&part.bytes, None).unwrap();
     for item in &report.pmi.items {
@@ -45,8 +58,10 @@ fn a_fit_answer_changes_with_its_characteristic_number_and_scene_id() {
     let before = answers(json!({"hole.function:holes:9":"fit:H7"}));
     let old = write(&bare, &before);
     let after = answers(json!({"hole.function:holes:9":"fit:H8"}));
-    let new = write(&old, &after);
-    let report = revision::diff(&old, &new, &Map::new()).unwrap();
+    // ADR P11: a save does not apply a changed answer the file states, so the new revision
+    // is the bare part written with the new answers.
+    let new = write(&bare, &after);
+    let report = revision::diff(&old, &new).unwrap();
     assert_scene_ids(&report, &new);
     let change = report
         .pmi
@@ -64,12 +79,22 @@ fn a_fit_answer_changes_with_its_characteristic_number_and_scene_id() {
 #[test]
 fn a_moved_holes_general_location_changes_without_a_stored_location_answer() {
     let before = load("revisions/hole_moved.old.step.gz");
-    let new = load("revisions/hole_moved.new.step.gz");
+    let after = load("revisions/hole_moved.new.step.gz");
     let answers = answers(
         json!({"part.general_tolerance":"ISO 2768-m", "part.locating":"position tolerances"}),
     );
-    let old = write(&before, &answers);
-    let report = revision::diff(&old, &new, &Map::new()).unwrap();
+    // Each revision written with the same answers: diff compares the two files' PMI.
+    // P9 / D1: the general tolerance writes only its note; the holes' general locations are
+    // written with their suggestions approved ("accept suggestions").
+    let accepted = |p: &part::LoadedPart| {
+        specify_pmi::rules::with_all_defaults(&api::analyse(p).unwrap(), &answers).unwrap()
+    };
+    let (old, new) = (
+        write(&before, &accepted(&before)),
+        write(&after, &accepted(&after)),
+    );
+    let report =
+        revision::diff_with_options(&old, &new, revision::DiffOptions { scenes: true }).unwrap();
     let changes: Vec<_> = report
         .pmi
         .items
@@ -77,18 +102,35 @@ fn a_moved_holes_general_location_changes_without_a_stored_location_answer() {
         .filter(|c| c.class == "changed" && c.kind == "dimension")
         .collect();
     assert!(!changes.is_empty(), "{:?}", report.pmi.items);
-    assert!(changes.iter().any(|c| c.status == "general"), "{changes:?}");
+    // ADR P11 (D3): both files state the location; that the general tolerance governs it is
+    // the scene item's own flag, not a status.
+    assert!(changes.iter().all(|c| c.status == "stated"), "{changes:?}");
+    let scenes = report.pmi.scenes.as_ref().unwrap();
+    assert!(
+        changes
+            .iter()
+            .any(|c| scenes.new["specify"][c.id.as_str()]["general"] == true),
+        "{changes:?}"
+    );
     println!("MOVE SAMPLE\n{}", report.markdown("Moved hole", None));
 }
 
 #[test]
 fn added_and_removed_requirements_keep_inspection_history() {
     let bare = load("parts/plate.step");
-    let before = answers(json!({"extra.1":{"kind":"flatness", "faces":[4], "value":"0.05"}}));
-    let old = write(&bare, &before);
-    let after = answers(json!({"extra.2":{"kind":"flatness", "faces":[5], "value":"0.02"}}));
-    let new = write(&old, &after);
-    let report = revision::diff(&old, &new, &Map::new()).unwrap();
+    let first = json!({"fill": {"extra.1":{"kind":"flatness", "faces":[4], "value":"0.05"}}});
+    let old = part::load_bytes("before.step", common::apply_edits(&bare, first).bytes).unwrap();
+    let number = specify_pmi::characteristics::read(&old).unwrap()[0].number;
+    let applied = common::apply_edits(
+        &old,
+        json!({
+            "items":{"remove":[format!("#{number}")]},
+            "fill":{"extra.2":{"kind":"flatness", "faces":[5], "value":"0.02"}}
+        }),
+    );
+    assert_eq!(applied.retired, [number]);
+    let new = part::load_bytes("after.step", applied.bytes).unwrap();
+    let report = revision::diff(&old, &new).unwrap();
     assert_scene_ids(&report, &new);
     assert!(
         report.pmi.items.iter().any(|c| c.class == "removed"
@@ -114,7 +156,7 @@ fn a_note_change_and_material_modifier_change_are_visible() {
         json!({"part.notes":["Keep dry"], "part.locating":"position tolerances", "hole.function:holes:9":"clearance:M6"}),
     );
     let supplied =
-        specify_core::rules::with_all_defaults(&api::analyse(&bare).unwrap(), &supplied).unwrap();
+        specify_pmi::rules::with_all_defaults(&api::analyse(&bare).unwrap(), &supplied).unwrap();
     let old = write(&bare, &supplied);
     let text = String::from_utf8(old.bytes.to_vec()).unwrap();
     assert!(text.contains(".MAXIMUM_MATERIAL_REQUIREMENT."));
@@ -125,7 +167,7 @@ fn a_note_change_and_material_modifier_change_are_visible() {
         )
         .replace("Keep dry", "Keep clean");
     let new = part::load_bytes("changed.step", changed.into_bytes()).unwrap();
-    let report = revision::diff(&old, &new, &Map::new()).unwrap();
+    let report = revision::diff(&old, &new).unwrap();
     assert_scene_ids(&report, &new);
     assert!(
         report.pmi.items.iter().any(|c| c.class == "changed"
@@ -148,8 +190,8 @@ fn a_note_change_and_material_modifier_change_are_visible() {
     );
     assert!(!report.pmi.items.iter().any(|c| c.class == "renumbered"));
     assert_eq!(
-        specify_core::characteristics::read(&old).unwrap(),
-        specify_core::characteristics::read(&new).unwrap()
+        specify_pmi::characteristics::read(&old).unwrap(),
+        specify_pmi::characteristics::read(&new).unwrap()
     );
     let old_scene = pmi_scene::pmi_scene(&old.bytes, None).unwrap();
     for control in controls {
@@ -190,13 +232,13 @@ fn changing_one_shared_note_leaves_every_other_requirement_unchanged() {
     let bare = load("parts/plate.step");
     let supplied = answers(json!({"part.notes":["Keep dry", "Do not stack"]}));
     let supplied =
-        specify_core::rules::with_all_defaults(&api::analyse(&bare).unwrap(), &supplied).unwrap();
+        specify_pmi::rules::with_all_defaults(&api::analyse(&bare).unwrap(), &supplied).unwrap();
     let old = write(&bare, &supplied);
     let changed = String::from_utf8(old.bytes.to_vec())
         .unwrap()
         .replace("Keep dry", "Keep clean");
     let new = part::load_bytes("note-changed.step", changed.into_bytes()).unwrap();
-    let report = revision::diff(&old, &new, &Map::new()).unwrap();
+    let report = revision::diff(&old, &new).unwrap();
     assert_scene_ids(&report, &new);
     assert_eq!(report.pmi.items.len(), 1, "{:?}", report.pmi.items);
     let note = &report.pmi.items[0];
@@ -212,8 +254,8 @@ fn changing_one_shared_note_leaves_every_other_requirement_unchanged() {
     );
     assert!(!markdown.contains("General notes → General notes"));
     assert_eq!(
-        specify_core::characteristics::read(&old).unwrap(),
-        specify_core::characteristics::read(&new).unwrap()
+        specify_pmi::characteristics::read(&old).unwrap(),
+        specify_pmi::characteristics::read(&new).unwrap()
     );
 }
 
@@ -228,40 +270,32 @@ fn foreign_pmi_changes_even_in_a_file_with_saved_specify_answers() {
             .as_object()
             .unwrap()
             .values()
-            .any(|m| m["status"] == "existing")
+            .any(|m| m["status"] == "stated")
     );
     let analysis = api::analyse(&old).unwrap();
     assert!(analysis["resume"].is_object());
+    // ADR P11: the file's PMI is listed whoever wrote it; here the foreign flatness (the
+    // note Specify wrote is a part setting).
     assert_eq!(
         analysis["existing"],
-        json!([]),
-        "legacy analysis stays unchanged"
+        json!([{"kind": "geometric_tolerance", "type": "Flatness", "faces": [4], "value": 0.2,
+                "text": "⏥ 0.2"}])
     );
     let text = String::from_utf8(old.bytes.to_vec()).unwrap();
     let changed = text.replace("LENGTH_MEASURE(0.2)", "LENGTH_MEASURE(0.07)");
     assert_ne!(text, changed);
     let new = part::load_bytes("foreign-changed.step", changed.into_bytes()).unwrap();
-    let report = revision::diff(&old, &new, &Map::new()).unwrap();
+    let report = revision::diff(&old, &new).unwrap();
     assert!(
         report
             .pmi
             .items
             .iter()
-            .any(|c| c.class == "changed" && c.status == "existing"),
+            .any(|c| c.class == "changed" && c.status == "stated"),
         "{:?}",
         report.pmi.items
     );
     assert_scene_ids(&report, &new);
-    // Also keep foreign PMI when projecting carried answers onto a resumed source.
-    let given = answers(json!({"part.notes":["Keep dry"]}));
-    let projected = revision::diff(&old, &new, &given).unwrap();
-    assert!(
-        projected
-            .pmi
-            .items
-            .iter()
-            .any(|c| c.class == "changed" && c.status == "existing")
-    );
 }
 
 #[test]
@@ -272,7 +306,7 @@ fn unchanged_complex_and_resume_pairs_have_no_pmi_changes() {
         "resume_alpha7/golden_oriented_slots.step.gz",
     ] {
         let part = load(name);
-        let report = revision::diff(&part, &part, &Map::new()).unwrap();
+        let report = revision::diff(&part, &part).unwrap();
         assert!(
             report.pmi.items.is_empty(),
             "{name}: {:?}",
@@ -283,32 +317,23 @@ fn unchanged_complex_and_resume_pairs_have_no_pmi_changes() {
 
 fn foreign_flatness(part: &part::LoadedPart, faces: &[usize], value: &str) -> part::LoadedPart {
     use haecceity::pmi::*;
-    let model = PartPmi {
-        features: vec![Feature::Items(
-            faces
-                .iter()
-                .copied()
-                .map(|n| Anchor::Face(FaceIndex(n)))
-                .collect(),
-        )],
-        tolerances: vec![GeometricTolerance {
-            kind: ToleranceKind::Flatness,
-            target: ToleranceTarget::Feature(FeatureId(0)),
-            magnitude: Some(Value::length(
-                Decimal::parse(value).unwrap(),
-                LengthUnit::Millimetre,
-            )),
-            zone: None,
-            modifiers: vec![],
-            unit_basis: None,
-            maximum: None,
-            unequal: None,
-            datums: None,
-            auxiliary: vec![],
-            description: None,
-        }],
-        ..PartPmi::default()
-    };
+    let mut tolerance = GeometricTolerance::new(
+        ToleranceKind::Flatness,
+        ToleranceTarget::Feature(FeatureId(0)),
+    );
+    tolerance.magnitude = Some(Value::length(
+        Decimal::parse(value).unwrap(),
+        LengthUnit::Millimetre,
+    ));
+    let mut model = PartPmi::default();
+    model.features = vec![Feature::Items(
+        faces
+            .iter()
+            .copied()
+            .map(|n| Anchor::Face(FaceIndex(n)))
+            .collect(),
+    )];
+    model.tolerances = vec![tolerance];
     foreign_model(part, model)
 }
 
@@ -356,10 +381,11 @@ fn a_face_split_matches_the_foreign_control_through_correspondence() {
     assert!(candidates.len() > 1);
     let old = foreign_flatness(&before, &[split.old], "0.2");
     let new = foreign_flatness(&after, &candidates, "0.1");
-    let report = revision::diff(&old, &new, &Map::new()).unwrap();
+    let report = revision::diff(&old, &new).unwrap();
     assert_eq!(report.pmi.items.len(), 1, "{:?}", report.pmi.items);
     assert_eq!(report.pmi.items[0].class, "changed");
-    assert_eq!(report.pmi.items[0].status, "existing");
+    // ADR P11 (D3): the foreign control is stated, as any item the file has.
+    assert_eq!(report.pmi.items[0].status, "stated");
     assert_scene_ids(&report, &new);
 }
 
@@ -368,32 +394,31 @@ fn a_fit_class_hidden_by_equal_stated_limits_is_still_changed() {
     use haecceity::pmi::*;
     let bare = load("parts/plate.step");
     let length = |s| Value::length(Decimal::parse(s).unwrap(), LengthUnit::Millimetre);
-    let model = |grade| PartPmi {
-        features: vec![Feature::Items(vec![Anchor::Face(FaceIndex(9))])],
-        dimensions: vec![Dimension {
-            kind: DimensionKind::Size {
+    let model = |grade| {
+        let mut dimension = Dimension::new(
+            DimensionKind::Size {
                 feature: FeatureId(0),
                 kind: SizeKind::Diameter,
                 path: None,
                 angle: None,
             },
-            nominal: Some(length("8.0")),
-            tolerance: DimTolerance::Fit {
-                class: Iso286Class {
-                    deviation: FundamentalDeviation::parse("H").unwrap(),
-                    grade: ToleranceGrade::parse(grade).unwrap(),
-                },
+            DimTolerance::Fit {
+                class: Iso286Class::new(
+                    FundamentalDeviation::parse("H").unwrap(),
+                    ToleranceGrade::parse(grade).unwrap(),
+                ),
                 limits: Some(Bounds::new(length("8.02"), length("8.0")).unwrap()),
             },
-            qualifier: None,
-            modifiers: vec![],
-            principle: None,
-        }],
-        ..PartPmi::default()
+        );
+        dimension.nominal = Some(length("8.0"));
+        let mut part = PartPmi::default();
+        part.features = vec![Feature::Items(vec![Anchor::Face(FaceIndex(9))])];
+        part.dimensions = vec![dimension];
+        part
     };
     let old = foreign_model(&bare, model("7"));
     let new = foreign_model(&bare, model("8"));
-    let report = revision::diff(&old, &new, &Map::new()).unwrap();
+    let report = revision::diff(&old, &new).unwrap();
     assert_eq!(report.pmi.items.len(), 1, "{:?}", report.pmi.items);
     let change = &report.pmi.items[0];
     assert_eq!(change.class, "changed");
@@ -407,51 +432,41 @@ fn a_fit_class_hidden_by_equal_stated_limits_is_still_changed() {
 #[test]
 fn moving_a_hole_recomputes_default_basic_locations() {
     let before = load("revisions/hole_moved.old.step.gz");
-    let new = load("revisions/hole_moved.new.step.gz");
-    let supplied = answers(
+    let after = load("revisions/hole_moved.new.step.gz");
+    let given = answers(
         json!({"part.general_tolerance":"ISO 2768-m", "part.locating":"position tolerances", "hole.function:holes:8":"clearance"}),
     );
-    let supplied =
-        specify_core::rules::with_all_defaults(&api::analyse(&before).unwrap(), &supplied).unwrap();
-    let old = write(&before, &supplied);
+    let all = |p: &part::LoadedPart| {
+        specify_pmi::rules::with_all_defaults(&api::analyse(p).unwrap(), &given).unwrap()
+    };
+    // Each revision written with the same answers and its defaults.
+    let old = write(&before, &all(&before));
+    let new = write(&after, &all(&after));
     let scene = pmi_scene::pmi_scene(&old.bytes, None).unwrap();
     let basic: Vec<_> = scene["pmi"]["pmi"]["dimensions"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|row| row["value"]["tolerance"] == "basic")
-        .map(|row| row["id"].as_str().unwrap())
         .collect();
     assert!(!basic.is_empty());
-    let report = revision::diff(&old, &new, &Map::new()).unwrap();
-    assert!(
-        report.pmi.items.iter().all(|c| c.kind == "dimension"),
-        "{:?}",
-        report.pmi.items
-    );
+    let report = revision::diff(&old, &new).unwrap();
+    assert_scene_ids(&report, &new);
+    let edits: Vec<_> = report
+        .pmi
+        .items
+        .iter()
+        .filter(|c| c.class != "renumbered")
+        .collect();
+    assert!(edits.iter().all(|c| c.kind == "dimension"), "{edits:?}");
     assert_eq!(
-        report.pmi.items.len(),
+        edits.len(),
         1,
-        "only the moved hole changes; planner frame metadata and rounding noise are not inspection changes (#75)"
-    );
-    let written_new = write(&new, &report.answers);
-    let saved_report = revision::diff(&old, &written_new, &Map::new()).unwrap();
-    assert_scene_ids(&saved_report, &written_new);
-    assert!(
-        saved_report
-            .pmi
-            .items
-            .iter()
-            .any(|c| c.class == "changed" && basic.contains(&c.id.as_str()))
+        "only the moved hole changes; planner frame metadata and rounding noise are not inspection changes (#75): {edits:?}"
     );
     assert!(
-        report
-            .pmi
-            .items
-            .iter()
-            .any(|c| c.class == "changed" && basic.contains(&c.id.as_str()) && c.number.is_some()),
-        "{:?}",
-        report.pmi.items
+        edits[0].class == "changed" && edits[0].number.is_some(),
+        "{edits:?}"
     );
 }
 
@@ -469,7 +484,7 @@ fn main_history_survives_direct_modifier_and_value_edits() {
     supplied.insert("part.notes".into(), json!(["Keep dry", "Migration test"]));
     let migrated = write(&old, &supplied);
     let numbers = |p: &part::LoadedPart| {
-        specify_core::characteristics::read(p)
+        specify_pmi::characteristics::read(p)
             .unwrap()
             .into_iter()
             .map(|c| (c.number, c.kind, c.r#type, c.faces, c.reference))
@@ -497,7 +512,7 @@ fn main_history_survives_direct_modifier_and_value_edits() {
     let history = read.parts[0]
         .attributes
         .iter()
-        .find(|a| a.name == specify_core::characteristics::PROPERTY)
+        .find(|a| a.name == specify_pmi::characteristics::PROPERTY)
         .unwrap();
     let haecceity::pmi::AttributeValue::Text(text) = &history.items[0].1 else {
         panic!("history text")
@@ -523,7 +538,7 @@ fn main_history_survives_direct_modifier_and_value_edits() {
         ] {
             assert_eq!(text.matches(from).count(), count);
             let new = part::load_bytes("edited.step", text.replace(from, to).into_bytes()).unwrap();
-            let report = revision::diff(old, &new, &Map::new()).unwrap();
+            let report = revision::diff(old, &new).unwrap();
             assert_scene_ids(&report, &new);
             assert_eq!(report.pmi.items.len(), count, "{:?}", report.pmi.items);
             let old_scene = pmi_scene::pmi_scene(&old.bytes, None).unwrap();
@@ -536,8 +551,8 @@ fn main_history_survives_direct_modifier_and_value_edits() {
                 );
             }
             assert_eq!(
-                specify_core::characteristics::read(old).unwrap(),
-                specify_core::characteristics::read(&new).unwrap()
+                specify_pmi::characteristics::read(old).unwrap(),
+                specify_pmi::characteristics::read(&new).unwrap()
             );
         }
     }
@@ -545,10 +560,10 @@ fn main_history_survives_direct_modifier_and_value_edits() {
 
 #[test]
 fn lm10uu_independent_lands_keep_numbers_through_compositions_resaves_and_a_value_edit() {
-    use specify_core::characteristics;
+    use specify_pmi::characteristics;
     use std::collections::{BTreeMap, BTreeSet};
     let bare = load("freecad/bearing-lm10uu.step.gz");
-    let supplied = specify_core::rules::with_all_defaults(
+    let supplied = specify_pmi::rules::with_all_defaults(
         &api::analyse(&bare).unwrap(),
         &answers(json!({"part.material":"6061-T6"})),
     )
@@ -589,7 +604,13 @@ fn lm10uu_independent_lands_keep_numbers_through_compositions_resaves_and_a_valu
         result
     };
     let before = lands(&old);
-    assert_eq!(before, BTreeMap::from([(0, 8), (4, 6), (8, 4)]));
+    // The lands are end-on in the front view, so they take the plan's order (quiddity's:
+    // 0, 4, 8), after the far-end counterbore's diameter and depth (far_steps.0) now planned
+    // with the near one, and the two lips' diameters and depths (lips.0, far_lips.0: quiddity
+    // 939f4ad6 plans a lip inside a hole step as a further step; written on their own stage
+    // cylinders since a7848e31).
+    // Numbered one lower than with a datum B: nothing cites the end face 11, so it is not B.
+    assert_eq!(before, BTreeMap::from([(0, 11), (4, 13), (8, 15)]));
     let repeated = write(&bare, &supplied);
     let rewritten = write(&old, &supplied);
     assert_eq!(lands(&repeated), before);
@@ -630,14 +651,17 @@ fn lm10uu_independent_lands_keep_numbers_through_compositions_resaves_and_a_valu
             .unwrap();
         assert!(
             matches!(&pmi.dimensions[dimension].nominal.as_ref().unwrap().quantity,
-            haecceity::pmi::Quantity::Length(length) if length.mm() == 19.0)
+            haecceity::pmi::Quantity::Length(length) if common::near(length.mm(), 19.0))
         );
         // This is also the 0.4.3 removal contract: native compositions must read to
         // the same leaf faces/role. Shape-aspect ids and wrapper depth are not identity.
+        // The lands are planner sizes now (turned-step diameters): their key carries the
+        // planner's measure, as every planned size's does; the role before `|planner:` is
+        // the same, which is what matching an old history entry compares.
         assert_eq!(
             entry["key"],
             json!({"kind":"dimension", "type":"Size_Diameter",
-            "role":"size", "faces":[face], "reference":[]})
+            "role":"size|planner:measure=diameter", "faces":[face], "reference":[]})
         );
     }
     let first = characteristics::read(&old)
@@ -652,7 +676,7 @@ fn lm10uu_independent_lands_keep_numbers_through_compositions_resaves_and_a_valu
         .unwrap();
     assert!(
         matches!(&pmi.dimensions[index].nominal.as_ref().unwrap().quantity,
-        haecceity::pmi::Quantity::Length(length) if length.mm() == 19.0)
+        haecceity::pmi::Quantity::Length(length) if common::near(length.mm(), 19.0))
     );
     let nominal = regex::Regex::new(r"LENGTH_MEASURE\(19(?:\.0*)?\)").unwrap();
     let measures: Vec<_> = read.provenance.parts[0].dimensions[index]
@@ -680,7 +704,7 @@ fn lm10uu_independent_lands_keep_numbers_through_compositions_resaves_and_a_valu
     );
     let edited = part::load_bytes("edited-lm10uu.step", bytes).unwrap();
     assert_eq!(lands(&edited), before);
-    let report = revision::diff(&old, &edited, &Map::new()).unwrap();
+    let report = revision::diff(&old, &edited).unwrap();
     assert_scene_ids(&report, &edited);
     assert_eq!(report.pmi.items.len(), 1, "{:?}", report.pmi.items);
     let change = &report.pmi.items[0];
@@ -701,25 +725,15 @@ fn lm10uu_independent_lands_keep_numbers_through_compositions_resaves_and_a_valu
 }
 
 #[test]
-fn compared_scenes_are_opt_in_and_equal_the_answer_based_scene_api() {
-    let old = load("revisions/hole_moved.old.step.gz");
+fn compared_scenes_are_opt_in_and_are_each_file_s_own_pmi() {
+    let old = write(
+        &load("revisions/hole_moved.old.step.gz"),
+        &answers(json!({"part.notes":["Keep dry"]})),
+    );
     let new = load("revisions/hole_moved.new.step.gz");
-    let given = answers(json!({"part.notes":["Keep dry"]}));
-    let default = revision::diff(&old, &new, &given).unwrap();
+    let default = revision::diff(&old, &new).unwrap();
     let included =
-        revision::diff_with_options(&old, &new, &given, revision::DiffOptions { scenes: true })
-            .unwrap();
-    let scenes = included.pmi.scenes.as_ref().unwrap();
-    for (part, answers, actual) in [
-        (&old, &given, &scenes.old),
-        (&new, &included.answers, &scenes.new),
-    ] {
-        let expected = pmi_scene::Scene::new(part)
-            .unwrap()
-            .scene(part, None, Some(answers))
-            .unwrap();
-        assert_eq!(*actual, expected);
-    }
+        revision::diff_with_options(&old, &new, revision::DiffOptions { scenes: true }).unwrap();
     let mut value = serde_json::to_value(&included).unwrap();
     value["pmi"].as_object_mut().unwrap().remove("scenes");
     assert_eq!(
@@ -731,51 +745,46 @@ fn compared_scenes_are_opt_in_and_equal_the_answer_based_scene_api() {
         revision::picture(&old, &new, &default, 300),
         revision::picture(&old, &new, &included, 300)
     );
-
-    // A Specify-written destination is authoritative even with different given answers.
+    let notes = |scene: &Value| -> Vec<String> {
+        scene["specify"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(|m| m["notation"].as_str().map(str::to_owned))
+            .filter(|n| n.starts_with("Keep"))
+            .collect()
+    };
+    // The bare new file states nothing; the old file's note is its own.
+    let scenes = included.pmi.scenes.as_ref().unwrap();
+    assert_eq!(notes(&scenes.old), ["Keep dry"]);
+    assert!(notes(&scenes.new).is_empty());
+    // A written destination's scene is its own PMI.
     let stored = write(&new, &answers(json!({"part.notes":["Keep clean"]})));
-    let included = revision::diff_with_options(
-        &old,
-        &stored,
-        &given,
-        revision::DiffOptions { scenes: true },
-    )
-    .unwrap();
+    let included =
+        revision::diff_with_options(&old, &stored, revision::DiffOptions { scenes: true }).unwrap();
     let scenes = included.pmi.scenes.unwrap();
-    assert_eq!(
-        scenes.new["specify"]["part.notes:1"]["notation"],
-        "Keep clean"
-    );
-    assert_eq!(
-        scenes.old["specify"]["part.notes:1"]["notation"],
-        "Keep dry"
-    );
+    assert_eq!(notes(&scenes.new), ["Keep clean"]);
+    assert_eq!(notes(&scenes.old), ["Keep dry"]);
 }
 
 #[test]
 fn semantic_only_attributes_have_both_sides_mesh_face_anchors() {
     use haecceity::pmi::*;
     let bare = load("parts/plate.step");
-    let model = |text: &str| PartPmi {
-        features: vec![Feature::Items(vec![Anchor::Face(FaceIndex(9))])],
-        attributes: vec![AttributeSet {
-            name: "inspection method".into(),
-            on: Some(NoteOwner::Feature(FeatureId(0))),
-            items: vec![("method".into(), AttributeValue::Text(text.into()))],
-            description: None,
-            general_property: None,
-        }],
-        ..PartPmi::default()
+    let model = |text: &str| {
+        let mut set = AttributeSet::default();
+        set.name = "inspection method".into();
+        set.on = Some(NoteOwner::Feature(FeatureId(0)));
+        set.items = vec![("method".into(), AttributeValue::Text(text.into()))];
+        let mut part = PartPmi::default();
+        part.features = vec![Feature::Items(vec![Anchor::Face(FaceIndex(9))])];
+        part.attributes = vec![set];
+        part
     };
     let old = foreign_model(&bare, model("CMM"));
     let new = foreign_model(&bare, model("gauge"));
-    let report = revision::diff_with_options(
-        &old,
-        &new,
-        &Map::new(),
-        revision::DiffOptions { scenes: true },
-    )
-    .unwrap();
+    let report =
+        revision::diff_with_options(&old, &new, revision::DiffOptions { scenes: true }).unwrap();
     let change = report
         .pmi
         .items
@@ -806,14 +815,16 @@ fn picture_draws_changed_added_and_removed_presentation_inside_the_frame() {
             "extra.2":{"kind":"flatness","faces":[5],"value":"0.02"}
         })),
     );
+    // ADR P11: a save does not apply a changed answer the file states, so the new revision
+    // is the bare part written with the new answers.
     let new = write(
-        &old,
+        &bare,
         &answers(json!({
             "extra.1":{"kind":"flatness","faces":[4],"value":"0.1"},
             "extra.3":{"kind":"flatness","faces":[0],"value":"0.03"}
         })),
     );
-    let report = revision::diff(&old, &new, &Map::new()).unwrap();
+    let report = revision::diff(&old, &new).unwrap();
     for class in ["changed", "added", "removed"] {
         assert!(report.pmi.items.iter().any(|c| c.class == class), "{class}");
     }
@@ -824,7 +835,10 @@ fn picture_draws_changed_added_and_removed_presentation_inside_the_frame() {
         .unwrap();
     let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
     let info = reader.next_frame(&mut pixels).unwrap();
-    let (mut orange, mut green, mut red) = (0, 0, 0);
+    // Each panel on its own: what Before shows red must not stand in for After's ghosts.
+    let width = info.width as usize;
+    let panel = (width - width / 76) / 2;
+    let [mut before, mut after] = [[0; 3]; 2];
     for (i, pixel) in pixels[..info.buffer_size()]
         .as_chunks::<3>()
         .0
@@ -835,20 +849,116 @@ fn picture_draws_changed_added_and_removed_presentation_inside_the_frame() {
         let is_orange = r > g + 30 && g > b + 30;
         let is_green = g > r + 30 && g > b + 30;
         let is_red = r > g + 30 && (g - b).abs() < 15;
-        orange += usize::from(is_orange);
-        green += usize::from(is_green);
-        red += usize::from(is_red);
         if is_orange || is_green || is_red {
-            let (x, y) = (i % info.width as usize, i / info.width as usize);
+            let (x, y) = (i % width, i / width);
+            let (x, count) = if x < panel {
+                (x, &mut before)
+            } else {
+                (x - (width - panel), &mut after)
+            };
+            for (n, is) in count.iter_mut().zip([is_orange, is_green, is_red]) {
+                *n += usize::from(is);
+            }
             assert!(
-                x > 1 && y > 1 && x + 2 < info.width as usize && y + 2 < info.height as usize,
+                x > 1 && y > 1 && x + 2 < panel && y + 2 < info.height as usize,
                 "clipped at {x},{y}"
             );
         }
     }
+    let [orange, green, red] = after;
     assert!(
         orange > 20 && green > 20 && red > 20,
         "orange={orange}, green={green}, red={red}"
+    );
+    assert!(
+        before[0] == 0 && before[1] == 0 && before[2] > 20,
+        "{before:?}"
+    );
+}
+
+#[test]
+fn pmi_only_change_shows_red_strokes_in_before_and_orange_in_after() {
+    use haecceity::pmi::*;
+    let bare = load("parts/plate.step");
+    let two_flatness = |a: (usize, &str), b: (usize, &str)| {
+        let tol = |feat: usize, val: &str| {
+            let mut t = GeometricTolerance::new(
+                ToleranceKind::Flatness,
+                ToleranceTarget::Feature(FeatureId(feat)),
+            );
+            t.magnitude = Some(Value::length(
+                Decimal::parse(val).unwrap(),
+                LengthUnit::Millimetre,
+            ));
+            t
+        };
+        let mut model = PartPmi::default();
+        model.features = vec![
+            Feature::Items(vec![Anchor::Face(FaceIndex(a.0))]),
+            Feature::Items(vec![Anchor::Face(FaceIndex(b.0))]),
+        ];
+        model.tolerances = vec![tol(0, a.1), tol(1, b.1)];
+        foreign_model(&bare, model)
+    };
+    // Face 0's flatness is unchanged; face 4's changes 0.05 → 0.1 and shifts id 1 → 0 (old_id).
+    let old = two_flatness((0, "0.02"), (4, "0.05"));
+    let new = two_flatness((4, "0.1"), (0, "0.02"));
+    let report = revision::diff(&old, &new).unwrap();
+    assert!(report.faces.is_empty() && report.gone.is_empty());
+    assert_eq!(report.pmi.items.len(), 1, "{:?}", report.pmi.items);
+    let item = &report.pmi.items[0];
+    assert_eq!(item.class, "changed");
+    assert!(item.old_id.is_some() && item.old_id.as_deref() != Some(item.id.as_str()));
+    let png = revision::picture(&old, &new, &report, 900);
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    let w = info.width as usize;
+    let panel = (w - w / 76) / 2;
+    let right_x = w - panel;
+    let (mut before_red, mut before_orange, mut before_x_sum) = (0usize, 0usize, 0usize);
+    let (mut after_red, mut after_orange, mut after_x_sum) = (0usize, 0usize, 0usize);
+    for (i, pixel) in buf[..info.buffer_size()]
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        let x = i % w;
+        let (r, g, b) = (pixel[0] as i32, pixel[1] as i32, pixel[2] as i32);
+        let is_orange = r > g + 30 && g > b + 30;
+        let is_red = r > 2 * g && r > g + 60 && (g - b).abs() < 15;
+        assert!(g <= r + 30, "no green at x={x}: {pixel:?}");
+        if x < panel {
+            if is_red {
+                before_red += 1;
+                before_x_sum += x;
+            }
+            before_orange += usize::from(is_orange);
+        } else if x >= right_x {
+            after_red += usize::from(is_red);
+            if is_orange {
+                after_orange += 1;
+                after_x_sum += x - right_x;
+            }
+        }
+    }
+    assert!(
+        before_red > 20 && before_orange == 0,
+        "Before: red={before_red}, orange={before_orange}"
+    );
+    assert!(
+        after_orange > 20 && after_red == 0,
+        "After: orange={after_orange}, red={after_red}"
+    );
+    // Both panels highlight face 4's callout (using old_id in Before), not face 0's.
+    let before_cx = before_x_sum as isize / before_red as isize;
+    let after_cx = after_x_sum as isize / after_orange as isize;
+    assert!(
+        (before_cx - after_cx).abs() < 40,
+        "Before callout x={before_cx} matches After callout x={after_cx}"
     );
 }
 
@@ -860,7 +970,9 @@ fn thread_manufacturing_changes_show_drawing_wording_on_both_sides() {
     let text = String::from_utf8(old.bytes.to_vec()).unwrap();
     assert!(text.contains("6H"));
     let new = part::load_bytes("thread-class.step", text.replace("6H", "6G").into_bytes()).unwrap();
-    let report = revision::diff(&old, &new, &Map::new()).unwrap();
+    let report = revision::diff(&old, &new).unwrap();
+    assert_eq!(report.pmi.items.len(), 1, "{:?}", report.pmi.items);
+    assert_eq!(report.pmi.items[0].kind, "thread");
     assert!(
         report
             .pmi
@@ -871,38 +983,43 @@ fn thread_manufacturing_changes_show_drawing_wording_on_both_sides() {
         "{:?}",
         report.pmi.items
     );
+    // #216 adds the floor to this hole ID; keep the one-change wording assertion.
     let old = write(
         &bare,
-        &answers(json!({"hole.function:holes:14":"tapped:M2", "hole.full_thread:holes:14":"2"})),
+        &answers(
+            json!({"hole.function:holes:14.15":"tapped:M2", "hole.full_thread:holes:14.15":"2"}),
+        ),
     );
+    // ADR P11: a save does not apply a changed answer the file states, so the new revision
+    // is the bare part written with the new answers.
     let new = write(
-        &old,
-        &answers(json!({"hole.function:holes:14":"tapped:M2", "hole.full_thread:holes:14":"1.8"})),
+        &bare,
+        &answers(
+            json!({"hole.function:holes:14.15":"tapped:M2", "hole.full_thread:holes:14.15":"1.8"}),
+        ),
     );
-    let report = revision::diff(&old, &new, &Map::new()).unwrap();
-    let note = report
+    let report = revision::diff(&old, &new).unwrap();
+    // Depth lives in the manufacturing attribute, so the folded thread must still
+    // report it even though its AP242 thread record did not change.
+    assert_eq!(report.pmi.items.len(), 1, "{:?}", report.pmi.items);
+    let thread = report
         .pmi
         .items
         .iter()
-        .find(|c| c.id.contains("thread manufacturing"))
+        .find(|c| c.kind == "thread")
         .unwrap();
-    assert_eq!(note.old.as_deref(), Some("M2×0.4-6H ↧ 2"));
-    assert_eq!(note.new.as_deref(), Some("M2×0.4-6H ↧ 1.8"));
+    assert_eq!(thread.old.as_deref(), Some("M2×0.4-6H ↧ 2"));
+    assert_eq!(thread.new.as_deref(), Some("M2×0.4-6H ↧ 1.8"));
 }
 
 #[test]
 fn gramil_end_chamfer_does_not_swap_fresh_dimensions() {
-    let old = load("revisions/gramil_shaft.old.step.gz");
-    let new = load("revisions/gramil_shaft.new.step.gz");
-    let supplied =
-        specify_core::rules::with_all_defaults(&api::analyse(&old).unwrap(), &Map::new()).unwrap();
-    let report = revision::diff_with_options(
-        &old,
-        &new,
-        &supplied,
-        revision::DiffOptions { scenes: true },
-    )
-    .unwrap();
+    // Each revision written with its own defaults, numbered independently.
+    let old = with_defaults(&load("revisions/gramil_shaft.old.step.gz"));
+    let new = with_defaults(&load("revisions/gramil_shaft.new.step.gz"));
+    let report =
+        revision::diff_with_options(&old, &new, revision::DiffOptions { scenes: true }).unwrap();
+    // No dimension is paired with another of a different value.
     assert!(
         !report
             .pmi
@@ -912,73 +1029,62 @@ fn gramil_end_chamfer_does_not_swap_fresh_dimensions() {
         "{:?}",
         report.pmi.items
     );
-    assert_eq!(report.pmi.items.len(), 2, "{:?}", report.pmi.items);
-    assert!(
-        report
-            .pmi
-            .items
-            .iter()
-            .all(|c| c.class == "renumbered" && c.old == c.new)
-    );
-    // Independently written destination histories must not masquerade as carry.
-    let written_old = write(&old, &supplied);
-    let written_new = write(&new, &report.answers);
-    let independent = revision::diff(&written_old, &written_new, &Map::new()).unwrap();
-    assert!(
-        independent
-            .pmi
-            .items
-            .iter()
-            .all(|c| c.class == "renumbered" && c.old == c.new),
-        "{:?}",
-        independent.pmi.items
-    );
-    // Carried lengths retain their numbers. An unmapped compound support can
-    // still retire its number; that remains a genuine #96 renumbering.
-    let carried = revision::diff(&written_old, &new, &Map::new()).unwrap();
-    assert!(
-        carried.pmi.items.iter().all(|c| c.class == "renumbered"
-            && c.old == c.new
-            && c.number != Some(5)
-            && c.number != Some(6)),
-        "{:?}",
-        carried.pmi.items
-    );
     let scenes = report.pmi.scenes.as_ref().unwrap();
-    // Both the overall length and the shoulder location retain their own value.
-    for text in ["37.6", "36.1"] {
-        let notation = |scene: &Value| {
-            scene["presentation"]["items"]
-                .as_object()
-                .unwrap()
-                .values()
-                .flat_map(|g| g.as_array().unwrap())
-                .any(|g| g["name"] == text)
-        };
-        assert!(notation(&scenes.old) && notation(&scenes.new), "{text}");
-    }
+    // The overall length keeps its own value on both sides.
+    let notation = |scene: &Value| {
+        scene["presentation"]["items"]
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|g| g.as_array().unwrap())
+            .any(|g| g["name"] == "37.6")
+    };
+    assert!(notation(&scenes.old) && notation(&scenes.new));
 }
 
 #[test]
 fn fresh_revision_fixture_pairs_never_cross_requirement_types() {
-    // Audit of accepted-default plans: fresh inspection-order numbers shifted when
-    // geometry/planner rows changed. These counts retain every addition/removal and
-    // real renumbering rather than treating unrelated occupants of a number as edits.
+    // Fresh inspection-order numbers shift when geometry/planner rows change.
     // Tuple: changed, renumbered, added, removed.
+    // Recorded from two files each written with its own defaults (ADR P11: diff compares the
+    // files' PMI, paired by faces and kind, never two plans). They keep every addition, removal
+    // and real renumbering rather than treating unrelated occupants of a number as edits.
     let cases = [
-        ("complex_counterbore", [5, 6, 2, 0]), // Five surviving pattern requirements grow support; two counterbore sizes are new.
-        ("complex_fillet_all", [0, 10, 5, 6]), // Split supports and removed datum, not size edits.
-        ("complex_many", [3, 2, 5, 5]),        // Three genuine recess-location edits remain.
-        ("complex_moved", [1, 11, 0, 0]),      // Only the pattern's bore diameter changes.
-        ("complex_pattern", [0, 6, 2, 3]),     // Changed pattern structure replaces requirements.
-        ("complex_remodelled", [0, 2, 0, 0]),  // Same geometry; only fresh numbers differ.
-        ("gramil_shaft", [0, 2, 0, 0]),        // Same lengths and threads after the end chamfer.
-        ("hole_added", [0, 9, 3, 0]), // Three new dimensions; existing holes stay themselves.
-        ("hole_removed", [0, 9, 0, 4]), // Removed hole requirements retire.
-        ("named_plate", [1, 4, 0, 0]), // Thickness really changes 8 to 11.
-        ("plate_removed", [0, 4, 2, 5]), // Datum B retires; it does not become C.
-        ("plate_thickened", [2, 17, 3, 5]), // Thickness and location semantics change; no pitch→diameter.
-        ("pmi_split", [1, 7, 4, 7]), // Split supports alter planner semantics, not datum letters.
+        // quiddity 0.7.0-rc.2 gives a counterbore floor no step location (its 3 mm depth measures it).
+        // The 50 and 40 locations, changed and renumbered, are one `changed` row each.
+        // The bore diameter is unchanged: on the bores alone in both revisions (#372).
+        ("complex_counterbore", [4, 4, 2, 0]),
+        // quiddity 0.7.1 (#427) pairs the location; the pitch, now measured between other
+        // faces, is still removed and added.
+        ("complex_fillet_all", [0, 3, 1, 1]),
+        // quiddity 8f87ce25 locates the old boss's cap 17 from A again (6 below it): the boss
+        // is gone, so that row is removed, and the old numbers no longer shift past it (two
+        // renumbered, not eight). The old bore diameter and the new bolt-circle pattern's bore
+        // diameter are still a removal and an addition (the pattern is replaced). The 6 → 4,
+        // changed and renumbered #7 → #10, is one `changed` row (its renumbering in the reason).
+        ("complex_many", [3, 1, 5, 5]),
+        // The pattern's bore Ø6 → Ø7 H11, its pitches and locations re-supported; its position new.
+        // Those five are also renumbered: one `changed` row each, the renumbering in the reason.
+        ("complex_moved", [5, 7, 1, 0]),
+        ("complex_pattern", [0, 6, 2, 3]), // Changed pattern structure replaces requirements.
+        ("complex_remodelled", [0, 0, 4, 4]), // Each file's defaults locate the split halves from other faces: never paired across.
+        // Nothing cites the end seat 7, 11, so neither file has a datum B (the norm) and the
+        // lengths from that seat pair across the revision, renumbered (four). The 7.4 from the
+        // flats to the curved end is new measurement (one added, one removed): the chamfer
+        // joins the end's support. The two lengths from the curved end pair across it as
+        // changed (end:0 to end:0.1, #314), the same 6.375 and 1.625 from the same tangent.
+        ("gramil_shaft", [2, 4, 1, 1]),
+        ("hole_added", [0, 9, 4, 0]), // The new hole's four requirements; existing holes stay themselves.
+        ("hole_removed", [0, 9, 0, 4]), // The removed hole's four requirements go.
+        ("named_plate", [1, 0, 7, 7]), // Thickness 8 → 11; the datums and hole locations move to other faces.
+        // Datums B and C on other faces; the upright's dimensions go. quiddity 0.7.1 (#427)
+        // follows the 22 to its new faces: renumbered #6 → #4, not removed and added.
+        ("plate_removed", [0, 4, 3, 5]),
+        // Thickness 10 → 12; quiddity 0.7.1 (#427) pairs every hole with itself, so no hole's
+        // locations are taken from its symmetric twin.
+        ("plate_thickened", [1, 0, 0, 0]),
+        // Datums B and C swap letters on the same faces: two changes, their swapped numbers in the reasons.
+        ("pmi_split", [2, 0, 0, 0]),
     ];
     let signature = |scene: &Value, id: &str| {
         scene["pmi"]["pmi"]
@@ -1004,21 +1110,53 @@ fn fresh_revision_fixture_pairs_never_cross_requirement_types() {
             .unwrap()
     };
     for (case, expected) in cases {
-        let old = load(&format!("revisions/{case}.old.step.gz"));
-        let new = load(&format!("revisions/{case}.new.step.gz"));
-        let supplied =
-            specify_core::rules::with_all_defaults(&api::analyse(&old).unwrap(), &Map::new())
+        // Each revision written with its own defaults: two files, numbered independently,
+        // paired by faces and kind (ADR P11).
+        let old = with_defaults(&load(&format!("revisions/{case}.old.step.gz")));
+        let new = with_defaults(&load(&format!("revisions/{case}.new.step.gz")));
+        let report =
+            revision::diff_with_options(&old, &new, revision::DiffOptions { scenes: true })
                 .unwrap();
-        let report = revision::diff_with_options(
-            &old,
-            &new,
-            &supplied,
-            revision::DiffOptions { scenes: true },
-        )
-        .unwrap();
         let counts = ["changed", "renumbered", "added", "removed"]
             .map(|class| report.pmi.items.iter().filter(|i| i.class == class).count());
         assert_eq!(counts, expected, "{case}: {:?}", report.pmi.items);
+        // A requirement changed or removed is to be decided, whatever else is.
+        if counts[0] + counts[3] > 0 {
+            assert_eq!(report.verdict, "decide", "{case}");
+        } else {
+            let verdict = if report.check.is_empty() {
+                "ok"
+            } else {
+                "decide"
+            };
+            assert_eq!(report.verdict, verdict, "{case}");
+        }
+        // One row per paired requirement: no id is both `changed` and `renumbered` (a change and
+        // its renumbering are one row). An added and a removed item may share an id.
+        let paired: Vec<_> = report
+            .pmi
+            .items
+            .iter()
+            .filter(|i| i.class == "changed" || i.class == "renumbered")
+            .map(|i| &i.id)
+            .collect();
+        let ids: std::collections::BTreeSet<_> = paired.iter().collect();
+        assert_eq!(ids.len(), paired.len(), "{case}: {:?}", report.pmi.items);
+        if case == "complex_many" {
+            assert!(report.pmi.items.iter().any(|i| {
+                i.class == "removed" && i.faces.old.iter().map(|f| f.face).eq([3, 17])
+            }));
+            assert!(report.pmi.items.iter().any(|i| {
+                i.class == "removed"
+                    && i.old.as_deref() == Some("4× ⌀6")
+                    && i.faces.old.iter().map(|f| f.face).eq([8, 9, 11, 12])
+            }));
+            assert!(report.pmi.items.iter().any(|i| {
+                i.class == "added"
+                    && i.new.as_deref() == Some("6× ⌀8")
+                    && i.faces.new.iter().map(|f| f.face).eq([6, 7, 8, 9, 14, 19])
+            }));
+        }
         let scenes = report.pmi.scenes.unwrap();
         for item in report
             .pmi
@@ -1033,15 +1171,24 @@ fn fresh_revision_fixture_pairs_never_cross_requirement_types() {
                 "{case}: {old_id} → {}",
                 item.id
             );
-            if item.kind == "datum" {
-                assert_eq!(old_id, item.id, "{case}");
+            // Datums pair by their faces (ADR P11): a letter that changed on the same faces is
+            // reported as a change, never hidden as a renumbering.
+            if item.kind == "datum" && item.old != item.new {
+                assert!(
+                    report
+                        .pmi
+                        .items
+                        .iter()
+                        .any(|c| c.class == "changed" && c.id == item.id),
+                    "{case}: {item:?}"
+                );
             }
         }
     }
 }
 
 #[test]
-fn a_semantic_only_knurl_change_has_its_own_wording() {
+fn a_knurl_change_reads_as_its_callouts() {
     let bare = load("parts/pin.step");
     let analysis = api::analyse(&bare).unwrap();
     let question = api::questions(&analysis, &Map::new())
@@ -1055,88 +1202,91 @@ fn a_semantic_only_knurl_change_has_its_own_wording() {
         &bare,
         &answers(json!({question.id.clone():"knurl:straight"})),
     );
-    let new = write(&old, &answers(json!({question.id:"knurl:diamond"})));
-    let report = revision::diff(&old, &new, &Map::new()).unwrap();
+    // ADR P11: a save does not apply a changed answer the file states, so the new revision
+    // is the bare part written with the new answers.
+    let new = write(&bare, &answers(json!({question.id:"knurl:diamond"})));
+    let report = revision::diff(&old, &new).unwrap();
     let knurl = report
         .pmi
         .items
         .iter()
         .find(|i| i.kind == "knurl" && i.class == "changed")
         .unwrap();
-    assert!(
-        knurl
-            .old
-            .as_ref()
-            .unwrap()
-            .starts_with("straight knurl, pitch "),
+    // The knurl has a callout (quiddity rc.7), so each revision reads as it is drawn.
+    assert_eq!(
+        knurl.old.as_deref(),
+        Some("⌀10 AFTER KNURL; STRAIGHT KNURL P1"),
         "{knurl:?}"
     );
-    assert!(
-        knurl
-            .new
-            .as_ref()
-            .unwrap()
-            .starts_with("diamond knurl, pitch "),
+    assert_eq!(
+        knurl.new.as_deref(),
+        Some("⌀10 AFTER KNURL; DIAMOND KNURL P1"),
         "{knurl:?}"
     );
 }
 
 #[test]
 fn counterbores_grow_the_existing_pattern_requirements_instead_of_replacing_them() {
-    let old = load("revisions/complex_counterbore.old.step.gz");
-    let new = load("revisions/complex_counterbore.new.step.gz");
-    let supplied =
-        specify_core::rules::with_all_defaults(&api::analyse(&old).unwrap(), &Map::new()).unwrap();
-    let report = revision::diff(&old, &new, &supplied).unwrap();
-    let old_pattern = "pattern[hole:11,hole:12,hole:8,hole:9]";
-    let new_pattern = "pattern[hole:11.19,hole:12.20,hole:8.13,hole:9.14]";
-    for (old_id, new_id, text) in [
-        (
-            format!("planner:dim:{old_pattern}/pitch/0"),
-            format!("planner:dim:{new_pattern}/pitch/0"),
-            "42.426407",
+    // Each revision written with its defaults: the through holes counterbored.
+    let old = with_defaults(&load("revisions/complex_counterbore.old.step.gz"));
+    let new = with_defaults(&load("revisions/complex_counterbore.new.step.gz"));
+    let report = revision::diff(&old, &new).unwrap();
+    // The pattern's pitches and locations keep their requirement: each pairs with its grown
+    // support instead of being removed and added. The bore diameter is on the bores alone in
+    // both revisions (#372), so it is not changed at all; both revisions state it, on the bores.
+    for (name, rev) in [("old", &old), ("new", &new)] {
+        let analysis = api::analyse(rev).unwrap();
+        let bores: Vec<&Value> = analysis["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e["type"] == "Size_Diameter"
+                    && e["value"].as_f64().is_some_and(|v| (v - 6.0).abs() < 1e-6)
+            })
+            .collect();
+        assert_eq!(bores.len(), 1, "{name} states the ⌀6 once: {bores:?}");
+        let faces = bores[0]["faces"].as_array().unwrap();
+        assert_eq!(
+            faces.len(),
+            4,
+            "{name}'s ⌀6 is on the four bores alone: {faces:?}"
+        );
+    }
+    assert!(
+        !report.pmi.items.iter().any(
+            |item| item.old.as_deref() == Some("4× ⌀6") || item.new.as_deref() == Some("4× ⌀6")
         ),
-        (
-            format!("planner:dim:{old_pattern}/pitch/1"),
-            format!("planner:dim:{new_pattern}/pitch/1"),
-            "42.426407",
-        ),
-        (
-            format!("planner:dim:{old_pattern}/bore.diameter"),
-            format!("planner:dim:{new_pattern}/bore.diameter"),
-            "⌀6",
-        ),
-        (
-            format!("planner:dim:plane:0/to/{old_pattern}/0"),
-            format!("planner:dim:plane:0/to/{new_pattern}/0"),
-            "50",
-        ),
-        (
-            format!("planner:dim:plane:1/to/{old_pattern}/1"),
-            format!("planner:dim:plane:1/to/{new_pattern}/1"),
-            "40",
-        ),
-    ] {
-        let paired = report
+        "{:?}",
+        report.pmi.items
+    );
+    for text in ["42.426407", "50", "40"] {
+        let paired: Vec<_> = report
             .pmi
             .items
             .iter()
-            .find(|item| {
+            .filter(|item| {
                 item.class == "changed"
-                    && item.old_id.as_deref() == Some(&old_id)
-                    && item.id == new_id
+                    && item.old.as_deref() == Some(text)
+                    && item.new.as_deref() == Some(text)
             })
-            .unwrap_or_else(|| panic!("missing {old_id} → {new_id}: {:?}", report.pmi.items));
-        assert_eq!(paired.old.as_deref(), Some(text));
-        assert_eq!(paired.new.as_deref(), Some(text));
-        assert_eq!(paired.reason.as_deref(), Some("support changed"));
+            .collect();
+        assert!(!paired.is_empty(), "missing {text}: {:?}", report.pmi.items);
+        // A renumbered one also names its number change, after the support change.
         assert!(
-            !report
-                .pmi
-                .items
-                .iter()
-                .any(|item| (item.class == "removed" && item.id == old_id)
-                    || (item.class == "added" && item.id == new_id))
+            paired.iter().all(
+                |p| p.reason.as_deref().is_some_and(|r| r == "support changed"
+                    || r.strip_prefix("support changed; characteristic number #")
+                        .is_some())
+            ),
+            "{paired:?}"
+        );
+        assert!(
+            !report.pmi.items.iter().any(|item| (item.class == "removed"
+                && item.old.as_deref() == Some(text))
+                || (item.class == "added" && item.new.as_deref() == Some(text))),
+            "{text}: {:?}",
+            report.pmi.items
         );
     }
     let added: Vec<_> = report
@@ -1145,13 +1295,12 @@ fn counterbores_grow_the_existing_pattern_requirements_instead_of_replacing_them
         .iter()
         .filter(|item| item.class == "added")
         .collect();
+    // quiddity 0.7.0-rc.2 gives the counterbore floor no step location of its own (0.5.5's
+    // 7 mm from the opposite face): the counterbore's 3 mm depth already measures it.
     assert_eq!(added.len(), 2, "{added:?}");
-    for (role, text) in [("counterbore.diameter", "⌀12"), ("counterbore.depth", "3")] {
+    for text in ["4× ⌀12", "3"] {
         assert!(
-            added.iter().any(
-                |item| item.id == format!("planner:dim:{new_pattern}/{role}")
-                    && item.new.as_deref() == Some(text)
-            ),
+            added.iter().any(|item| item.new.as_deref() == Some(text)),
             "{added:?}"
         );
     }
@@ -1161,23 +1310,7 @@ fn counterbores_grow_the_existing_pattern_requirements_instead_of_replacing_them
 fn spindle_thread_number_cannot_pair_with_a_new_location_dimension() {
     let old = load("revisions/spindle_pmi.old.step.gz");
     let new = load("revisions/spindle_pmi.new.step.gz");
-    let answers = specify_core::rules::with_all_defaults(
-        &api::analyse(&old).unwrap(),
-        &answers(json!({"part.material":"steel"})),
-    )
-    .unwrap();
-    let report = revision::diff(&old, &new, &answers).unwrap();
-    assert!(
-        report.pmi.items.iter().any(|item| {
-            item.class == "removed"
-                && item.kind == "thread"
-                && item.id == "thread:holes:14"
-                && item.old.as_deref() == Some("M4×0.7-6H THRU")
-                && item.new.is_none()
-        }),
-        "{:?}",
-        report.pmi.items
-    );
+    let report = revision::diff(&old, &new).unwrap();
     assert!(
         report.pmi.items.iter().any(|item| {
             item.class == "added"
@@ -1190,10 +1323,547 @@ fn spindle_thread_number_cannot_pair_with_a_new_location_dimension() {
         report.pmi.items
     );
     assert!(!report.pmi.items.iter().any(|item| {
-        item.old.as_deref() == Some("M4×0.7-6H THRU")
+        item.old
+            .as_deref()
+            .is_some_and(|text| text.starts_with("M4"))
             && item
                 .new
                 .as_deref()
                 .is_some_and(|text| !text.starts_with("M4"))
     }));
+}
+
+/// *part* with its stored answers (the `pmi-assist answers` attribute and everything that
+/// only serves it) removed from the STEP text: the file's PMI as another tool would leave it.
+fn without_stored_answers(part: &part::LoadedPart) -> part::LoadedPart {
+    let text = String::from_utf8(part.bytes.to_vec()).unwrap();
+    let entity = regex::Regex::new(r"^#(\d+)\s*=").unwrap();
+    let id = |line: &str| entity.captures(line).map(|c| c[1].to_string());
+    let reference = regex::Regex::new(r"#(\d+)").unwrap();
+    let mut gone: std::collections::BTreeSet<String> = text
+        .lines()
+        .filter(|l| l.contains("'pmi-assist answers'"))
+        .filter_map(id)
+        .collect();
+    assert!(!gone.is_empty(), "the file stores answers");
+    loop {
+        let more: Vec<String> = text
+            .lines()
+            .filter_map(|l| id(l).map(|i| (i, l)))
+            .filter(|(i, l)| {
+                !gone.contains(i)
+                    && reference
+                        .captures_iter(&l[l.find('=').unwrap()..])
+                        .any(|c| gone.contains(&c[1]))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        gone.extend(more);
+    }
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|l| id(l).is_none_or(|i| !gone.contains(&i)))
+        .collect();
+    let stripped = part::load_bytes("stripped.step", kept.join("\n").into_bytes()).unwrap();
+    assert!(
+        specify_pmi::resume::answers_for(&stripped)
+            .unwrap()
+            .is_none()
+    );
+    stripped
+}
+
+/// ADR P11, use case 6: a requirement change between two annotated files, read from their PMI
+/// alone. A change of limits on the same feature and kind keeps its number; a different
+/// measurement is one removed (its number retired) and another added (a new number); a removed
+/// requirement retires its number; an added one takes a new number.
+#[test]
+fn a_requirement_change_is_added_removed_changed_or_a_different_measurement() {
+    let bare = load("parts/plate.step");
+    let old = part::load_bytes(
+        "before.step",
+        common::apply_edits(
+            &bare,
+            json!({"fill": {
+                "hole.function:holes:9": "fit:H7",
+                "extra.flat": {"kind": "flatness", "faces": [4], "value": "0.05"},
+                "extra.place": {"kind": "distance", "faces": [9], "reference": [0], "value": "±0.1"}
+            }}),
+        )
+        .bytes,
+    )
+    .unwrap();
+    let items = specify_pmi::characteristics::read(&old).unwrap();
+    let flat = items
+        .iter()
+        .find(|c| c.kind == "geometric_tolerance" && c.faces == [4])
+        .unwrap()
+        .number;
+    let place = items.iter().find(|c| c.reference == [0]).unwrap().number;
+    let applied = common::apply_edits(
+        &old,
+        json!({
+            "change": {"hole.function:holes:9": {"to":"fit:H8", "expect":"⌀8 H7"}},
+            "items":{"remove":[format!("#{flat}"), format!("#{place}")]},
+            "fill": {
+                "extra.top": {"kind": "flatness", "faces": [5], "value": "0.02"},
+                "extra.place": {"kind": "distance", "faces": [9], "reference": [1], "value": "±0.1"}
+            }
+        }),
+    );
+    assert_eq!(
+        applied
+            .retired
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from([flat, place])
+    );
+    let new = part::load_bytes("after.step", applied.bytes).unwrap();
+    let numbers = |p: &part::LoadedPart| -> Vec<u64> {
+        specify_pmi::characteristics::read(p)
+            .unwrap()
+            .iter()
+            .map(|c| c.number)
+            .collect()
+    };
+    let (before, after) = (numbers(&old), numbers(&new));
+    let high_water = *before.iter().max().unwrap();
+    let report = revision::diff(&old, &new).unwrap();
+    let items = &report.pmi.items;
+    // No requirement is only renumbered: the new file continues the old file's numbers.
+    assert!(!items.iter().any(|c| c.class == "renumbered"), "{items:?}");
+    // Changed limits: the same number, both values.
+    let fit: Vec<_> = items
+        .iter()
+        .filter(|c| c.class == "changed" && c.kind == "dimension")
+        .collect();
+    assert_eq!(fit.len(), 1, "{items:?}");
+    let fit = fit[0];
+    assert!(before.contains(&fit.number.unwrap()) && after.contains(&fit.number.unwrap()));
+    assert!(fit.old.as_deref().unwrap().contains("H7"), "{fit:?}");
+    assert!(fit.new.as_deref().unwrap().contains("H8"), "{fit:?}");
+    // Removed: the old flatness, its number retired.
+    let flat = items
+        .iter()
+        .find(|c| c.old.as_deref() == Some("⏥ 0.05"))
+        .unwrap();
+    assert_eq!(flat.class, "removed");
+    assert_eq!(flat.reason.as_deref(), Some("retired"));
+    assert!(!after.contains(&flat.number.unwrap()));
+    // Added: the new flatness, a new number.
+    let top = items
+        .iter()
+        .find(|c| c.new.as_deref() == Some("⏥ 0.02"))
+        .unwrap();
+    assert_eq!(top.class, "added");
+    assert!(top.number.unwrap() > high_water);
+    // A different measurement (located from another face): removed and added, not changed.
+    let place: Vec<_> = items
+        .iter()
+        .filter(|c| c.kind == "dimension" && c.class != "changed")
+        .collect();
+    let removed = place.iter().find(|c| c.class == "removed").unwrap();
+    let added = place.iter().find(|c| c.class == "added").unwrap();
+    assert_eq!(removed.reason.as_deref(), Some("retired"));
+    assert!(!after.contains(&removed.number.unwrap()));
+    assert!(added.number.unwrap() > high_water);
+    assert_ne!(removed.number, added.number);
+    // The Markdown lists each with its number and feature.
+    let md = report.markdown("Plate", None);
+    for c in [fit, flat, top, removed, added] {
+        assert!(
+            md.contains(&format!("- #{} ", c.number.unwrap())),
+            "#{:?}: {md}",
+            c.number
+        );
+    }
+    assert!(
+        md.contains(&format!("- #{} retired: ⏥ 0.05", flat.number.unwrap())),
+        "{md}"
+    );
+    assert!(
+        md.contains(&format!("- #{} added: ⏥ 0.02", top.number.unwrap())),
+        "{md}"
+    );
+}
+
+/// A report as compared: everything but the `pmiScene` labels (scene ids and statuses, which
+/// the editor derives from stored answers, and the scenes they label).
+fn compared(report: &revision::Revised) -> Value {
+    let mut value = serde_json::to_value(report).unwrap();
+    value["pmi"].as_object_mut().unwrap().remove("scenes");
+    for list in ["/pmi/items", "/check"] {
+        for row in value.pointer_mut(list).unwrap().as_array_mut().unwrap() {
+            let row = row.as_object_mut().unwrap();
+            for label in ["id", "old_id", "status"] {
+                row.remove(label);
+            }
+        }
+    }
+    value
+}
+
+/// ADR P11: diff reads only the PMI in the two files. The same requirements paired the same
+/// way, the same Markdown and picture, whatever answers the files store: here with the stored
+/// answers stripped from both. Only the labels differ: the items keep each file's `pmiScene`
+/// ids and statuses, which the editor reads from stored answers.
+#[test]
+fn the_report_is_the_same_whatever_answers_the_files_store() {
+    let written = |answers_json: Value| {
+        let bare = load("revisions/hole_moved.old.step.gz");
+        write(&bare, &answers(answers_json))
+    };
+    let pairs = [
+        (
+            load("revisions/spindle_pmi.old.step.gz"),
+            load("revisions/spindle_pmi.new.step.gz"),
+        ),
+        (
+            written(json!({"part.material": "6061-T6", "hole.function:holes:8": "fit:H7"})),
+            write(
+                &load("revisions/hole_moved.new.step.gz"),
+                &answers(json!({"part.material": "6082-T6", "hole.function:holes:8": "fit:H8"})),
+            ),
+        ),
+    ];
+    for (old, new) in pairs {
+        let options = revision::DiffOptions { scenes: true };
+        let stored = revision::diff_with_options(&old, &new, options).unwrap();
+        let (old_bare, new_bare) = (without_stored_answers(&old), without_stored_answers(&new));
+        let stripped = revision::diff_with_options(&old_bare, &new_bare, options).unwrap();
+        assert!(!stored.pmi.items.is_empty());
+        assert_eq!(compared(&stored), compared(&stripped));
+        assert_eq!(
+            stored.markdown("Part", None),
+            stripped.markdown("Part", None)
+        );
+        assert_eq!(
+            revision::picture(&old, &new, &stored, 300),
+            revision::picture(&old_bare, &new_bare, &stripped, 300)
+        );
+        // One side stripped, the other not: the same again.
+        let mixed = revision::diff_with_options(&old_bare, &new, options).unwrap();
+        assert_eq!(compared(&stored), compared(&mixed));
+    }
+}
+
+/// A datum letter changed on the same faces is a change to that datum: the same faces, both
+/// letters, never a renumbering alone or a removal and an addition.
+#[test]
+fn a_datum_letter_changed_on_the_same_faces_is_changed() {
+    let bare = load("revisions/plate_split.old.step.gz");
+    let old = write(
+        &bare,
+        &answers(
+            json!({"part.material": "6061-T6", "datum.A": [4], "datum.B": [1], "datum.C": [0]}),
+        ),
+    );
+    // ADR P11: a save does not apply a changed answer the file states, so the new revision
+    // is the bare part written with the new answers.
+    let new = write(
+        &bare,
+        &answers(
+            json!({"part.material": "6061-T6", "datum.A": [4], "datum.B": [0], "datum.C": [1]}),
+        ),
+    );
+    let report = revision::diff(&old, &new).unwrap();
+    let datums: Vec<_> = report
+        .pmi
+        .items
+        .iter()
+        .filter(|c| c.kind == "datum")
+        .collect();
+    let swapped = |was: &str, now: &str, face: usize| {
+        datums.iter().any(|c| {
+            c.class == "changed"
+                && c.old.as_deref() == Some(was)
+                && c.new.as_deref() == Some(now)
+                && c.faces.old == [revision::FaceAnchor { face }]
+                && c.faces.new == [revision::FaceAnchor { face }]
+        })
+    };
+    assert!(swapped("C", "B", 0), "{datums:?}");
+    assert!(swapped("B", "C", 1), "{datums:?}");
+    assert!(
+        !datums
+            .iter()
+            .any(|c| c.class == "added" || c.class == "removed"),
+        "{datums:?}"
+    );
+}
+
+/// Pairing by kind alone (the last resort, for requirements whose faces cannot be followed)
+/// never pairs two different measurements: two files numbered independently, each with one
+/// location of the hole, from different faces, read as one removed and another added.
+#[test]
+fn the_only_remaining_requirement_of_a_kind_is_not_paired_with_a_different_measurement() {
+    let bare = load("parts/plate.step");
+    let place = |reference: usize| {
+        answers(json!({
+            "extra.place": {"kind": "distance", "faces": [9], "reference": [reference], "value": "±0.1"},
+        }))
+    };
+    // Both written from the bare part: no number history joins them.
+    let (old, new) = (write(&bare, &place(0)), write(&bare, &place(1)));
+    let report = revision::diff(&old, &new).unwrap();
+    let items: Vec<_> = report
+        .pmi
+        .items
+        .iter()
+        .filter(|c| c.kind == "dimension")
+        .collect();
+    assert!(
+        !items
+            .iter()
+            .any(|c| c.class == "changed" || c.class == "renumbered"),
+        "{items:?}"
+    );
+    assert_eq!(
+        items.iter().filter(|c| c.class == "removed").count(),
+        1,
+        "{items:?}"
+    );
+    assert_eq!(
+        items.iter().filter(|c| c.class == "added").count(),
+        1,
+        "{items:?}"
+    );
+}
+
+#[test]
+fn a_requirement_both_changed_and_renumbered_is_one_changed_row() {
+    // The through holes counterbored, each revision written with its defaults and numbered
+    // afresh: the pattern's 50 and 40 locations grow their support (the counterbores) and move
+    // from #13 and #14 to #15 and #16, as the counterbore's depth and diameter take #13 and #14.
+    let old = with_defaults(&load("revisions/complex_counterbore.old.step.gz"));
+    let new = with_defaults(&load("revisions/complex_counterbore.new.step.gz"));
+    let report = revision::diff(&old, &new).unwrap();
+    // One row per requirement: each is `changed`, its renumbering named in the reason after the
+    // support change, never also listed `renumbered`.
+    for (text, reason) in [
+        ("50", "support changed; characteristic number #13 → #15"),
+        ("40", "support changed; characteristic number #14 → #16"),
+    ] {
+        let rows: Vec<_> = report
+            .pmi
+            .items
+            .iter()
+            .filter(|c| c.old.as_deref() == Some(text) && c.new.as_deref() == Some(text))
+            .map(|c| (c.class.as_str(), c.reason.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [("changed", Some(reason))],
+            "{text}: {:?}",
+            report.pmi.items
+        );
+    }
+    // No requirement is listed twice.
+    let ids: std::collections::BTreeSet<_> = report.pmi.items.iter().map(|c| &c.id).collect();
+    assert_eq!(ids.len(), report.pmi.items.len(), "{:?}", report.pmi.items);
+}
+
+/// `diff` reads both files the same whoever wrote them (#310 review): the same notes in a
+/// Specify-written file and in one whose marker is gone pair, and are not reported.
+#[test]
+fn a_file_that_lost_specifys_marker_diffs_as_the_same_notes() {
+    let bare = load("parts/plate.step");
+    let fill = json!({"fill": {
+        "part.material": "6061-T6",
+        "part.general_tolerance": "ISO 2768-m",
+        "part.notes": ["Keep dry", "Do not stack"],
+    }});
+    let old = part::load_bytes("before.step", common::apply_edits(&bare, fill).bytes).unwrap();
+    let text = String::from_utf8(old.bytes.to_vec()).unwrap();
+    assert!(text.contains("specify-core:written:v1"));
+    let unmarked = text.replace("specify-core:written:v1", "another tool");
+    let new = part::load_bytes("after.step", unmarked.into_bytes()).unwrap();
+    for (a, b) in [(&old, &new), (&new, &old)] {
+        let report = revision::diff(a, b).unwrap();
+        assert!(
+            !report
+                .pmi
+                .items
+                .iter()
+                .any(|c| format!("{c:?}").contains("Keep dry")
+                    || format!("{c:?}").contains("Do not stack")),
+            "{:?}",
+            report.pmi.items
+        );
+    }
+}
+
+/// *report*'s PMI changes, each as `class kind: old → new`.
+fn changes(report: &revision::Revised) -> Vec<String> {
+    let value = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
+    let items = report.pmi.items.iter();
+    items
+        .map(|c| {
+            format!(
+                "{} {}: {} → {}",
+                c.class,
+                c.kind,
+                value(&c.old),
+                value(&c.new)
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_change_of_material_is_reported_as_any_requirement_is() {
+    let base = load("parts/plate.step");
+    let with = |material: &str| {
+        write(
+            &base,
+            &answers(json!({"part.material": material, "part.coating": "Anodise clear"})),
+        )
+    };
+    let without = write(&base, &answers(json!({"part.coating": "Anodise clear"})));
+    let (old, new) = (with("6082-T6"), with("7075-T6"));
+    assert!(changes(&revision::diff(&old, &old).unwrap()).is_empty());
+
+    let changed = revision::diff(&old, &new).unwrap();
+    assert_eq!(
+        changes(&changed),
+        ["changed material: MATERIAL: 6082-T6 → MATERIAL: 7075-T6"]
+    );
+    let item = &changed.pmi.items[0];
+    assert_eq!(
+        (item.id.as_str(), item.on.as_str()),
+        ("part.material", "the part")
+    );
+    assert_eq!(changed.summary, "1 change to the PMI.");
+    let report = changed.markdown("plate.step", None);
+    assert!(
+        report.contains("- MATERIAL: 6082-T6 → MATERIAL: 7075-T6 (the part)"),
+        "{report}"
+    );
+
+    // Its callout is the notes block, drawn orange.
+    let orange = |report: &revision::Revised| {
+        let png = revision::picture(&old, &new, report, 600);
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut pixels).unwrap();
+        let pixels = pixels.as_chunks::<3>().0;
+        pixels
+            .iter()
+            .filter(|p| p[0] > 180 && p[1] < 190 && p[2] < 110)
+            .count()
+    };
+    assert!(orange(&changed) > 100, "{}", orange(&changed));
+
+    // A change or a removal of any requirement is to be decided; an addition is not.
+    let removed = revision::diff(&old, &without).unwrap();
+    assert_eq!(
+        changes(&removed),
+        ["removed material: MATERIAL: 6082-T6 → -"]
+    );
+    let added = revision::diff(&without, &old).unwrap();
+    assert_eq!(changes(&added), ["added material: - → MATERIAL: 6082-T6"]);
+    assert_eq!(
+        [changed.verdict, removed.verdict, added.verdict],
+        ["decide", "decide", "ok"]
+    );
+}
+
+/// *part* as another program would state these: (document, edition) standards, default decimal
+/// places, and a density's value and unit.
+fn foreign_statements(
+    part: &part::LoadedPart,
+    standards: &[(&str, &str)],
+    places: u8,
+    density: (&str, &[(&str, &str)]),
+) -> part::LoadedPart {
+    use haecceity::pmi::*;
+    let mut model = PartPmi::default();
+    for (document, edition) in standards {
+        let body = if document.starts_with("ISO") {
+            StandardBody::Iso
+        } else {
+            StandardBody::Asme
+        };
+        let mut standard = Standard::new((*document).into(), body);
+        standard.edition = Some((*edition).into());
+        model.standards.push(standard);
+    }
+    model.decimal_places = Some(places);
+    let mut material = Material::new("AMS4928".into());
+    material.name = Some("Titanium 6-4".into());
+    let decimal = |text: &str| Decimal::parse(text).unwrap();
+    let unit = density.1.iter().map(|(u, n)| ((*u).into(), decimal(n)));
+    material.density = Some(Density::new(decimal(density.0), unit.collect()));
+    model.material = Some(material);
+    foreign_model(part, model)
+}
+
+const PER_CM3: &[(&str, &str)] = &[("gram", "1"), ("centimetre", "-3")];
+
+#[test]
+fn the_standards_decimal_places_and_density_another_program_states_are_compared() {
+    let base = load("parts/plate.step");
+    let (gdt, models) = (
+        ("ASME Y14.5", "ASME Y14.5-2009"),
+        ("ASME Y14.41", "ASME Y14.41-2003"),
+    );
+    let old = foreign_statements(&base, &[gdt, models], 2, ("4.43", PER_CM3));
+    let new = foreign_statements(
+        &base,
+        &[("ASME Y14.5", "ASME Y14.5-2018"), models],
+        3,
+        ("4.5", PER_CM3),
+    );
+    assert_eq!(
+        changes(&revision::diff(&old, &new).unwrap()),
+        [
+            "changed decimal_places: DEFAULT DECIMAL PLACES: 2 → DEFAULT DECIMAL PLACES: 3",
+            "changed material: MATERIAL: AMS4928 (Titanium 6-4), density 4.43 gram/centimetre^3 \
+             → MATERIAL: AMS4928 (Titanium 6-4), density 4.5 gram/centimetre^3",
+            "changed standard: STANDARD: ASME Y14.5-2009 → STANDARD: ASME Y14.5-2018",
+        ]
+    );
+    // Another order of the standards and of the unit, and another spelling of the number.
+    let reversed = &[("centimetre", "-3"), ("gram", "1")];
+    let rewritten = foreign_statements(&base, &[models, gdt], 2, ("+4.430", reversed));
+    assert!(changes(&revision::diff(&old, &rewritten).unwrap()).is_empty());
+}
+
+#[test]
+fn a_standard_replaced_by_another_is_removed_and_a_second_edition_is_not() {
+    let base = load("parts/plate.step");
+    let state =
+        |standards: &[(&str, &str)]| foreign_statements(&base, standards, 2, ("4.43", PER_CM3));
+    let iso = |document: &'static str| (document, "2012");
+    let old = state(&[iso("ISO 1101"), iso("ISO 5459")]);
+    let replaced = revision::diff(&old, &state(&[iso("ISO 8015"), iso("ISO 5459")])).unwrap();
+    assert_eq!(
+        changes(&replaced),
+        [
+            "removed standard: STANDARD: ISO 1101 2012 → -",
+            "added standard: - → STANDARD: ISO 8015 2012",
+        ]
+    );
+    assert_eq!(replaced.verdict, "decide");
+
+    let removed = revision::diff(&old, &state(&[iso("ISO 5459")])).unwrap();
+    assert_eq!(
+        changes(&removed),
+        ["removed standard: STANDARD: ISO 1101 2012 → -"]
+    );
+    assert_eq!(removed.verdict, "decide");
+
+    let both = state(&[("ISO 1101", "2017"), iso("ISO 1101"), iso("ISO 5459")]);
+    let added = revision::diff(&old, &both).unwrap();
+    assert_eq!(
+        changes(&added),
+        ["changed standard: STANDARD: ISO 1101 2012 → STANDARD: ISO 1101 2012, 2017"]
+    );
+    assert!(changes(&revision::diff(&both, &both).unwrap()).is_empty());
 }

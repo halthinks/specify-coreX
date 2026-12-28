@@ -14,11 +14,12 @@
 //! ```
 //!
 //! A called-out `size` is a diameter, toleranced ±, by limits or by a fit; a `distance` runs
-//! from `reference` (flat, coplanar faces) to `faces`: a parallel flat level, or a hole's
-//! axis. Either takes the place of what the general tolerance would have said of the same
-//! faces. A malformed one is refused when given. One citing a datum that has since been
-//! removed is not refused (the datum may come back) but is not written, and is reported as a
-//! problem.
+//! from `reference` (flat, coplanar faces, or a hole's, boss's or bore's axis) to `faces`: a
+//! parallel flat level, or a hole's axis. Between two axes it is their centre distance (#421):
+//! `{"faces": [7], "kind": "distance", "reference": [6], "value": "±0.01"}`. Either takes the
+//! place of what the general tolerance would have said of the same faces. A malformed one is
+//! refused when given. One citing a datum that has since been removed is not refused (the datum
+//! may come back) but is not written, and is reported as a problem.
 
 // Coordinate indexing uses [f64; 3] (or a bounded 0..3 loop), never variable-length JSON arrays.
 // Capture indexing below follows successful matches with mandatory groups; optional groups use get().
@@ -37,7 +38,7 @@ use crate::rules::{
 use crate::standards;
 
 pub const PREFIX: &str = "extra.";
-pub const KINDS: [&str; 10] = [
+pub const KINDS: [&str; 15] = [
     "flatness",
     "perpendicularity",
     "parallelism",
@@ -48,17 +49,30 @@ pub const KINDS: [&str; 10] = [
     "total_runout",
     "size",
     "distance",
+    "straightness",
+    "circularity",
+    "cylindricity",
+    "angularity",
+    "line_profile",
 ];
 /// Measured from a datum, necessarily.
-pub const ORIENTED: [&str; 4] = ["perpendicularity", "parallelism", "runout", "total_runout"];
-/// Those measured from datums or that may be (a profile with none controls form alone, with
-/// datums its place too).
-pub const DATUMED: [&str; 5] = [
+pub const ORIENTED: [&str; 5] = [
     "perpendicularity",
     "parallelism",
+    "angularity",
+    "runout",
+    "total_runout",
+];
+/// Those measured from datums or that may be (a profile with none controls form alone, with
+/// datums its place too).
+pub const DATUMED: [&str; 7] = [
+    "perpendicularity",
+    "parallelism",
+    "angularity",
     "runout",
     "total_runout",
     "profile",
+    "line_profile",
 ];
 
 /// Python's `\s` for the regex crate (as `choices` spells it).
@@ -178,6 +192,36 @@ pub fn check(key: &str, extra: &Map<String, Value>, faces: &Faces) -> Result<()>
     if kind == "flatness" && !planes {
         return invalid(format!("{key}: flatness applies to flat faces"));
     }
+    if kind == "cylindricity" && !cylinders {
+        return invalid(format!("{key}: cylindricity applies to cylinders"));
+    }
+    if kind == "circularity" && chosen.iter().any(|f| f.is_plane()) {
+        return invalid(format!(
+            "{key}: circularity applies to round faces (a cylinder, cone or sphere)"
+        ));
+    }
+    // A line element (#426): two ends in mm, on the faces given. Only a straightness is stated
+    // on a line here, and its zone is not a cylinder.
+    if let Some(line) = extra.get("line") {
+        if kind != "straightness" {
+            return invalid(format!("{key}: only a straightness is stated on a line"));
+        }
+        if crate::writer::line_ends(line).is_none() {
+            return invalid(format!(
+                "{key}: a line is {{\"from\": [x, y, z], \"to\": [x, y, z]}} in mm, two distinct ends"
+            ));
+        }
+        if extra.get("diametral").is_some_and(truthy) {
+            return invalid(format!(
+                "{key}: a line element's straightness has no ⌀ zone"
+            ));
+        }
+    }
+    if kind == "straightness" && !(planes || cylinders) {
+        return invalid(format!(
+            "{key}: straightness applies to flat faces, or to a hole or boss"
+        ));
+    }
     if ORIENTED.contains(&kind) && !(planes || cylinders) {
         return invalid(format!(
             "{key}: {kind} applies to flat faces, or to one hole or boss"
@@ -281,24 +325,27 @@ pub fn requirement(
         }
         "size" => {
             let d = 2.0 * first.radius()?;
-            let (fit, upper, lower) = limits(key, &value, d, true)?;
-            Ok(Some(sized(fit, upper, lower, d)))
+            let tolerance = limits(key, &value, d, true)?;
+            let mut req = sized(tolerance.fit.clone(), tolerance.upper, tolerance.lower, d);
+            tolerance.keep_limits(&mut req);
+            Ok(Some(req))
         }
         "distance" => {
             let distance = distance(key, extra, &chosen, faces)?;
-            let (_, upper, lower) = limits(key, &value, distance, false)?;
+            let tolerance = limits(key, &value, distance, false)?;
             let reference: Vec<i64> = match extra.get("reference").and_then(iter_of) {
                 Some(items) => items
                     .iter()
                     .map(|i| int_of(i).map_err(|e| Error::Invalid(e.message().to_string())))
                     .collect::<Result<_>>()?,
-                None => return invalid(format!("{key}: measure a distance from flat faces")),
+                None => return invalid(format!("{key}: {FROM}")),
             };
             let mut req = base(&Value::from("location"));
             req.insert("reference".into(), Value::from(reference));
             req.insert("distance".into(), Value::from(round(distance, 6)));
-            req.insert("upper".into(), Value::from(upper));
-            req.insert("lower".into(), Value::from(lower));
+            req.insert("upper".into(), Value::from(tolerance.upper));
+            req.insert("lower".into(), Value::from(tolerance.lower));
+            tolerance.keep_limits(&mut req);
             Ok(Some(req))
         }
         name => {
@@ -316,11 +363,25 @@ pub fn requirement(
                     return Ok(None);
                 }
                 req.insert("datums".into(), Value::Array(letters));
-                // A perpendicular or parallel axis has a cylindrical zone; runout and profile
-                // zones are not diametral.
-                let diametral =
-                    matches!(name, "perpendicularity" | "parallelism") && first.is_cylinder();
+                // A perpendicular, parallel or angled axis has a cylindrical zone; runout and
+                // profile zones are not diametral.
+                let diametral = matches!(name, "perpendicularity" | "parallelism" | "angularity")
+                    && first.is_cylinder();
                 req.insert("diametral".into(), Value::from(diametral));
+            }
+            // An axis's straightness may say its zone is a cylinder (`"diametral": true`),
+            // as carry restates a file's ⌀ zone; a surface's never is.
+            // Ⓜ, as carry restates a file's (#409).
+            if extra.get("mmc").is_some_and(truthy) {
+                req.insert("mmc".into(), Value::from(true));
+            }
+            if name == "straightness" {
+                let diametral = extra.get("diametral").is_some_and(truthy) && first.is_cylinder();
+                req.insert("diametral".into(), Value::from(diametral));
+                // A line element on its faces (#426): written on the line, as carry restates it.
+                if let Some(line) = extra.get("line") {
+                    req.insert("line".into(), line.clone());
+                }
             }
             Ok(Some(req))
         }
@@ -345,18 +406,66 @@ fn fit(key: &str, value: &str, d: f64) -> Result<String> {
     choices::fit(&caps[1], &caps[2], d).map_err(|e| Error::Invalid(format!("{key}: {e}")))
 }
 
-/// `_limits`: (fit, upper, lower) from `±0.05` (or `0.05`), deviations `+0.1/-0`, or, where
-/// `fits`, a fit such as `H7` on a diameter of `nominal`; the fit is empty unless one is given.
-/// Limits are deviations from `nominal`, each signed (or 0): `5.98/6.02` is refused, not read
-/// as +6.02/+5.98.
-fn limits(key: &str, value: &str, nominal: f64, fits: bool) -> Result<(String, f64, f64)> {
+struct DimensionTolerance {
+    fit: String,
+    upper: f64,
+    lower: f64,
+    limits: Option<[f64; 2]>,
+}
+
+impl DimensionTolerance {
+    fn keep_limits(&self, req: &mut Map<String, Value>) {
+        if let Some(bounds) = self.limits {
+            req.insert("limits".into(), Value::from(bounds));
+        }
+    }
+}
+
+/// Fit, deviations and optional absolute limits from `±0.05` (or `0.05`),
+/// `+0.1/-0`, or, where `fits`, `H7` on a diameter of `nominal`.
+/// The fit is empty unless one is given.
+/// Unsigned ascending `5.98/6.02` states absolute bounds. `limits:-6.02/-5.98`
+/// permits signed bounds without changing the existing signed-deviation grammar.
+fn limits(key: &str, value: &str, nominal: f64, fits: bool) -> Result<DimensionTolerance> {
     let text = pyfmt::strip(value).replace(' ', "").replace('−', "-");
     if fits && FIT.is_match(&text) {
         let fit = fit(key, &text, nominal)?;
         let (upper, lower) = standards::fit_limits(&fit, nominal).map_err(Error::Invalid)?;
-        return Ok((fit, upper, lower));
+        return Ok(DimensionTolerance {
+            fit,
+            upper,
+            lower,
+            limits: None,
+        });
     }
     let number = |s: &str| pyfmt::parse_float(s).unwrap_or(f64::NAN);
+    let explicit = text.strip_prefix("limits:");
+    if let Some(caps) = LIMITS_SLASH
+        .captures(explicit.unwrap_or(&text))
+        .filter(|caps| {
+            explicit.is_some()
+                || [&caps[1], &caps[2]]
+                    .iter()
+                    .all(|part| !part.starts_with(['+', '-']))
+        })
+    {
+        let (lower, upper) = (number(&caps[1]), number(&caps[2]));
+        if !lower.is_finite() || !upper.is_finite() || lower >= upper {
+            return invalid(format!(
+                "{key}: absolute limits must be finite and increasing"
+            ));
+        }
+        let (u, l) = (upper - nominal, lower - nominal);
+        if !u.is_finite() || !l.is_finite() {
+            return invalid(format!("{key}: limit deviations must be finite"));
+        }
+        return Ok(DimensionTolerance {
+            fit: String::new(),
+            upper: u,
+            lower: l,
+            limits: Some([lower, upper]),
+        });
+    }
     let (upper, lower) = if let Some(caps) = PLUS_MINUS.captures(&text) {
         // PLUS_MINUS has a mandatory numeric capture group 1.
         let upper = number(&caps[1]);
@@ -394,99 +503,71 @@ fn limits(key: &str, value: &str, nominal: f64, fits: bool) -> Result<(String, f
             g(nominal)
         ));
     }
-    Ok((String::new(), upper + 0.0, lower + 0.0)) // no -0.0
+    Ok(DimensionTolerance {
+        fit: String::new(),
+        upper: upper + 0.0,
+        lower: lower + 0.0,
+        limits: None,
+    }) // no -0.0
 }
 
-/// `_distance`: from `extra`'s reference (coplanar flat faces) to its faces: a parallel level,
-/// or one hole's axis.
+/// What a distance is measured from, named where `reference` is missing or unusable.
+const FROM: &str =
+    "measure a distance from flat faces or from a hole's axis, given as its `reference`";
+
+/// `_distance`: from `extra`'s reference to its faces, as haecceity measures it from the faces'
+/// exact planes and axes. From coplanar flat faces (`measure::between_values`) it runs to a
+/// parallel level or one hole's axis; from one hole's axis (`measure::between_axis_values`) to
+/// a parallel hole's axis, their centre distance. A reference neither all flat nor all on axes
+/// is refused as not flat, as `measure::between` chooses. Its refusals are worded here.
 fn distance(key: &str, extra: &Map<String, Value>, chosen: &[&Face], faces: &Faces) -> Result<f64> {
+    use haecceity::measure::{MeasureRefusal as R, between_axis_values, between_values};
     let Some(given @ Value::Array(_)) = extra.get("reference") else {
-        return invalid(format!("{key}: measure a distance from flat faces"));
+        return invalid(format!("{key}: {FROM}"));
     };
     let Some(reference) = pick(given, faces) else {
         return invalid(format!("{key}: a reference face does not exist"));
     };
-    if reference.is_empty() || !reference.iter().all(|f| f.is_plane()) {
-        return invalid(format!("{key}: measure a distance from flat faces"));
-    }
-    if reference
-        .iter()
-        .any(|r| chosen.iter().any(|c| c.id == r.id))
-    {
-        return invalid(format!("{key}: a face cannot be measured from itself"));
-    }
-    // The empty-reference check returned above.
-    let n = reference[0].direction()?;
-    for f in &reference {
-        if !parallel(&f.direction()?, &n) {
-            return invalid(format!("{key}: the faces measured from must be parallel"));
-        }
-    }
-    // The empty-reference check returned above.
-    let base = dot(&reference[0].centroid()?, &n);
-    for f in &reference {
-        if (dot(&f.centroid()?, &n) - base).abs() > 1e-4 {
-            return invalid(format!(
-                "{key}: the faces measured from must be at one level"
-            ));
-        }
-    }
-    let distance = if chosen.iter().all(|f| f.is_plane()) {
-        for f in chosen {
-            if !parallel(&f.direction()?, &n) {
-                return invalid(format!(
-                    "{key}: a distance runs to faces parallel to its reference"
-                ));
-            }
-        }
-        let level = dot(&chosen[0].centroid()?, &n);
-        for f in chosen {
-            if (dot(&f.centroid()?, &n) - level).abs() > 1e-4 {
-                return invalid(format!("{key}: the faces measured to must be at one level"));
-            }
-        }
-        (level - base).abs()
-    } else if chosen.iter().all(|f| f.is_cylinder()) {
-        let mut feet: Vec<[f64; 3]> = Vec::new();
-        for f in chosen {
-            let foot = foot(f)?.map(|x| round(x, 3));
-            if !feet.contains(&foot) {
-                feet.push(foot);
-            }
-        }
-        if feet.len() != 1 {
-            return invalid(format!("{key}: a distance runs to one hole's axis"));
-        }
-        if dot(&chosen[0].direction()?, &n).abs() > 1e-6 {
-            return invalid(format!(
-                "{key}: a hole's axis must run along the faces measured from"
-            ));
-        }
-        (dot(&chosen[0].origin()?, &n) - base).abs()
+    // Face ids are non-negative: the analysis numbers its faces from 0.
+    let index = |f: &Face| usize::try_from(f.id).unwrap_or(usize::MAX);
+    let to: Vec<_> = chosen.iter().map(|f| (index(f), f.plane, f.axis)).collect();
+    let from_axis =
+        !reference.iter().all(|f| f.plane.is_some()) && reference.iter().all(|f| f.axis.is_some());
+    let measured = if from_axis {
+        let from: Vec<_> = reference.iter().map(|f| (index(f), f.axis)).collect();
+        between_axis_values(&from, &to)
     } else {
-        return invalid(format!(
-            "{key}: a distance runs to flat faces or to one hole"
-        ));
+        let from: Vec<_> = reference.iter().map(|f| (index(f), f.plane)).collect();
+        between_values(&from, &to)
     };
-    if distance < 1e-4 {
-        return invalid(format!("{key}: those faces are at the same level"));
+    match measured {
+        Ok(measured) => Ok(measured.distance),
+        Err(refusal) => invalid(format!(
+            "{key}: {}",
+            match refusal {
+                // From an axis the target is not cylindrical: only another axis is measured to.
+                R::ReferenceNotFlat { .. } if from_axis => {
+                    "from a hole's axis, a distance runs only to a parallel hole's axis"
+                }
+                R::NoReference | R::ReferenceNotFlat { .. } => FROM,
+                R::ReferenceNotOneAxis { .. } =>
+                    "the faces measured from must be on one hole's axis",
+                R::AxisNotParallel => "a centre distance runs between parallel axes",
+                R::SameAxis => "those faces are on the same axis",
+                R::NoTarget => "pick the faces it applies to",
+                R::MeasuredFromItself { .. } => "a face cannot be measured from itself",
+                R::ReferenceNotParallel { .. } => "the faces measured from must be parallel",
+                R::ReferenceNotOneLevel { .. } => "the faces measured from must be at one level",
+                R::TargetNotParallel { .. } => "a distance runs to faces parallel to its reference",
+                R::TargetNotOneLevel { .. } => "the faces measured to must be at one level",
+                R::TargetNotOneAxis { .. } => "a distance runs to one hole's axis",
+                R::AxisAcrossReference => "a hole's axis must run along the faces measured from",
+                R::SameLevel => "those faces are at the same level",
+                R::TargetMixed => "a distance runs to flat faces or to one hole",
+                _ => "a face picked does not exist",
+            }
+        )),
     }
-    Ok(distance)
-}
-
-/// `_foot`: the point of a cylinder's axis nearest the origin: faces of one hole share it.
-fn foot(cylinder: &Face) -> Result<[f64; 3]> {
-    let (o, a) = (cylinder.origin()?, cylinder.direction()?);
-    let t = dot(&o, &a);
-    Ok([o[0] - t * a[0], o[1] - t * a[1], o[2] - t * a[2]])
-}
-
-fn parallel(a: &[f64; 3], b: &[f64; 3]) -> bool {
-    (dot(a, b).abs() - 1.0).abs() < 1e-6
-}
-
-fn dot(a: &[f64; 3], b: &[f64; 3]) -> f64 {
-    0.0 + a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 /// `_finish`: `Ra 0.8`, from `Ra 0.8`, `ra0.8` or `0.8`: roughness in micrometres.
@@ -504,7 +585,8 @@ fn finish(key: &str, value: &str) -> Result<String> {
     }
 }
 
-/// `_zone`: a tolerance zone in mm, as `choices` reads it; none is refused here.
+/// `_zone`: a tolerance zone in mm, as `choices` reads it, kept exactly (a tolerance carried
+/// from an inch file is one: 0.23456 in is 5.957824 mm, #411); none is refused here.
 fn zone(key: &str, value: &str) -> Result<String> {
     let zone = choices::zone(value).map_err(|e| Error::Invalid(format!("{key}: {e}")))?;
     let finite = pyfmt::parse_float(&zone).is_some_and(f64::is_finite);

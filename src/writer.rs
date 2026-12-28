@@ -3,9 +3,10 @@
 //!
 //! Each part's intent becomes one [`PartPmi`] (`part_pmi`): datums A–H on their datum
 //! features (coplanar faces, or a hole's cylinders for an axis datum), sizes (an ISO 286 fit as
-//! the fit, `±` and limits as deviations), locations (basic, or deviations) from the reference
-//! faces to the feature, geometric tolerances with their zone, modifier and datum system,
-//! material, the general tolerance as a class, threads (with their manufacturing data as a
+//! the fit, `±` as deviations and limits as limits), locations (basic, deviations or limits)
+//! from the reference faces to the feature, geometric tolerances with their zone, modifier and datum system,
+//! material, the general tolerance (a class, or a block as a default tolerance table and its
+//! note, `tolerance_block`), threads (with their manufacturing data as a
 //! user defined attribute set, upstream need U8), knurls, surface finish and the part's notes.
 //! Every part is written in one `haecceity::pmi::write` edit of the file, which validates every
 //! instance it makes against the AP242 schema before anything is returned.
@@ -14,27 +15,22 @@
 //! standard AP242 fields or representation descriptions. Input PMI stays unmarked; see
 //! `docs/pmi-provenance.md` for the exact STEP-only reader contract.
 //!
-//! **Modes.** A bare part or a legacy resumed Specify part uses `Mode::Replace`.
-//! A part with foreign PMI uses `Mode::Add`, storing answers and characteristic numbers
-//! alongside Specify's provenance-marked requirements. Its payload carries `pmi_scope`
-//! equal to [`PMI_PROVENANCE`]. On resume, only marked requirements belong to those answers;
-//! unmarked PMI stays in `existing` and continues to answer the interview's questions.
-//! Rewriting a mixed part still uses Add: first remove only Specify's marked requirements
-//! with the kernel's removal planner, then append the edited intent and new saved answers.
-//! Foreign requirements and their forward dependencies (including shared features/datums)
-//! are protected against removal or rewriting. Characteristic numbers match Specify's
-//! previous items; foreign numbers are reserved, and reused foreign datums are not numbered.
-//! Payloads without the scope field retain legacy resume semantics. In particular, 0.1.7
-//! Add-mode files without answers still open as existing PMI; a marker alone does not
-//! authorize deletion. Each assembly part follows the same rule independently. Parts not
-//! selected for writing retain their PMI and answers byte for byte (decision D3).
+//! **Modes** (ADR P11: the file's PMI is the only copy). A bare part uses `Mode::Replace`.
+//! A part with PMI, whoever wrote it, uses `Mode::Add`: every requirement in the file stays
+//! as it is, and only Specify's bookkeeping (the stored answers and the characteristic-number
+//! record) is replaced. A requirement the file already states (the same measurement on the
+//! same faces) is not written again, whatever its value: changing it is an explicit edit.
+//! Existing numbers stay; new requirements are numbered after the high-water mark. A save
+//! that adds nothing keeps the file's bytes. Each assembly part follows the same rule
+//! independently. Parts not selected for writing retain their PMI and answers byte for byte
+//! (decision D3).
 //!
 //! **Notes and finish** (question Q3, decided 2026-10-09). A surface finish (`Ra 3.2`, on faces
 //! or the part's default) is a surface texture in ISO 10303-1110's form, 'any process allowed'
 //! (ISO 1302's basic symbol, which an unqualified `Ra 3.2` means); the part's other notes
 //! (coating, heat treatment, edges) are the PMI practice's 'semantic text' on the part (§7.4),
 //! each named by its kind in Python's text route ('surface treatment', 'heat treatment', 'edge
-//! condition'), which specify-core reads. Free-text part notes use `general note` plus a
+//! condition'), which specify-pmi reads. Free-text part notes use `general note` plus a
 //! one-based integer `note index` in each set (see `docs/part-notes.md`).
 //!
 //! **Knurls** are written as AP242's `turned_knurl`, the parameters it needs beyond the intent's
@@ -111,11 +107,62 @@ use crate::pyjson;
 use crate::resume;
 use crate::rules::Intent;
 
+pub mod apply;
 #[cfg(test)]
 mod tests;
 
 /// Stable STEP authorship token. See `docs/pmi-provenance.md` for its AP242 fields.
 pub const PMI_PROVENANCE: &str = provenance::MARKER;
+
+/// A kernel compatibility exemption for a newly added private geometry endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GeometryCarrierExemption {
+    pub part: usize,
+    pub condition: String,
+    pub aspect: u64,
+    pub feature: u64,
+}
+
+/// An original record whose optional normalization Add deliberately skipped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PreservedNormalization {
+    pub id: u64,
+    pub normalization: String,
+}
+
+/// A kernel finding about the default Notes saved view (the kernel's finding JSON shape).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SavedViewFinding {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<usize>,
+    pub ids: Vec<u64>,
+    pub entity: String,
+    pub detail: String,
+}
+
+#[derive(Default)]
+struct KernelWriteReport {
+    geometry_carrier_exemptions: Vec<GeometryCarrierExemption>,
+    presentation_warnings: Vec<String>,
+    preserved_normalizations: Vec<PreservedNormalization>,
+    retained_shared: Vec<u64>,
+    saved_view_findings: Vec<SavedViewFinding>,
+}
+
+/// An answer given in an edit that is not written yet because it waits on another answer
+/// (a hole left to the general tolerance before the part states one; a position before its
+/// datums exist). It stays open; a later save with the prerequisite writes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Waiting {
+    /// The edit entry (`fill["hole.function:holes:9"]`).
+    pub entry: String,
+    /// The question id.
+    pub id: String,
+    /// The question ids to answer first.
+    pub waits_for: Vec<String>,
+    pub message: String,
+}
 
 /// What a write did (Python's `WriteReport`; `to_dict`'s keys and order).
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -127,18 +174,53 @@ pub struct WriteReport {
     /// Intent that has no place in the file yet, each saying what and why; it must reach the
     /// drawing another way.
     pub not_written: Vec<String>,
+    /// Answers that only wait on another answer: not written, still open, the rest saved.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<Waiting>,
     pub warnings: Vec<String>,
+    /// Actual private endpoint additions; omitted when none were needed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub geometry_carrier_exemptions: Vec<GeometryCarrierExemption>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub presentation_warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preserved_normalizations: Vec<PreservedNormalization>,
+    /// Ids of auxiliary support Replace kept because PMI it could not read still uses it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub retained_shared: Vec<u64>,
+    /// Why the default Notes saved view was not written, or was written with reservations.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub saved_view_findings: Vec<SavedViewFinding>,
 }
 
 impl WriteReport {
-    /// Python's `to_dict`: `{output, written, not_written, warnings}`.
+    /// Python's `to_dict`, with exemptions omitted when empty.
     pub fn to_dict(&self) -> Json {
-        json!({
+        let mut report = json!({
             "output": self.output.to_string_lossy(),
             "written": self.written,
             "not_written": self.not_written,
             "warnings": self.warnings,
-        })
+        });
+        if !self.waiting.is_empty() {
+            report["waiting"] = json!(self.waiting);
+        }
+        if !self.geometry_carrier_exemptions.is_empty() {
+            report["geometry_carrier_exemptions"] = json!(self.geometry_carrier_exemptions);
+        }
+        if !self.presentation_warnings.is_empty() {
+            report["presentation_warnings"] = json!(self.presentation_warnings);
+        }
+        if !self.preserved_normalizations.is_empty() {
+            report["preserved_normalizations"] = json!(self.preserved_normalizations);
+        }
+        if !self.retained_shared.is_empty() {
+            report["retained_shared"] = json!(self.retained_shared);
+        }
+        if !self.saved_view_findings.is_empty() {
+            report["saved_view_findings"] = json!(self.saved_view_findings);
+        }
+        report
     }
 }
 
@@ -239,8 +321,18 @@ pub fn write_parts_with(
 ) -> Result<WriteReport, WriteError> {
     check_jobs(jobs)?;
     check_extra(jobs, extra)?;
+    let (bytes, mut report) = write_verified(jobs, extra, Replace::Nothing)?;
+    put(output, bytes)?;
+    report.output = output.to_path_buf();
+    Ok(report)
+}
 
-    // Written and verified beside the destination, which is replaced only once all is well.
+/// `bytes` written to `output`: staged and read back beside the destination, which is
+/// replaced only once all is well (a symbolic link is written through, an existing file keeps
+/// its permissions, a `.gz` destination is gzipped). Any failure leaves the destination as it
+/// was.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn put(output: &Path, bytes: Vec<u8>) -> Result<(), WriteError> {
     let target = match std::fs::symlink_metadata(output) {
         Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(output)
             .map_err(|e| WriteError::Failed(format!("{}: {e}", output.display())))?,
@@ -253,7 +345,7 @@ pub fn write_parts_with(
         )));
     };
     let staged = target.with_file_name(format!(".{name}.{}.{}.part", std::process::id(), tag()));
-    let result = write_verified(jobs, extra).and_then(|(bytes, report)| {
+    let result = (|| {
         // Gzipped only when the destination is named `.gz` (a write in place to a `.gz` input
         // stays gzipped); the STEP text is verified before it is compressed.
         let bytes = if output
@@ -278,15 +370,12 @@ pub fn write_parts_with(
                 .map_err(|e| WriteError::Failed(format!("{}: {e}", output.display())))?;
         }
         std::fs::rename(&staged, &target)
-            .map_err(|e| WriteError::Failed(format!("{}: {e}", output.display())))?;
-        Ok(report)
-    });
+            .map_err(|e| WriteError::Failed(format!("{}: {e}", output.display())))
+    })();
     if result.is_err() {
         let _ = std::fs::remove_file(&staged);
     }
-    let mut report = result?;
-    report.output = output.to_path_buf();
-    Ok(report)
+    result
 }
 
 /// `bytes` gzipped, deterministically (no name, no time stamp).
@@ -350,7 +439,33 @@ pub fn write_parts_bytes_with(
 ) -> Result<(Vec<u8>, WriteReport), WriteError> {
     check_jobs(jobs)?;
     check_extra(jobs, extra)?;
-    write_verified(jobs, extra)
+    write_verified(jobs, extra, Replace::Nothing)
+}
+
+/// What a write may replace of what the file states. A raw intent replaces nothing: a stated
+/// general tolerance that differs from the intent's is refused (ADR P11). Only an explicit
+/// change (the edit list's `change` of `part.general_tolerance`) replaces it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replace {
+    /// Nothing the file states is replaced.
+    Nothing,
+    /// The part's general tolerance (its classes, default tolerance tables and Specify's
+    /// general tolerance note) gives way to the intent's, when the two differ (#228, "Change
+    /// replaces the table"). Every other entity stays byte for byte.
+    GeneralTolerance,
+}
+
+/// [`write_bytes`] for an explicit change of the part's general tolerance (#228): the file's
+/// general tolerance gives way to the one `intent` gives ([`Replace::GeneralTolerance`]). For
+/// the edit list's `change`; a raw intent written with [`write_bytes`] never replaces it.
+pub fn write_bytes_changing_general_tolerance(
+    loaded: &LoadedPart,
+    intent: &Intent,
+    answers: Option<&Map<String, Json>>,
+) -> Result<(Vec<u8>, WriteReport), WriteError> {
+    let jobs = [(loaded, intent, answers)];
+    check_jobs(&jobs)?;
+    write_verified(&jobs, &[], Replace::GeneralTolerance)
 }
 
 /// Reserve both names: resume reads descriptive items by name, independently of their set.
@@ -361,6 +476,12 @@ fn check_extra(jobs: &[Job<'_>], extra: &[AttributeSet]) -> Result<(), WriteErro
         .any(|set| [crate::bom::PROPERTY, crate::bom::HISTORY].contains(&set.name.as_str()))
     {
         return invalid("BOM attribute names are reserved; use BOM answers");
+    }
+    if extra.iter().any(|set| set.name == crate::process::PROPERTY) {
+        return invalid(format!(
+            "extra attribute set name '{}' is reserved; answer part.process",
+            crate::process::PROPERTY
+        ));
     }
     if extra
         .iter()
@@ -395,6 +516,17 @@ fn check_extra(jobs: &[Job<'_>], extra: &[AttributeSet]) -> Result<(), WriteErro
 
 /// What [`write_parts`] and [`write_parts_bytes`] refuse before writing anything: no jobs, parts
 /// of different files, a part twice, an intent not made for its part.
+/// Answers saved by a newer version cannot be read here, so any write of the part would drop
+/// them: refused.
+pub(crate) fn check_newer_schema(loaded: &LoadedPart) -> Result<(), WriteError> {
+    if let Ok(doc) = haecceity::p21::Document::parse(loaded.bytes.to_vec())
+        && let Some(schema) = crate::resume::newer_schema_in(&doc, loaded.binding.part)
+    {
+        return invalid(crate::resume::newer_schema_message(schema));
+    }
+    Ok(())
+}
+
 fn check_jobs(jobs: &[Job<'_>]) -> Result<(), WriteError> {
     let Some(&(first, _, _)) = jobs.first() else {
         return invalid("nothing to write");
@@ -406,8 +538,37 @@ fn check_jobs(jobs: &[Job<'_>]) -> Result<(), WriteError> {
     if parts.len() != jobs.len() {
         return invalid("a part is written once");
     }
-    for (loaded, intent, _) in jobs {
+    for (loaded, intent, answers) in jobs {
+        check_newer_schema(loaded)?;
         check_binding(loaded, intent)?;
+        if let Some(answers) = answers {
+            crate::answer_file::check(loaded, answers).map_err(WriteError::Invalid)?;
+            // A carry block applies only while its question is asked (#126). Which are asked
+            // is derived from these answers on this part, never taken from the intent: only
+            // when there is a block, as that needs the part's analysis.
+            crate::answer_file::validate(answers).map_err(WriteError::Invalid)?;
+            // D11 (#126): an answer on a feature this part does not have (a suppressed boss's)
+            // names nothing the part has: it refuses the write, whatever intent is given.
+            if answers.keys().any(|id| id.contains(':')) {
+                let features = crate::features::recognise(loaded)
+                    .ok()
+                    .and_then(|fs| serde_json::to_value(fs).ok());
+                if let Some(features) = features {
+                    crate::input::feature_ids(Some(&features), answers)
+                        .map_err(|e| WriteError::Invalid(e.to_string()))?;
+                }
+            }
+            if !crate::answer_file::unresolved(answers).is_empty() {
+                let analysis =
+                    crate::api::analyse(loaded).map_err(|e| WriteError::Failed(e.to_string()))?;
+                let asked = crate::rules::questions(&analysis, answers)
+                    .map_err(|e| WriteError::Invalid(e.to_string()))?;
+                crate::answer_file::require_resolved_where(answers, |id| {
+                    asked.iter().any(|q| q.id == id)
+                })
+                .map_err(|e| WriteError::Invalid(e.to_string()))?;
+            }
+        }
     }
     Ok(())
 }
@@ -429,7 +590,7 @@ fn tag() -> String {
 
 /// Python's `_check_binding`: the intent must be for these bytes, this part, its face count
 /// and this loader, with Python's messages. Python compares with `==`, so `2` and `2.0` agree.
-fn check_binding(loaded: &LoadedPart, intent: &Intent) -> Result<(), WriteError> {
+pub(crate) fn check_binding(loaded: &LoadedPart, intent: &Intent) -> Result<(), WriteError> {
     let binding = &intent.binding;
     let get = |key: &str| binding.get(key);
     if get("source_sha256") != Some(&json!(loaded.binding.source_sha256)) {
@@ -516,7 +677,7 @@ impl Source {
         let failed = |e: String| WriteError::Failed(format!("cannot read the file: {e}"));
         let defs = read_part_definitions(bytes).map_err(|e| failed(e.to_string()))?;
         let doc = Document::parse(bytes.to_vec()).map_err(|e| failed(e.to_string()))?;
-        let read = pmi::read(&doc, &defs).map_err(|e| failed(e.to_string()))?;
+        let read = crate::pmi_read::read(&doc, &defs).map_err(|e| failed(e.to_string()))?;
         if read.parts.len() != defs.len() {
             return Err(failed(format!(
                 "{} parts read with PMI, {} in the file",
@@ -536,6 +697,491 @@ impl Source {
     }
 }
 
+/// Every item of `pmi` but Specify's bookkeeping (the stored answers and the
+/// characteristic-number record), by haecceity collection and index: what a save keeps.
+fn requirements(pmi: &PartPmi) -> BTreeSet<(String, usize)> {
+    let mut out: BTreeSet<(String, usize)> = [
+        ("features", pmi.features.len()),
+        ("datums", pmi.datums.len()),
+        ("datum_targets", pmi.datum_targets.len()),
+        ("dimensions", pmi.dimensions.len()),
+        ("tolerances", pmi.tolerances.len()),
+        ("general", pmi.general.len()),
+        ("threads", pmi.threads.len()),
+        ("knurls", pmi.knurls.len()),
+        ("notes", pmi.notes.len()),
+        ("surface_textures", pmi.surface_textures.len()),
+        ("material", usize::from(pmi.material.is_some())),
+    ]
+    .into_iter()
+    .flat_map(|(collection, len)| (0..len).map(move |i| (collection.to_string(), i)))
+    .collect();
+    out.extend(pmi.attributes.iter().enumerate().filter_map(|(i, set)| {
+        (!resume::is_answers(set) && set.name != crate::characteristics::PROPERTY)
+            .then_some(("attributes".to_string(), i))
+    }));
+    out
+}
+
+/// Every item of `pmi`, by haecceity collection and index, Specify's bookkeeping included: what
+/// a save that only replaces the general tolerance keeps.
+fn every_item(pmi: &PartPmi) -> BTreeSet<(String, usize)> {
+    let mut out = requirements(pmi);
+    out.extend((0..pmi.attributes.len()).map(|i| ("attributes".to_string(), i)));
+    out
+}
+
+/// The requirement answers of `answers` that the plan made no PMI from, by feature and kind:
+/// no requirement it made names the answer's question, and neither its PMI (`planned`) nor
+/// what the file `loaded` was read from states the answer's feature-and-kind (the feature table's
+/// matching, per direction for a location: a size made on a feature does not answer its
+/// position). Part settings, datums' own answers, choices that are not requirements, "none"
+/// answers and answers to questions not asked are not counted.
+fn unwritten_approvals(
+    loaded: &LoadedPart,
+    answers: &Map<String, Json>,
+    made: &[Map<String, Json>],
+    planned: &PartPmi,
+    unasked: &BTreeSet<&str>,
+    general: &[Map<String, Json>],
+) -> BTreeSet<String> {
+    let candidates: Vec<&String> = answers
+        .iter()
+        .filter(|(id, value)| {
+            crate::feature_table::is_requirement(id)
+                && !id.starts_with("part.")
+                && !id.starts_with("datum.")
+                && !crate::feature_table::leaves_nothing(value)
+                && !unasked.contains(id.as_str())
+        })
+        .map(|(id, _)| id)
+        .filter(|id| {
+            !made.iter().any(|r| {
+                r.get("question").and_then(Json::as_str) == Some(id.as_str())
+                    // A General size several holes' `hole.general_sizes` rows approve (#451).
+                    || crate::rules::general_sizes_rows(r).contains(&id.as_str())
+            })
+        })
+        .collect();
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
+    // What the file states and what the plan made, as the feature table reads PMI.
+    let recognition = loaded.recognition();
+    let (mut stated, mut located) = crate::existing::read(loaded)
+        .ok()
+        .and_then(|reading| reading.existing_located(loaded, recognition).ok())
+        .unwrap_or_default();
+    let (items, facts) = crate::existing::items_of(planned, loaded, recognition);
+    stated.extend(items);
+    located.extend(facts);
+    let features = crate::features::recognise(loaded).unwrap_or_default();
+    let described: Vec<Json> = serde_json::to_value(&features)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    candidates
+        .into_iter()
+        .filter(|id| {
+            if crate::rules::general_rows::is_id(id) {
+                // An answer from a previous save can now be stated or dormant. Only a
+                // row that reached this intent could have been skipped by its writer.
+                return general
+                    .iter()
+                    .find(|r| r.get("question").and_then(Json::as_str) == Some(id.as_str()))
+                    .is_some_and(|row| {
+                        !crate::feature_table::requirement_stated(
+                            row, &stated, &located, &described,
+                        )
+                    });
+            }
+            let (_, feature) = crate::feature_table::kind_and_feature(id);
+            let Some(f) = features.iter().find(|f| f.id == feature) else {
+                return true;
+            };
+            let mut req = Map::new();
+            req.insert("question".into(), Json::from(id.as_str()));
+            req.insert("faces".into(), Json::from(f.faces.clone()));
+            !crate::feature_table::requirement_stated(&req, &stated, &located, &described)
+        })
+        .cloned()
+        .collect()
+}
+
+/// The intent's requirements a plan made PMI from.
+type Made = Vec<Map<String, Json>>;
+
+/// [`part_pmi`] in add mode (ADR P11): what the file already states stays as it is and is
+/// never stated twice. A requirement of `intent` whose feature-and-kind the file states (the
+/// feature table's matching: the faces it sits on and its kind, whatever its value, type or
+/// reference) is left out and reported as not written; so is any item the plan makes that
+/// measures exactly what `before` states.
+fn part_pmi_added(
+    loaded: &LoadedPart,
+    intent: &Intent,
+    before: &PartPmi,
+) -> Result<(PartPmi, Lines, Made), WriteError> {
+    let mut sources: Vec<((String, usize), Map<String, Json>)> = Vec::new();
+    let (planned, full_lines) =
+        part_pmi_observed(loaded, intent, before, Mode::Add, &[], &mut |c, i, r| {
+            sources.push(((c.to_string(), i), r.clone()))
+        })?;
+    let stated: BTreeSet<String> = crate::characteristics::measures(before)
+        .into_iter()
+        .filter(|((collection, _), _)| *collection != "datums")
+        .map(|(_, key)| key)
+        .collect();
+    let mut restated: std::collections::BTreeMap<(String, usize), String> =
+        crate::characteristics::measures(&planned)
+            .into_iter()
+            .filter(|((collection, _), key)| *collection != "datums" && stated.contains(key))
+            .map(|((collection, i), key)| ((collection.to_string(), i), key))
+            .collect();
+    // The feature table's matching of each requirement to the file's PMI.
+    let (existing, located): (Vec<Json>, Vec<Json>) = crate::existing::read(loaded)
+        .ok()
+        .and_then(|reading| reading.existing_located(loaded, loaded.recognition()).ok())
+        .unwrap_or_default();
+    let features: Vec<Json> = crate::features::recognise(loaded)
+        .ok()
+        .and_then(|features| serde_json::to_value(features).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    // The direction each planned location measures along, from its semantic geometry.
+    let directions: std::collections::BTreeMap<usize, [f64; 3]> =
+        quiddity::dimensioning::located(&loaded.part, loaded.recognition(), &planned)
+            .into_iter()
+            .flat_map(|fact| {
+                fact.by.into_iter().filter_map(move |by| match by {
+                    quiddity::dimensioning::LocatedBy::Dimension(i) => Some((i, fact.direction?)),
+                    _ => None,
+                })
+            })
+            .collect();
+    for (at, req) in &sources {
+        // A location the planner shares across several features (one dimension from face 9
+        // to holes 37, 51, 53, 54 and 56) is stated only when the file already locates every
+        // feature it locates, not just the one whose requirement made it.
+        let shared;
+        let req = match (at.0.as_str(), planned.dimensions.get(at.1).map(|d| &d.kind)) {
+            ("dimensions", Some(DimensionKind::Location { from, to, .. }))
+                if req.get("kind").and_then(Json::as_str) == Some("location") =>
+            {
+                let mut whole = req.clone();
+                let faces = |f: &FeatureId| {
+                    Json::from(crate::existing::faces_in_arena(&planned.features, &[*f]))
+                };
+                whole.insert("faces".into(), faces(to));
+                whole.insert("reference".into(), faces(from));
+                if let Some(direction) = directions.get(&at.1) {
+                    whole.insert("direction".into(), Json::from(direction.to_vec()));
+                }
+                shared = whole;
+                &shared
+            }
+            _ => req,
+        };
+        if at.0 != "datums"
+            && crate::feature_table::requirement_stated(req, &existing, &located, &features)
+        {
+            restated
+                .entry(at.clone())
+                .or_insert_with(|| format!("{} {}", at.0, at.1));
+        }
+    }
+    let by_kind: BTreeSet<(String, usize)> = restated.keys().cloned().collect();
+    // A requirement of the intent is left out when all it makes is stated already.
+    let mut whole: Vec<(&Map<String, Json>, bool)> = Vec::new();
+    for (at, req) in &sources {
+        if at.0 == "datums" {
+            continue;
+        }
+        let here = restated.contains_key(at);
+        match whole.iter_mut().find(|(r, _)| *r == req) {
+            Some((_, all)) => *all &= here,
+            None => whole.push((req, here)),
+        }
+    }
+    let gone: Vec<&Map<String, Json>> = whole
+        .into_iter()
+        .filter_map(|(r, all)| all.then_some(r))
+        .collect();
+    let part_finish = planned
+        .surface_textures
+        .iter()
+        .enumerate()
+        .any(|(i, t)| t.on.is_none() && restated.contains_key(&("surface_textures".into(), i)));
+    let mut said = Vec::new();
+    let replanned;
+    let intent = if gone.is_empty() && !part_finish {
+        intent
+    } else {
+        let mut less = intent.clone();
+        let mut out = |list: &mut Vec<Map<String, Json>>| {
+            list.retain(|r| {
+                let drop = gone.contains(&r);
+                if drop && !truthy(r.get("general")) && !intent.general.contains(r) {
+                    let kind = r
+                        .get("kind")
+                        .and_then(Json::as_str)
+                        .unwrap_or("requirement");
+                    let faces = r.get("faces").map(Json::to_string).unwrap_or_default();
+                    said.push(format!(
+                        "{kind} on faces {faces}: the file already states it; not written again"
+                    ));
+                }
+                !drop
+            })
+        };
+        out(&mut less.requirements);
+        out(&mut less.general);
+        if part_finish && let Some(finish) = less.part.shift_remove("surface_finish") {
+            said.push(format!(
+                "surface finish {}: the file already states the part's finish; not written again",
+                py_str(&finish)
+            ));
+        }
+        replanned = less;
+        &replanned
+    };
+    // The plan stays the one made for the whole intent (the dimension planner's choices must
+    // not change because a requirement is already in the file); the plan without what is
+    // stated says which of its lines are still written.
+    let mut pmi = planned;
+    let mut lines = full_lines;
+    if !gone.is_empty() || part_finish {
+        let (_, less) = part_pmi(loaded, intent, before, Mode::Add, &[])?;
+        lines.written.retain(|line| {
+            line.ends_with(" under the general tolerance") || less.written.contains(line)
+        });
+    }
+    if let Some(at) = lines
+        .written
+        .iter()
+        .position(|line| line.ends_with(" under the general tolerance"))
+    {
+        // The pre-filter count changes when an approved dimension is already
+        // stated. Count the surviving writes instead of comparing report strings.
+        let general = sources
+            .iter()
+            .filter(|(key, req)| {
+                key.0 == "dimensions" && !restated.contains_key(key) && truthy(req.get("general"))
+            })
+            .count();
+        if general == 0 {
+            lines.written.remove(at);
+        } else {
+            lines.written[at] = general_count_line(general);
+        }
+    }
+    lines.not_written.extend(said);
+    let mut reported = BTreeSet::new();
+    for (at, row) in &sources {
+        if restated.contains_key(at) && (truthy(row.get("general")) || intent.general.contains(row))
+        {
+            reported.insert(at.clone());
+            if let Some(id) = row.get("question").and_then(Json::as_str) {
+                lines.answer_skips.insert(
+                    id.into(),
+                    "the reconciled measurement is already stated by the file".into(),
+                );
+            }
+            lines.not_written.push(format!(
+                "{}: the file already states it; not written again",
+                general_dimension_label(row)
+            ));
+        }
+    }
+    for (at, what) in drop_stated(&mut pmi, before, &by_kind) {
+        if !reported.contains(&at) {
+            lines.not_written.push(format!(
+                "{what}: the file already states it; not written again"
+            ));
+        }
+    }
+    // A note the file already holds, as written, on the part or on a feature of the same
+    // faces (a part note, a thread's manufacturing data), is not written twice.
+    let owner = |p: &PartPmi, on: &Option<NoteOwner>| match on {
+        None => Some(Vec::new()),
+        Some(NoteOwner::Feature(f)) => Some(crate::existing::faces_of(p, &[*f])),
+        _ => None,
+    };
+    let planned_owners: Vec<_> = pmi.attributes.iter().map(|a| owner(&pmi, &a.on)).collect();
+    let held = |set: &AttributeSet, on: &Option<Vec<usize>>| {
+        on.is_some()
+            && before.attributes.iter().any(|old| {
+                old.name == set.name && old.items == set.items && owner(before, &old.on) == *on
+            })
+    };
+    let mut gone = Vec::new();
+    let mut at = 0;
+    pmi.attributes.retain(|set| {
+        let on = &planned_owners[at];
+        at += 1;
+        if !held(set, on) {
+            return true;
+        }
+        if set.on.is_some() {
+            return false;
+        }
+        for (kind, value) in &set.items {
+            let key = crate::existing::PART_NOTES
+                .iter()
+                .find(|(_, k)| k == kind)
+                .map_or(kind.as_str(), |(key, _)| key);
+            if let AttributeValue::Text(words) = value {
+                gone.push(format!("{} {words}", key.replace('_', " ")));
+            }
+        }
+        false
+    });
+    for line in gone {
+        lines.written.retain(|l| *l != line);
+        lines.not_written.push(format!(
+            "{line}: the file already states it; not written again"
+        ));
+    }
+    // A separately approved measurement can be consolidated onto different
+    // support. Check its original question against the file if we dropped it.
+    let made = sources
+        .into_iter()
+        .filter(|(at, req)| {
+            !by_kind.contains(at)
+                || !req
+                    .get("question")
+                    .and_then(Json::as_str)
+                    .is_some_and(crate::rules::general_rows::is_id)
+        })
+        .map(|(_, req)| req)
+        .collect();
+    Ok((pmi, lines, made))
+}
+
+/// Drop from `planned` every requirement that measures what `before` already states (the
+/// same kind and type on the same faces and reference, whatever its value), and those `also`
+/// names (whose feature-and-kind the file states), with what depends on it, and say which. The file's requirement stands (ADR P11): changing it is an explicit
+/// edit, never a side effect of writing answers again.
+fn drop_stated(
+    planned: &mut PartPmi,
+    before: &PartPmi,
+    also: &BTreeSet<(String, usize)>,
+) -> Vec<((String, usize), String)> {
+    use pmi::{DimensionId, ToleranceId};
+    let before_values = crate::characteristics::statements(before);
+    let stated: Vec<(usize, String, &crate::characteristics::Statement)> =
+        crate::characteristics::measures(before)
+            .into_iter()
+            .zip(&before_values)
+            .filter(|(((collection, _), _), _)| *collection != "datums")
+            .map(|(((_, i), key), value)| (i, key, value))
+            .collect();
+    let planned_values = crate::characteristics::statements(planned);
+    let mut drop: BTreeSet<(&'static str, usize)> = BTreeSet::new();
+    let mut said = Vec::new();
+    for (((collection, i), key), value) in crate::characteristics::measures(planned)
+        .into_iter()
+        .zip(&planned_values)
+    {
+        // A side on no faces (a depth to a point on a hole's axis) does not say which
+        // measurement it is: the file states it only with the same value too (#451: CTC-04's
+        // 40 deep bores from the face NIST's 25 deep holes are measured from).
+        let faceless =
+            value.r#type.starts_with("Location_") && (key.contains(" [] ") || key.ends_with(" []"));
+        let is_stated = stated.iter().any(|(old, k, v)| {
+            *k == key
+                && (!faceless || v.same_value(value))
+                && !(collection == "dimensions"
+                    && crate::dimensioning::another_shared_size(planned, i, before, *old))
+        });
+        if collection != "datums" && (is_stated || also.contains(&(collection.to_string(), i))) {
+            drop.insert((collection, i));
+            said.push(((collection.to_string(), i), key));
+        }
+    }
+    if drop.is_empty() {
+        return said;
+    }
+    // A tolerance on a dropped dimension goes with it.
+    for (i, t) in planned.tolerances.iter().enumerate() {
+        if let ToleranceTarget::Dimension(d) = &t.target
+            && drop.contains(&("dimensions", d.0))
+        {
+            drop.insert(("tolerances", i));
+        }
+    }
+    let remap = |collection: &'static str, len: usize| -> Vec<Option<usize>> {
+        let mut next = 0;
+        (0..len)
+            .map(|i| {
+                if drop.contains(&(collection, i)) {
+                    None
+                } else {
+                    next += 1;
+                    Some(next - 1)
+                }
+            })
+            .collect()
+    };
+    let dims = remap("dimensions", planned.dimensions.len());
+    let tols = remap("tolerances", planned.tolerances.len());
+    fn kept<T>(items: Vec<T>, drop: &BTreeSet<(&str, usize)>, collection: &str) -> Vec<T> {
+        items
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !drop.contains(&(collection, *i)))
+            .map(|(_, item)| item)
+            .collect()
+    }
+    planned.dimensions = kept(std::mem::take(&mut planned.dimensions), &drop, "dimensions");
+    planned.tolerances = kept(std::mem::take(&mut planned.tolerances), &drop, "tolerances");
+    for t in &mut planned.tolerances {
+        if let ToleranceTarget::Dimension(d) = &mut t.target
+            && let Some(n) = dims[d.0]
+        {
+            *d = DimensionId(n);
+        }
+    }
+    planned.surface_textures = kept(
+        std::mem::take(&mut planned.surface_textures),
+        &drop,
+        "surface_textures",
+    );
+    planned.threads = kept(std::mem::take(&mut planned.threads), &drop, "threads");
+    planned.knurls = kept(std::mem::take(&mut planned.knurls), &drop, "knurls");
+    planned
+        .tolerance_relations
+        .retain_mut(|r| match (tols[r.relating.0], tols[r.related.0]) {
+            (Some(a), Some(b)) => {
+                r.relating = ToleranceId(a);
+                r.related = ToleranceId(b);
+                true
+            }
+            _ => false,
+        });
+    let owner = |on: &mut Option<NoteOwner>| -> bool {
+        match on {
+            Some(NoteOwner::Dimension(d)) => match dims[d.0] {
+                Some(n) => {
+                    *d = DimensionId(n);
+                    true
+                }
+                None => false,
+            },
+            Some(NoteOwner::Tolerance(t)) => match tols[t.0] {
+                Some(n) => {
+                    *t = ToleranceId(n);
+                    true
+                }
+                None => false,
+            },
+            _ => true,
+        }
+    };
+    planned.notes.retain_mut(|n| owner(&mut n.on));
+    planned.attributes.retain_mut(|a| owner(&mut a.on));
+    said
+}
+
 /// One part to write, as planned.
 struct Planned<'a> {
     loaded: &'a LoadedPart,
@@ -550,7 +1196,97 @@ struct Planned<'a> {
 struct Lines {
     written: Vec<String>,
     not_written: Vec<String>,
+    waiting: Vec<Waiting>,
     warnings: Vec<String>,
+    conveyed_depth_spans: Vec<(DepthPlane, DepthPlane, f64)>,
+    answer_skips: std::collections::BTreeMap<String, String>,
+}
+
+impl Lines {
+    /// Report an unwritten approval: it remains open.
+    fn record_unwritten_approval(&mut self, id: &str, answer: &Json) {
+        let value = crate::choices::short_repr(answer, 6);
+        let reason = self.answer_skips.get(id).map_or(
+            "the plan supplied no writable PMI on this feature",
+            String::as_str,
+        );
+        self.not_written
+            .push(format!("answer {id} ({value}): {reason}; remains open"));
+    }
+}
+
+fn general_size_question(row: &Map<String, Json>) -> Option<String> {
+    if row.get("kind")?.as_str()? != "size" || !truthy(row.get("general")) {
+        return None;
+    }
+    let feature = row.get("feature")?.as_str()?;
+    let kind = match feature.split_once(':')?.0 {
+        "turned_steps" => "diameter.fit",
+        "holes" => "hole.function",
+        family if family.starts_with("hole_patterns.") => "hole.function",
+        _ => return None,
+    };
+    Some(format!("{kind}:{feature}"))
+}
+
+fn general_dimension_label(row: &Map<String, Json>) -> String {
+    let faces = face_list(row.get("faces"));
+    let value = |key| {
+        row.get(key)
+            .and_then(Json::as_f64)
+            .map_or_else(|| "without a value".into(), pyfmt::g)
+    };
+    match row.get("kind").and_then(Json::as_str) {
+        Some("size") => {
+            let feature = row.get("feature").and_then(Json::as_str).unwrap_or("");
+            let on = if feature.is_empty() {
+                String::new()
+            } else {
+                format!(" on {feature}")
+            };
+            format!("general size {}{on} faces {faces}", value("nominal"))
+        }
+        Some("location") => format!(
+            "general location {} to faces {faces} from faces {}",
+            value("distance"),
+            face_list(row.get("reference"))
+        ),
+        kind => format!("general {} on faces {faces}", kind.unwrap_or("row")),
+    }
+}
+
+fn general_count_line(count: usize) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} dimension{plural} under the general tolerance")
+}
+
+/// The upgrade can keep a measurement but add planner metadata and round its nominal.
+fn same_general_measurement(old: &Map<String, Json>, new: &Map<String, Json>) -> bool {
+    let key = match old.get("kind").and_then(Json::as_str) {
+        Some("size") => "nominal",
+        Some("location") => "distance",
+        _ => return old == new,
+    };
+    let same_faces = |left, right| {
+        let sorted = |faces| {
+            let mut ids = face_ids(faces);
+            if let Some(ids) = &mut ids {
+                ids.sort_unstable();
+            }
+            ids
+        };
+        sorted(old.get(left)) == sorted(new.get(right))
+    };
+    old.get("kind") == new.get("kind")
+        && (same_faces("faces", "faces") && same_faces("reference", "reference")
+            || key == "distance"
+                && same_faces("faces", "reference")
+                && same_faces("reference", "faces"))
+        && old
+            .get(key)
+            .and_then(Json::as_f64)
+            .zip(new.get(key).and_then(Json::as_f64))
+            .is_some_and(|(a, b)| (a - b).abs() <= 0.0000005)
 }
 
 /// Writes `jobs` and verifies the result by reading it back: the file's bytes and the report
@@ -558,28 +1294,83 @@ struct Lines {
 fn write_verified(
     jobs: &[Job<'_>],
     extra: &[AttributeSet],
+    replace: Replace,
 ) -> Result<(Vec<u8>, WriteReport), WriteError> {
     // Every write_verified caller first rejects empty jobs; a session supplies exactly one job.
     let first = jobs[0].0;
     let bytes: &[u8] = &first.bytes;
     let original = Source::of(bytes)?;
+    // ADR P11: the file's PMI is the only copy. A save never cleans and re-plans: every
+    // requirement in the file stays, whoever wrote it, and what the answers add is appended
+    // (Add). Only Specify's bookkeeping on a part it wrote (the stored answers and the
+    // characteristic-number record) is replaced, by a scoped Add that keeps every other item.
     let mut scoped = Vec::new();
-    for (loaded, _, _) in jobs {
-        if resume::scoped(&original.doc, loaded.binding.part)
-            && resume::answers_for(loaded)
-                .map_err(|e| WriteError::Failed(e.to_string()))?
-                .is_some()
-        {
-            scoped.push(loaded.binding.part);
+    let mut keep = std::collections::BTreeMap::new();
+    // Only Specify's marked bookkeeping and legacy caller extras go. An unmarked copy of stored answers (an older
+    // engine's, or another tool's) stays untouched; the payload written now carries
+    // `pmi_scope`, so it is the one read. What gives way whoever wrote it (`bookkeeping`, by
+    // part) is only a general tolerance the intent replaces.
+    let mut bookkeeping = std::collections::BTreeMap::new();
+    let mut cleaning = Vec::new();
+    for &(loaded, intent, answers) in jobs {
+        let part = loaded.binding.part;
+        let resumed = resume::has_answers(loaded).map_err(|e| WriteError::Failed(e.to_string()))?;
+        let has_saved = resumed
+            || (answers.is_some() && resume::stored_with_form(&original.doc).contains_key(&part));
+        if has_saved && original.has_pmi(part) {
+            scoped.push(part);
+            cleaning.push(part);
+            let before = &original.read.parts[part];
+            let mut kept = requirements(before);
+            let provenance = &original.read.provenance.parts[part];
+            // A caller marker identifies the complete replaceable payload. Older files
+            // shared the regular marker with engine attributes. Preserve those unless
+            // this caller explicitly supplies a replacement for the same property.
+            for (i, set) in before.attributes.iter().enumerate() {
+                let ids = &provenance.attributes[i];
+                let replaces = extra.iter().any(|e| e.name == set.name && e.on == set.on);
+                if provenance::caller_attribute(&original.doc, ids)
+                    || (replaces && provenance::marked(&original.doc, ids, "attribute"))
+                {
+                    kept.remove(&("attributes".to_string(), i));
+                }
+            }
+            keep.insert(part, kept);
+        }
+        // Only an explicit change replaces the file's general tolerance (#228: "Change
+        // replaces the table"), whoever wrote it; every other item stays byte for byte. A raw
+        // intent that differs is refused by `part_pmi`.
+        let replaced = if replace == Replace::GeneralTolerance {
+            general_giving_way(
+                loaded,
+                intent,
+                &original.read.parts[part],
+                &original.read.provenance.parts[part],
+                &original.doc,
+            )?
+        } else {
+            BTreeSet::new()
+        };
+        if !replaced.is_empty() {
+            if !cleaning.contains(&part) {
+                cleaning.push(part);
+                keep.insert(part, every_item(&original.read.parts[part]));
+            }
+            bookkeeping.insert(part, replaced);
         }
     }
-    let cleaned = if scoped.is_empty() {
+    let cleaned = if cleaning.is_empty() {
         None
     } else {
-        Some(Source::of(
-            &provenance::without_owned(&original.doc, &original.read, &scoped)
-                .map_err(WriteError::Refused)?,
-        )?)
+        let bytes = provenance::without_owned_except(
+            &original.doc,
+            &original.read,
+            &cleaning,
+            &keep,
+            &bookkeeping,
+        )
+        .map_err(WriteError::Refused)?;
+        Some(Source::of(&bytes)?)
     };
     let source = cleaned.as_ref().unwrap_or(&original);
     let failed = |e: crate::features::FeatureError| WriteError::Failed(e.to_string());
@@ -598,7 +1389,7 @@ fn write_verified(
             let current = if k >= first.part_count {
                 None
             } else if let Some((l, _, _)) = jobs.iter().find(|(l, _, _)| l.binding.part == k) {
-                resume::answers_for(l).map_err(failed)?
+                resume::has_answers(l).map_err(failed)?.then_some(())
             } else {
                 let load_failed = |e: part::LoadError| WriteError::Failed(e.to_string());
                 if file.is_none() {
@@ -612,7 +1403,7 @@ fn write_verified(
                     .expect("read above")
                     .load(Some(k))
                     .map_err(load_failed)?;
-                resume::answers_for(&l).map_err(failed)?
+                resume::has_answers(&l).map_err(failed)?.then_some(())
             };
             if current.is_none() {
                 stale.push(k.to_string());
@@ -621,7 +1412,7 @@ fn write_verified(
         if !stale.is_empty() {
             return invalid(format!(
                 "the answers stored for part(s) {} are not for this assembly's parts: it has \
-                 changed since specify-core wrote it",
+                 changed since specify-pmi wrote it",
                 stale.join(", ")
             ));
         }
@@ -629,41 +1420,173 @@ fn write_verified(
         // (haecceity's replace touches only the parts written), so it need not be written
         // again with these; Python's refusal ("write them again with these") is not kept.
     }
-    // Bare/legacy resumed parts use Replace (Q18). Scoped resumed Add parts keep
-    // the foreign baseline above and use Add; only marked requirements were removed.
-    // Unselected assembly parts remain untouched (D3).
-    let mut modes = Vec::new();
-    for (loaded, _, _) in jobs {
-        let foreign = source.has_pmi(loaded.binding.part)
-            && (scoped.contains(&loaded.binding.part)
-                || resume::answers_for(loaded).map_err(failed)?.is_none());
-        modes.push(if foreign { Mode::Add } else { Mode::Replace });
-    }
+    // A part with PMI is added to (ADR P11); a bare part, or one holding only its stored
+    // answers, is written by replace. Unselected assembly parts remain untouched (D3).
+    let modes: Vec<Mode> = jobs
+        .iter()
+        .map(|(loaded, _, _)| {
+            if source.has_pmi(loaded.binding.part) {
+                Mode::Add
+            } else {
+                Mode::Replace
+            }
+        })
+        .collect();
 
     let mut planned = Vec::new();
     for (&(loaded, intent, answers), &mode) in jobs.iter().zip(&modes) {
+        let mut approved_intent;
+        let intent = if let Some(answers) = answers.filter(|a| a.values().any(|v| v == "general")) {
+            approved_intent = intent.clone();
+            for row in &mut approved_intent.general {
+                if let Some(id) = general_size_question(row)
+                    && answers.get(&id).is_some_and(|v| v == "general")
+                {
+                    row.insert("question".into(), Json::from(id));
+                }
+            }
+            &approved_intent
+        } else {
+            intent
+        };
         // The binding was checked against these same bytes' parts; Source::of verifies reader counts.
         let before = &source.read.parts[loaded.binding.part];
-        let (mut pmi, mut lines) = part_pmi(loaded, intent, before, mode)?;
+        let (mut pmi, mut lines, made) = if mode == Mode::Add {
+            part_pmi_added(loaded, intent, before)?
+        } else {
+            let mut made = Vec::new();
+            let (pmi, lines) = part_pmi_observed(
+                loaded,
+                intent,
+                before,
+                Mode::Replace,
+                &[],
+                &mut |_, _, r| made.push(r.clone()),
+            )?;
+            (pmi, lines, made)
+        };
         if let Some(bom) = intent.part.get("bom").and_then(Json::as_object) {
             for (key, value) in bom {
                 lines.written.push(format!("BOM {key} {value}"));
             }
         }
-        let payload = match answers {
-            Some(answers) => {
-                let mut saved = answers.clone();
+        let preserve_without_answers = answers.is_none()
+            && (mode == Mode::Replace || cleaning.contains(&loaded.binding.part))
+            && resume::stored_with_form(&original.doc).contains_key(&loaded.binding.part);
+        let empty_answers = Map::new();
+        let payload = match answers.or_else(|| preserve_without_answers.then_some(&empty_answers)) {
+            Some(given_answers) => {
+                let mut saved = given_answers.clone();
+                saved.remove(crate::answer_file::META);
                 saved.remove(crate::characteristics::CARRY);
                 saved.remove(crate::bom::CARRY);
                 saved.retain(|key, _| !key.starts_with("bom."));
-                let mut payload = resume::payload(loaded, &saved).map_err(failed)?;
-                if mode == Mode::Add || scoped.contains(&loaded.binding.part) {
-                    payload["pmi_scope"] = Json::String(PMI_PROVENANCE.into());
+                // ADR P11: only what leaves no PMI behind is stored; the file states the rest.
+                // What the file stored already stays unless answered anew: leaving an answer
+                // out removes nothing.
+                // Read as resuming reads them (matched to today's features).
+                let (old_answers, mut held) =
+                    resume::write_state_for(loaded, &original.doc).map_err(failed)?;
+                let mut kept: Map<String, Json> = old_answers
+                    .as_ref()
+                    .map(|old| {
+                        crate::feature_table::storable(old)
+                            .into_iter()
+                            .filter(|(id, _)| !id.starts_with('_') && !id.starts_with("bom."))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                // D11 (#126): an answer whose question is not asked (an `unasked` row: given
+                // now, or stored and dropped on reopening) is reported in not_written and not
+                // stored, so it is never carried silently.
+                let unasked: std::collections::BTreeSet<&str> = intent
+                    .requirements
+                    .iter()
+                    .filter(|r| r.get("kind").and_then(Json::as_str) == Some(crate::rules::UNASKED))
+                    .filter_map(|r| r.get("answer").and_then(Json::as_str))
+                    .collect();
+                kept.retain(|id, _| !unasked.contains(id.as_str()));
+                // A failed PMI approval stays open, even if the planner produced no
+                // requirement for it.
+                for id in
+                    unwritten_approvals(loaded, &saved, &made, &pmi, &unasked, &intent.general)
+                {
+                    let answer = &saved[&id];
+                    if kept.get(&id) == Some(answer)
+                        && crate::feature_table::is_datum_size_approval(&id, answer)
+                    {
+                        continue;
+                    }
+                    lines.record_unwritten_approval(&id, answer);
                 }
-                pmi.attributes.push(resume::attribute_set(&payload));
-                Some(payload)
+                // An answer given now replaces the stored one, whatever its value.
+                let now = crate::feature_table::storable(&saved);
+                for (id, value) in &saved {
+                    match now.get(id).filter(|_| !unasked.contains(id.as_str())) {
+                        Some(_) => {
+                            kept.insert(id.clone(), value.clone());
+                        }
+                        None if kept.get(id) == Some(value)
+                            && crate::feature_table::is_datum_size_approval(id, value) => {}
+                        None => {
+                            kept.shift_remove(id);
+                        }
+                    }
+                }
+                kept.shift_remove(crate::answer_file::META);
+                // Every stored answer that writes a requirement is one that wrote nothing.
+                let no_pmi: Vec<Json> = kept
+                    .iter()
+                    .filter(|(id, v)| {
+                        crate::feature_table::is_requirement(id)
+                            && !crate::feature_table::leaves_nothing(v)
+                    })
+                    .map(|(id, _)| Json::from(id.as_str()))
+                    .collect();
+                let saved_input = saved;
+                let saved = kept;
+                held.retain(|u| !saved_input.contains_key(&u.id));
+                if !held.is_empty()
+                    && !saved_input.is_empty()
+                    && let Ok(analysis) = crate::api::analyse(loaded)
+                {
+                    let answered_set: std::collections::BTreeSet<String> =
+                        saved_input.keys().cloned().collect();
+                    held.retain(|u| {
+                        !crate::rules::unresolved_id_resolved_by(
+                            &analysis,
+                            &u.id,
+                            &answered_set,
+                            &saved_input,
+                        )
+                    });
+                }
+                // Carry blocks on questions not asked now (#126) are kept beside the answers,
+                // never inside them: older builds refuse `_specify` among answers.
+                let blocks = match answers {
+                    Some(a) => crate::answer_file::unresolved(a),
+                    None => old_answers
+                        .as_ref()
+                        .map(crate::answer_file::unresolved)
+                        .unwrap_or_default(),
+                };
+                if answers.is_none() && saved.is_empty() && held.is_empty() && blocks.is_empty() {
+                    None
+                } else {
+                    let mut payload = resume::payload(loaded, &saved).map_err(failed)?;
+                    resume::write_held_to_payload(&mut payload, &held);
+                    if !no_pmi.is_empty() {
+                        payload[crate::feature_table::NO_PMI] = Json::Array(no_pmi);
+                    }
+                    if !blocks.is_empty() {
+                        payload[resume::UNRESOLVED] = Json::Object(blocks);
+                    }
+                    payload["pmi_scope"] = Json::String(PMI_PROVENANCE.into());
+                    pmi.attributes.push(resume::attribute_set(&payload));
+                    Some(payload)
+                }
             }
-            _ => None,
+            None => None,
         };
         pmi.attributes.extend_from_slice(extra);
         crate::characteristics::allocate(
@@ -673,15 +1596,25 @@ fn write_verified(
             &original.read.provenance.parts[loaded.binding.part],
             &original.doc,
             answers,
-            if scoped.contains(&loaded.binding.part) {
-                crate::characteristics::Allocation::Scoped
-            } else if mode == Mode::Replace {
+            if mode == Mode::Replace {
                 crate::characteristics::Allocation::Replace
             } else {
                 crate::characteristics::Allocation::Add
             },
         )
         .map_err(WriteError::Invalid)?;
+        // The number record was taken off with the stored answers; with nothing new to
+        // number, the file's record is written back as it was.
+        let property = |set: &AttributeSet| set.name == crate::characteristics::PROPERTY;
+        if scoped.contains(&loaded.binding.part) && !pmi.attributes.iter().any(property) {
+            pmi.attributes.extend(
+                original.read.parts[loaded.binding.part]
+                    .attributes
+                    .iter()
+                    .filter(|set| property(set))
+                    .cloned(),
+            );
+        }
         if mode == Mode::Replace || scoped.contains(&loaded.binding.part) {
             let mut retired = crate::characteristics::retired(
                 &original.read.parts[loaded.binding.part],
@@ -697,6 +1630,26 @@ fn write_verified(
                     &source.read.provenance.parts[loaded.binding.part],
                 );
                 retired.retain(|n| !foreign.iter().any(|c| c.number == *n));
+            }
+            if !lines.conveyed_depth_spans.is_empty() {
+                for c in crate::characteristics::read_parsed(
+                    &original.doc,
+                    &original.read.parts[loaded.binding.part],
+                    &original.read.provenance.parts[loaded.binding.part],
+                ) {
+                    if retired.contains(&c.number)
+                        && c.r#type == "Location_LinearDistance"
+                        && let (Some(from), Some(to)) = (
+                            DepthPlane::of(&loaded.part, &c.reference),
+                            DepthPlane::of(&loaded.part, &c.faces),
+                        )
+                        && lines.conveyed_depth_spans.iter().any(|(a, b, _)| {
+                            a.same(&from) && b.same(&to) || a.same(&to) && b.same(&from)
+                        })
+                    {
+                        lines.warnings.push(format!("retired characteristic {}: legacy General plane span is conveyed by straight depth", c.number));
+                    }
+                }
             }
             if !retired.is_empty() {
                 lines.warnings.push(format!(
@@ -721,7 +1674,7 @@ fn write_verified(
         .iter()
         .map(|p| (PartId(p.loaded.binding.part), p.pmi.clone()))
         .collect();
-    let back = write_by_modes(source, &items, &modes)?;
+    let (back, kernel_report) = write_by_modes(source, &items, &modes, extra)?;
     verify(source, &items, &modes, &back)?;
     let stored = resume::stored(&back);
     for p in &planned {
@@ -752,6 +1705,24 @@ fn write_verified(
                     &source.doc,
                 )
         });
+    // ADR P11: a save whose result states exactly what the file did (the same PMI, answers
+    // and number history: nothing was added) keeps the file's bytes, whatever mix of Add and
+    // Replace parts it wrote (a part written by Replace keeps them only when all its items
+    // carry their provenance, as above).
+    let adds_nothing = !unchanged
+        && Source::of(&back).is_ok_and(|after| {
+            items.iter().zip(&modes).all(|((part, _), mode)| {
+                differences_as_stated(&original.read.parts[part.0], &after.read.parts[part.0])
+                    .is_empty()
+                    && (*mode == Mode::Add
+                        || provenance::all(
+                            &original.read.parts[part.0],
+                            &original.read.provenance.parts[part.0],
+                            &original.doc,
+                        ))
+            })
+        });
+    let unchanged = unchanged || adds_nothing;
     let back = if unchanged { bytes.to_vec() } else { back };
     let back = if jobs
         .iter()
@@ -768,12 +1739,25 @@ fn write_verified(
         back
     };
 
+    // Unchanged PMI keeps the original records instead of the verified replacement candidate.
+    // Drop all kernel edit diagnostics: no candidate carriers or presentation were emitted.
+    let kernel_report = if unchanged {
+        KernelWriteReport::default()
+    } else {
+        kernel_report
+    };
     // In an assembly written together, each line says which part it is of.
     let mut report = WriteReport {
         output: first.path.clone(),
         written: Vec::new(),
         not_written: Vec::new(),
+        waiting: Vec::new(),
         warnings: Vec::new(),
+        geometry_carrier_exemptions: kernel_report.geometry_carrier_exemptions,
+        presentation_warnings: kernel_report.presentation_warnings,
+        preserved_normalizations: kernel_report.preserved_normalizations,
+        retained_shared: kernel_report.retained_shared,
+        saved_view_findings: kernel_report.saved_view_findings,
     };
     for p in planned {
         let prefix = if jobs.len() > 1 {
@@ -801,18 +1785,20 @@ fn write_by_modes(
     source: &Source,
     items: &[(PartId, PartPmi)],
     modes: &[Mode],
-) -> Result<Vec<u8>, WriteError> {
+    extra: &[AttributeSet],
+) -> Result<(Vec<u8>, KernelWriteReport), WriteError> {
     let policy = PresentationPolicy::RemovePresentation;
     let refused = |e: pmi::write::WriteError| match e {
-        pmi::write::WriteError::Edition { .. } | pmi::write::WriteError::Refused(_) => {
-            WriteError::Refused(e.to_string())
-        }
+        pmi::write::WriteError::Edition { .. }
+        | pmi::write::WriteError::Refused(_)
+        | pmi::write::WriteError::AddPreservation { .. } => WriteError::Refused(e.to_string()),
         pmi::write::WriteError::Invalid { .. } => WriteError::Invalid(e.to_string()),
         other => WriteError::Failed(format!("haecceity could not write the PMI: {other}")),
     };
     let defs = source.defs.as_slice();
     // The file written so far, when an edit has been applied.
     let mut written: Option<Vec<u8>> = None;
+    let mut report = KernelWriteReport::default();
     for mode in [Mode::Replace, Mode::Add] {
         let these: Vec<(PartId, PartPmi)> = items
             .iter()
@@ -884,13 +1870,63 @@ fn write_by_modes(
             None
         };
         let current = upgraded.as_ref().unwrap_or(current);
-        let (mut edit, _) = pmi::write(current, defs, &these, mode, policy).map_err(refused)?;
-        if mode == Mode::Replace {
-            // Python's own form of stored answers is not PMI haecceity reads (it reports it as
-            // not modelled and keeps it), so a replace takes it out here: the answers stored
-            // now are the only ones.
-            for (part, _) in &these {
-                // these retains the same validated part ids; replace edits do not change geometry or definitions.
+        let (mut edit, kernel_report) = pmi::write::write_with_layout(
+            current,
+            defs,
+            &these,
+            mode,
+            policy,
+            &crate::pmi_scene::balloon_layout(),
+        )
+        .map_err(refused)?;
+        report.geometry_carrier_exemptions.extend(
+            kernel_report
+                .geometry_carrier_exemptions
+                .iter()
+                .map(|e| GeometryCarrierExemption {
+                    part: e.part.0,
+                    condition: e.condition.into(),
+                    aspect: e.aspect,
+                    feature: e.feature,
+                }),
+        );
+        report
+            .presentation_warnings
+            .extend(kernel_report.presentation_warnings);
+        report.preserved_normalizations.extend(
+            kernel_report
+                .preserved_normalizations
+                .into_iter()
+                .map(|(id, normalization)| PreservedNormalization {
+                    id,
+                    normalization: normalization.into(),
+                }),
+        );
+        report.retained_shared.extend(kernel_report.retained_shared);
+        report
+            .saved_view_findings
+            .extend(
+                kernel_report
+                    .saved_view_findings
+                    .iter()
+                    .map(|f| SavedViewFinding {
+                        kind: f.kind.as_str().into(),
+                        part: f.part.map(|p| p.0),
+                        ids: f.ids.clone(),
+                        entity: f.entity.clone(),
+                        detail: f.detail.clone(),
+                    }),
+            );
+        // AddPreservation is a refusal, never a reason to retry with Replace:
+        // Replace would re-author the caller's foreign PMI.
+        // Python's own form of stored answers is not PMI haecceity reads (it reports it as
+        // not modelled and keeps it), so a replace, or an add that stores answers anew, takes
+        // it out here: the answers stored now are the only ones. An unmarked copy in
+        // haecceity's form (a user defined attribute) is not Python's and stays untouched;
+        // the payload written now is the one read (`pmi_scope`).
+        for (part, pmi) in &these {
+            if mode == Mode::Replace || pmi.attributes.iter().any(resume::is_answers) {
+                // these retains the same validated part ids; edits do not change geometry or definitions.
                 for id in python_answers(current, &defs[part.0]) {
                     edit.remove(id);
                 }
@@ -901,7 +1937,29 @@ fn write_by_modes(
             .map_err(|e| WriteError::Failed(format!("haecceity could not apply the edit: {e}")))?;
         let after =
             Document::parse(applied.bytes).map_err(|e| WriteError::Failed(e.to_string()))?;
-        let marker_edit = provenance::mark_new(current, &after);
+        let mut caller_links = BTreeSet::new();
+        if !extra.is_empty() {
+            let read = crate::pmi_read::read(&after, defs)
+                .map_err(|e| WriteError::Failed(e.to_string()))?;
+            for (part, _) in &these {
+                let attributes = &read.parts[part.0].attributes;
+                let provenance = &read.provenance.parts[part.0].attributes;
+                for (set, ids) in attributes.iter().zip(provenance) {
+                    if extra
+                        .iter()
+                        .any(|e| e.name == set.name && e.items == set.items)
+                    {
+                        caller_links.extend(ids.iter().copied().filter(|&id| {
+                            current.get(id).is_none()
+                                && matches!(after.get(id), Some(p21::RawEntity::Simple { name, .. })
+                                    if name == "PROPERTY_DEFINITION_REPRESENTATION")
+                        }));
+                    }
+                }
+            }
+        }
+        let mut marker_edit = provenance::mark_new(current, &after, &caller_links);
+        name_depth_points(current, &after, defs, &mut marker_edit)?;
         let marked = after
             .apply(&marker_edit)
             .map_err(|e| WriteError::Failed(format!("cannot mark written PMI: {e}")))?;
@@ -917,7 +1975,97 @@ fn write_by_modes(
         );
     }
     // jobs is checked nonempty and every edit group assigns written before reaching this return.
-    Ok(written.expect("at least one part is written"))
+    Ok((written.expect("at least one part is written"), report))
+}
+
+/// The pinned kernel has no feature-name field. Find our newly written depth
+/// endpoints through their dimension plans and provenance, without embedding a
+/// private discovery tag in the STEP geometry.
+fn name_depth_points(
+    before: &Document,
+    after: &Document,
+    defs: &[PartDefinition],
+    edit: &mut p21::Edit,
+) -> Result<(), WriteError> {
+    if !after.iter().any(|(id, e)| {
+        before.get(id).is_none()
+            && matches!(e,RawEntity::Simple{name,..} if name=="DERIVED_SHAPE_ASPECT")
+    }) {
+        return Ok(());
+    }
+    let read = crate::pmi_read::read(after, defs).map_err(|e| WriteError::Failed(e.to_string()))?;
+    fn points(p: &PartPmi, f: FeatureId, out: &mut BTreeSet<usize>) {
+        match &p.features[f.0] {
+            Feature::Group { members, .. } => {
+                for &m in members {
+                    points(p, m, out);
+                }
+            }
+            Feature::Derived {
+                geometry: Some(g), ..
+            } if p.derived_geometry[g.0].supplemental.iter().any(|g| {
+                p.geometry[g.0]
+                    .item
+                    .leaves
+                    .iter()
+                    .any(|(name, _)| name == "CARTESIAN_POINT")
+            }) =>
+            {
+                out.insert(f.0);
+            }
+            _ => {}
+        }
+    }
+    for (part, p) in read.parts.iter().enumerate() {
+        let mut endpoints = BTreeSet::new();
+        for a in p
+            .attributes
+            .iter()
+            .filter(|a| a.name == "specify dimension plan")
+        {
+            let Some(NoteOwner::Dimension(d)) = a.on else {
+                continue;
+            };
+            let Some(plan) = a.items.iter().find_map(|(k, v)| match v {
+                AttributeValue::Text(s) if k == "requirement" => {
+                    serde_json::from_str::<crate::dimensioning::Planned>(s).ok()
+                }
+                _ => None,
+            }) else {
+                continue;
+            };
+            if !crate::dimensioning::is_straight_depth(&plan.required.kind) {
+                continue;
+            }
+            if let DimensionKind::Location { from, to, .. } = p.dimensions[d.0].kind {
+                points(p, from, &mut endpoints);
+                points(p, to, &mut endpoints);
+            }
+        }
+        for f in endpoints {
+            for &id in &read.provenance.parts[part].features[f] {
+                if before.get(id).is_some() {
+                    continue;
+                }
+                let Some(RawEntity::Simple {
+                    name, attributes, ..
+                }) = after.get(id)
+                else {
+                    continue;
+                };
+                if name == "DERIVED_SHAPE_ASPECT"
+                    && attributes.first() == Some(&Attribute::String(String::new()))
+                {
+                    let mut record = after.get(id).unwrap().clone();
+                    if let RawEntity::Simple { attributes, .. } = &mut record {
+                        attributes[0] = Attribute::String("axis point".into());
+                    }
+                    edit.replace(id, record);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The instances of Python's form of stored answers on `part` (`PROPERTY_DEFINITION('pmi-assist
@@ -932,12 +2080,15 @@ fn python_answers(doc: &Document, part: &PartDefinition) -> Vec<u64> {
     };
     let mut out = Vec::new();
     for &pdef in doc.referrers(part.product_definition) {
-        let Some(("PROPERTY_DEFINITION", [Attribute::String(n), _, Attribute::EntityRef(pd)])) =
+        let Some(("PROPERTY_DEFINITION", [Attribute::String(n), d, Attribute::EntityRef(pd)])) =
             simple(pdef)
         else {
             continue;
         };
-        if n != resume::NAME || *pd != part.product_definition {
+        // haecceity's form (`resume::attribute_set`) is described as a user defined attribute;
+        // only Python's own form is taken out.
+        let haecceity_form = matches!(d, Attribute::String(d) if d == "user defined attribute");
+        if n != resume::NAME || haecceity_form || *pd != part.product_definition {
             continue;
         }
         let pdrs = doc.referrers(pdef);
@@ -969,6 +2120,170 @@ fn python_answers(doc: &Document, part: &PartDefinition) -> Vec<u64> {
     out
 }
 
+/// How near a derived axis's point must read back to the one written, in mm: the writer's own
+/// check of a deriving cylinder (its radius) and haecceity's cross-check of derived geometry.
+const DERIVED_POINT_NEAR: f64 = 1e-7;
+
+/// `written` with each derived geometry's point and direction as `read` states them, where `read`
+/// has the same derived geometry (kind, deriving faces, the same direction) at a point within
+/// [`DERIVED_POINT_NEAR`]:
+/// the reader recomputes that point from the cylinder, so it is compared as a number, never as
+/// the reader happens to spell it (#308). Anything else is left to be reported.
+fn with_read_points(written: &PartPmi, read: &PartPmi) -> PartPmi {
+    let mut out = written.clone();
+    for d in &mut out.derived_geometry {
+        let near = read.derived_geometry.iter().find(|r| {
+            r.kind == d.kind
+                && r.deriving_faces == d.deriving_faces
+                // A unit vector, read back as the reader spells it ("0" for "0."): as numbers.
+                && r.direction
+                    .0
+                    .iter()
+                    .zip(&d.direction.0)
+                    .all(|(a, b)| (a.to_f64() - b.to_f64()).abs() <= 1e-12)
+                && r.point
+                    .iter()
+                    .zip(&d.point)
+                    .all(|(a, b)| (a.mm() - b.mm()).abs() <= DERIVED_POINT_NEAR)
+        });
+        if let Some(r) = near {
+            d.point = r.point.clone();
+            d.direction = r.direction.clone();
+        }
+    }
+    out
+}
+
+/// `new`, to be added to `old`, with each datum the file already states as a group of features
+/// (NIST FTC-07's A, one member per face) stated by that group. The intent gives such a datum its
+/// faces alone, and haecceity's add resolves it to the file's when they are the same faces. Every
+/// item on the datum's feature is read back on the group. A datum on other faces stays as given,
+/// and so does one whose feature a tolerance is on: one flatness over three faces together is
+/// more than three faces that are each flat, so writing it on the group is refused.
+fn with_grouped_datums(new: &PartPmi, old: &PartPmi) -> PartPmi {
+    /// Copies the group's member `f`, itself on faces or edges or a group of such. `None` for any
+    /// other: what it names has another number in `out`.
+    fn member(old: &PartPmi, f: FeatureId, out: &mut PartPmi) -> Option<FeatureId> {
+        let copy = match old.features.get(f.0)? {
+            Feature::Items(items)
+                if items
+                    .iter()
+                    .all(|a| matches!(a, Anchor::Face(_) | Anchor::Edge(_))) =>
+            {
+                Feature::Items(items.clone())
+            }
+            Feature::Group { members, kind } => Feature::Group {
+                members: members
+                    .iter()
+                    .map(|&m| member(old, m, out))
+                    .collect::<Option<_>>()?,
+                kind: kind.clone(),
+            },
+            _ => return None,
+        };
+        out.features.push(copy);
+        Some(FeatureId(out.features.len() - 1))
+    }
+    let faces = |p: &PartPmi, f: FeatureId| crate::existing::faces_in_arena(&p.features, &[f]);
+    let mut out = new.clone();
+    for d in &new.datums {
+        let stated = old.datums.iter().find(|o| o.label() == d.label());
+        let (Some(f), Some(g)) = (d.feature(), stated.and_then(|o| o.feature())) else {
+            continue;
+        };
+        let on = faces(old, g);
+        let toleranced = new.tolerances.iter().any(|t| match &t.target {
+            pmi::ToleranceTarget::Feature(x) => *x == f,
+            pmi::ToleranceTarget::Relation {
+                relating, related, ..
+            } => *relating == f || *related == f,
+            _ => false,
+        });
+        if toleranced
+            || !matches!(old.features.get(g.0), Some(Feature::Group { .. }))
+            || on.is_empty()
+            || on != faces(new, f)
+        {
+            continue;
+        }
+        let before = out.features.len();
+        match member(old, g, &mut out) {
+            Some(_) => {
+                if let Some(group) = out.features.pop() {
+                    out.features[f.0] = group;
+                }
+            }
+            None => out.features.truncate(before),
+        }
+    }
+    out
+}
+
+/// The differences that say a feature of part `part` is gone from `read` where it is still in the
+/// file, now also as a part of a larger feature the write added: haecceity's add reuses a shape
+/// aspect of the file for that (NIST STC-07 has some on a hole's edges, which only a graphic
+/// names), and the reader then gives the whole only. The aspect's own instances and everything
+/// that referred to one must have kept their text, the links to graphics among them.
+fn features_joined(source: &Source, part: usize, after: &Document, read: &PartPmi) -> Vec<String> {
+    fn plain(f: &Feature) -> Option<&Vec<Anchor>> {
+        match f {
+            Feature::Items(items)
+                if items
+                    .iter()
+                    .all(|a| matches!(a, Anchor::Face(_) | Anchor::Edge(_))) =>
+            {
+                Some(items)
+            }
+            _ => None,
+        }
+    }
+    let same_text = |id: u64| {
+        let text = |doc: &Document| doc.span(id).map(|s| doc.bytes()[s].to_vec());
+        text(&source.doc).is_some_and(|before| text(after) == Some(before))
+    };
+    // Source::of and `verify` checked that both reads have every part.
+    let (old, ids) = (
+        &source.read.parts[part],
+        &source.read.provenance.parts[part].features,
+    );
+    let had: Vec<&Vec<Anchor>> = old.features.iter().filter_map(plain).collect();
+    let added: Vec<&Vec<Anchor>> = read
+        .features
+        .iter()
+        .filter_map(plain)
+        .filter(|f| !had.contains(f))
+        .collect();
+    let kept = |ids: &Vec<u64>| {
+        !ids.is_empty()
+            && ids.iter().all(|&id| {
+                same_text(id) && source.doc.referrers(id).iter().all(|&by| same_text(by))
+            })
+    };
+    // A difference names what a feature is on, not which one it is: all on the same must be kept.
+    let lost: Vec<&Feature> = old
+        .features
+        .iter()
+        .zip(ids)
+        .filter(|(_, ids)| !kept(ids))
+        .map(|(feature, _)| feature)
+        .collect();
+    let mut out = Vec::new();
+    for feature in &old.features {
+        let Some(items) = plain(feature) else {
+            continue;
+        };
+        let joined = added
+            .iter()
+            .any(|whole| whole.len() > items.len() && items.iter().all(|a| whole.contains(a)));
+        if joined && !lost.contains(&feature) {
+            let mut alone = PartPmi::default();
+            alone.features.push(feature.clone());
+            out.extend(differences_as_stated(&alone, &PartPmi::default()));
+        }
+    }
+    out
+}
+
 /// Checks the file `back` (read from disk) against what was written (the stand-in for upstream
 /// need U7, `quiddity pmi write`'s check restated): the parts and their faces are unchanged; a
 /// part written by replace reads back as exactly what was written, and nothing the reader
@@ -985,7 +2300,7 @@ fn verify(
         |why: String| VerificationError(format!("the file written does not read back: {why}"));
     let after_defs = read_part_definitions(back).map_err(|e| fail(e.to_string()))?;
     let after_doc = Document::parse(back.to_vec()).map_err(|e| fail(e.to_string()))?;
-    let after = pmi::read(&after_doc, &after_defs).map_err(|e| fail(e.to_string()))?;
+    let after = crate::pmi_read::read(&after_doc, &after_defs).map_err(|e| fail(e.to_string()))?;
     let (defs, before) = (&source.defs, &source.read);
     let mut problems: Vec<String> = Vec::new();
     if after_defs.len() != defs.len() || after.parts.len() != defs.len() {
@@ -1016,6 +2331,7 @@ fn verify(
                     .map(|d| format!("part {i} (not written): {d}")),
             ),
             Some((new, Mode::Add)) => {
+                let new = &with_grouped_datums(&with_read_points(new, read), old);
                 let keys = |p: &PartPmi| differences_as_stated(&PartPmi::default(), p);
                 let shared: BTreeSet<String> = keys(old)
                     .into_iter()
@@ -1024,12 +2340,40 @@ fn verify(
                             || k.starts_with("datum only in the second: ")
                     })
                     .collect();
+                // A planned datum whose letter the file sets up by targets resolves to the
+                // file's datum (haecceity's add, on the faces its targets lie on): nothing new.
+                let on_targets: Vec<String> = old
+                    .datums
+                    .iter()
+                    .filter(|d| !d.targets().is_empty())
+                    .map(|d| format!("datum only in the second: {} ", d.label().as_str()))
+                    .collect();
                 let mut expected: Vec<String> = keys(new)
                     .into_iter()
                     .filter(|k| !shared.contains(k))
+                    .filter(|k| !on_targets.iter().any(|t| k.starts_with(t.as_str())))
                     .collect();
+                // Its planned datum feature is written only when something else names it.
+                let unwritten: BTreeSet<String> = new
+                    .datums
+                    .iter()
+                    .filter(|d| {
+                        old.datums
+                            .iter()
+                            .any(|o| o.label() == d.label() && !o.targets().is_empty())
+                    })
+                    .filter_map(|d| new.features.get(d.feature()?.0))
+                    .flat_map(|f| {
+                        let mut alone = PartPmi::default();
+                        alone.features.push(f.clone());
+                        keys(&alone)
+                    })
+                    .collect();
+                let mut joined = features_joined(source, i, &after_doc, read);
                 for d in differences_as_stated(old, read) {
-                    if !d.contains(" only in the second: ") {
+                    if let Some(at) = joined.iter().position(|k| *k == d) {
+                        joined.remove(at);
+                    } else if !d.contains(" only in the second: ") {
                         problems.push(format!("part {i}: lost: {d}"));
                     } else if let Some(at) = expected.iter().position(|k| *k == d) {
                         expected.remove(at);
@@ -1040,10 +2384,12 @@ fn verify(
                 problems.extend(
                     expected
                         .into_iter()
+                        .filter(|k| !unwritten.contains(k))
                         .map(|k| format!("part {i}: written but not read back: {k}")),
                 );
             }
             Some((new, _)) => {
+                let new = &with_read_points(new, read);
                 problems.extend(
                     differences_as_stated(new, read)
                         .into_iter()
@@ -1094,17 +2440,253 @@ fn verify(
 // Intent → PartPmi
 // ---------------------------------------------------------------------------------------------
 
-/// A number of the intent as a decimal in millimetres, written as Part 21 writes a REAL (the
-/// shortest text that reads back as the number).
-fn mm(x: f64) -> Result<Value, WriteError> {
-    Ok(Value::length(decimal(x)?, LengthUnit::Millimetre))
+/// A length of the intent, `x` millimetres, as a value written in `unit` (the file's length
+/// unit, [`crate::existing::file_length_unit`]): see [`written_decimal`].
+pub(crate) fn mm(x: f64, unit: &LengthUnit) -> Result<Value, WriteError> {
+    Ok(Value::length(written_decimal(x, unit)?, unit.clone()))
 }
 
-fn length(x: f64) -> Result<Length, WriteError> {
-    Ok(Length {
-        value: decimal(x)?,
-        unit: LengthUnit::Millimetre,
+/// [`mm`] as a bare length.
+fn length(x: f64, unit: &LengthUnit) -> Result<Length, WriteError> {
+    Ok(Length::new(written_decimal(x, unit)?, unit.clone()))
+}
+
+/// `x` millimetres stated in `unit`. In millimetres it is the shortest Part 21 text that reads
+/// back as `x` ([`decimal`]), as it always was. In another unit that text is divided by the
+/// unit's exact size in millimetres in exact decimal arithmetic ([`exact_quotient`]), never by
+/// a float: 101.6 mm is `4.` inches and 1.27 mm `0.05`, digit for digit.
+pub(crate) fn written_decimal(x: f64, unit: &LengthUnit) -> Result<Decimal, WriteError> {
+    let in_mm = decimal(x)?;
+    if *unit == LengthUnit::Millimetre {
+        return Ok(in_mm);
+    }
+    let text = exact_quotient(in_mm.as_str(), unit).map_err(WriteError::Invalid)?;
+    Decimal::parse(&text).map_err(|e| WriteError::Invalid(e.0))
+}
+
+/// Places after the point kept, in the written unit, when a length in millimetres has no exact
+/// decimal in that unit: 1e-9 inch (25.4 pm) or 1e-9 foot (0.3 nm), far below any tolerance
+/// or the kernel's own precision. Only inch, foot and an unnamed unit whose size is not a
+/// power of ten can need it: the metric units (µm, cm, m) are powers of ten of the millimetre,
+/// so every quotient in them terminates and none is rounded. An exact quotient is never
+/// rounded: an inch value the intent holds as its ×25.4 (101.6, 1.27) comes back as written.
+const WRITTEN_PLACES: u32 = 9;
+
+/// A decimal as `mantissa × 10^exponent`, with its sign.
+struct ExactDecimal {
+    negative: bool,
+    mantissa: u128,
+    exponent: i64,
+}
+
+/// A Part 21 REAL's text (`-1.27`, `4.`, `1.07E-14`) as an exact decimal; `None` when it is not
+/// one or its digits overflow.
+fn exact_decimal(text: &str) -> Option<ExactDecimal> {
+    let (negative, rest) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (number, exp) = match rest.find(['E', 'e']) {
+        Some(i) => (&rest[..i], rest[i + 1..].parse::<i64>().ok()?),
+        None => (rest, 0),
+    };
+    let (int, frac) = number.split_once('.').unwrap_or((number, ""));
+    if int.is_empty() && frac.is_empty() {
+        return None;
+    }
+    let mut mantissa: u128 = 0;
+    for c in int.chars().chain(frac.chars()) {
+        let digit = c.to_digit(10)?;
+        mantissa = mantissa.checked_mul(10)?.checked_add(u128::from(digit))?;
+    }
+    Some(ExactDecimal {
+        negative,
+        mantissa,
+        exponent: exp.checked_sub(i64::try_from(frac.len()).ok()?)?,
     })
+}
+
+fn gcd(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// The length `mm_text` millimetres (a Part 21 REAL's text) in `unit`, as Part 21 REAL text: the
+/// exact quotient when it terminates, else rounded half-even to [`WRITTEN_PLACES`] places of
+/// `unit`; trailing zeros stripped (`4.`, `0.05`, `0.393700787`). (A rounded quotient never
+/// sits exactly on a tie, which would terminate, so half-even and half-up agree.)
+fn exact_quotient(mm_text: &str, unit: &LengthUnit) -> Result<String, String> {
+    let too_large = || {
+        format!(
+            "{mm_text} mm cannot be stated exactly in {}",
+            unit_label(unit)
+        )
+    };
+    let value = exact_decimal(mm_text).ok_or_else(|| format!("{mm_text:?} is not a decimal"))?;
+    let size = unit.metres();
+    let mut factor = exact_decimal(size.as_str())
+        .filter(|f| f.mantissa != 0 && !f.negative)
+        .ok_or_else(|| format!("{} has no size to convert by", unit_label(unit)))?;
+    factor.exponent += 3; // metres to millimetres
+    // value / factor = (m / d) × 10^(e − f), with m / d in lowest terms.
+    let g = gcd(value.mantissa, factor.mantissa);
+    let (m, d) = (value.mantissa / g, factor.mantissa / g);
+    let e = value.exponent - factor.exponent;
+    let (mut rest, mut twos, mut fives) = (d, 0u32, 0u32);
+    while rest.is_multiple_of(2) {
+        rest /= 2;
+        twos += 1;
+    }
+    while rest.is_multiple_of(5) {
+        rest /= 5;
+        fives += 1;
+    }
+    let ten = |power: u32| 10u128.checked_pow(power);
+    let (mantissa, exponent) = if rest == 1 {
+        // d = 2^twos × 5^fives: m / d = m × 2^(s−twos) × 5^(s−fives) / 10^s exactly.
+        let s = twos.max(fives);
+        let n = 2u128
+            .checked_pow(s - twos)
+            .and_then(|t| 5u128.checked_pow(s - fives).and_then(|f| t.checked_mul(f)))
+            .and_then(|k| m.checked_mul(k))
+            .ok_or_else(too_large)?;
+        (n, e - i64::from(s))
+    } else {
+        // (value / factor) × 10^PLACES = m × 10^shift / d, rounded half-even.
+        let shift = e + i64::from(WRITTEN_PLACES);
+        let power = u32::try_from(shift.unsigned_abs()).map_err(|_| too_large())?;
+        let (num, den) = if shift >= 0 {
+            (ten(power).and_then(|t| m.checked_mul(t)), Some(d))
+        } else {
+            (Some(m), ten(power).and_then(|t| d.checked_mul(t)))
+        };
+        let (Some(num), Some(den)) = (num, den) else {
+            // A divisor beyond u128 leaves a quotient that rounds to zero.
+            if shift < 0 && num.is_some() {
+                return Ok("0.".into());
+            }
+            return Err(too_large());
+        };
+        let (q, r) = (num / den, num % den);
+        let n = match r.cmp(&(den - r)) {
+            std::cmp::Ordering::Less => q,
+            std::cmp::Ordering::Greater => q + 1,
+            std::cmp::Ordering::Equal => q + (q & 1),
+        };
+        (n, -i64::from(WRITTEN_PLACES))
+    };
+    Ok(real_text(value.negative, mantissa, exponent))
+}
+
+/// `±mantissa × 10^exponent` as a plain Part 21 REAL, trailing zeros stripped (`4.`, `0.05`,
+/// `-120.`); zero is `0.`, never `-0.`.
+fn real_text(negative: bool, mut mantissa: u128, mut exponent: i64) -> String {
+    if mantissa == 0 {
+        return "0.".into();
+    }
+    while mantissa.is_multiple_of(10) {
+        mantissa /= 10;
+        exponent += 1;
+    }
+    let digits = mantissa.to_string();
+    let sign = if negative { "-" } else { "" };
+    if exponent >= 0 {
+        let zeros = "0".repeat(usize::try_from(exponent).unwrap_or(0));
+        return format!("{sign}{digits}{zeros}.");
+    }
+    let places = usize::try_from(exponent.unsigned_abs()).unwrap_or(usize::MAX);
+    if digits.len() <= places {
+        format!("{sign}0.{}{digits}", "0".repeat(places - digits.len()))
+    } else {
+        let (int, frac) = digits.split_at(digits.len() - places);
+        format!("{sign}{int}.{frac}")
+    }
+}
+
+/// A requirement's `line`: `{"from": [x, y, z], "to": [x, y, z]}` in mm, two distinct finite
+/// ends.
+pub(crate) fn line_ends(line: &Json) -> Option<([f64; 3], [f64; 3])> {
+    let end = |key: &str| -> Option<[f64; 3]> {
+        let v = line.get(key)?.as_array()?;
+        let xs: Vec<f64> = v.iter().map(Json::as_f64).collect::<Option<_>>()?;
+        let [x, y, z] = xs[..] else { return None };
+        [x, y, z].iter().all(|c| c.is_finite()).then_some([x, y, z])
+    };
+    let (from, to) = (end("from")?, end("to")?);
+    let length = (0..3)
+        .map(|i| (to[i] - from[i]).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    (length > 1e-9).then_some((from, to))
+}
+
+/// A line element as supplemental geometry, as NIST's files state one: a `TRIMMED_CURVE` on a
+/// `LINE` from `from` along the segment, trimmed at parameters 0 and 1, in `unit`.
+fn line_geometry(
+    from: [f64; 3],
+    to: [f64; 3],
+    unit: &haecceity::pmi::LengthUnit,
+) -> Result<pmi::Geometry, WriteError> {
+    use pmi::{GeometryItem, GeometryValue as V};
+    let leaf = |name: &str, values: Vec<V>| {
+        let mut item = GeometryItem::default();
+        item.leaves = vec![(name.into(), values)];
+        V::Item(Box::new(item))
+    };
+    let reals = |xs: [f64; 3]| -> Result<V, WriteError> {
+        Ok(V::List(
+            xs.into_iter()
+                .map(|x| decimal(crate::rules::round(x, 9) + 0.0).map(V::Real))
+                .collect::<Result<_, _>>()?,
+        ))
+    };
+    let length = (0..3)
+        .map(|i| (to[i] - from[i]).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    let direction = [0, 1, 2].map(|i| (to[i] - from[i]) / length);
+    let point = leaf(
+        "CARTESIAN_POINT",
+        vec![
+            V::Text(String::new()),
+            reals(from.map(|x| x / unit.millimetres()))?,
+        ],
+    );
+    let vector = leaf(
+        "VECTOR",
+        vec![
+            V::Text(String::new()),
+            leaf("DIRECTION", vec![V::Text(String::new()), reals(direction)?]),
+            V::Real(decimal(crate::rules::round(
+                length / unit.millimetres(),
+                9,
+            ))?),
+        ],
+    );
+    let line = leaf("LINE", vec![V::Text(String::new()), point, vector]);
+    let trim = |t: f64| -> Result<V, WriteError> {
+        Ok(V::List(vec![V::Typed {
+            type_name: "PARAMETER_VALUE".into(),
+            value: Box::new(V::Real(decimal(t)?)),
+        }]))
+    };
+    let mut item = GeometryItem::default();
+    item.leaves = vec![(
+        "TRIMMED_CURVE".into(),
+        vec![
+            V::Text(PMI_PROVENANCE.into()),
+            line,
+            trim(0.0)?,
+            trim(1.0)?,
+            V::Enum("T".into()),
+            V::Enum("PARAMETER".into()),
+        ],
+    )];
+    let mut geometry = pmi::Geometry::new(item);
+    geometry.length_unit = Some(unit.clone());
+    Ok(geometry)
 }
 
 fn decimal(x: f64) -> Result<Decimal, WriteError> {
@@ -1153,22 +2735,136 @@ fn face_list(v: Option<&Json>) -> String {
 
 /// The user defined attribute that carries a note in words (PMI practice §7.4).
 pub const SEMANTIC_TEXT: &str = "semantic text";
+/// The semantic text item of a hole note (a heat-set insert or printed thread).
+pub const HOLE_NOTE: &str = "hole note";
+/// The semantic text item of a ± general tolerance, written as a note on the part.
+pub const GENERAL_TOLERANCE_NOTE: &str = "general tolerance";
+
+/// The part's general tolerance note: 'semantic text' on the part with one
+/// [`GENERAL_TOLERANCE_NOTE`] item.
+fn general_tolerance_note_set(text: &str) -> AttributeSet {
+    crate::pmi_origin::attribute_set(
+        SEMANTIC_TEXT,
+        None,
+        vec![(
+            GENERAL_TOLERANCE_NOTE.into(),
+            AttributeValue::Text(text.to_string()),
+        )],
+    )
+}
+
+pub(crate) fn unit_label(unit: &LengthUnit) -> &'static str {
+    match unit {
+        LengthUnit::Inch => "inches",
+        LengthUnit::Millimetre => "millimetres",
+        LengthUnit::Micrometre => "micrometres",
+        LengthUnit::Centimetre => "centimetres",
+        LengthUnit::Metre => "metres",
+        LengthUnit::Foot => "feet",
+        // A unit this build does not know is only labelled, never converted.
+        LengthUnit::Other { .. } | _ => "the file's unit",
+    }
+}
+
+/// The general tolerance `before` states, as its row shows it (class, or table then note).
+fn stated_general(before: &PartPmi, file_unit: &LengthUnit) -> Option<String> {
+    before
+        .general
+        .iter()
+        .find_map(|g| match g {
+            GeneralTolerance::Class { text, .. } => Some(text.clone()),
+            // A table, or a form this build does not know, states no class.
+            GeneralTolerance::Table { .. } | _ => None,
+        })
+        .or_else(|| {
+            let note = crate::existing::general_tolerance_note(before);
+            crate::existing::general_tolerance_shown(before, note.as_deref(), file_unit)
+        })
+}
+
+/// The general tolerance answer `text` as its row will show it once written.
+fn general_shown(text: &str, file_unit: &LengthUnit) -> Result<String, WriteError> {
+    Ok(
+        match crate::tolerance_block::parse(text).map_err(WriteError::Invalid)? {
+            Some(block) => {
+                let w = block.written(file_unit).map_err(WriteError::Invalid)?;
+                let table = match &w.table {
+                    Some(GeneralTolerance::Table { cells, .. }) => {
+                        crate::tolerance_block::table_text(cells, file_unit)
+                    }
+                    _ => None,
+                };
+                crate::tolerance_block::shown(table.as_deref(), w.note.as_deref())
+                    .unwrap_or_default()
+            }
+            None => text.to_string(),
+        },
+    )
+}
+
+/// The file's general tolerance items that give way to the one `intent` gives, when the two
+/// differ ("Change replaces the table", #228): every class and default tolerance table of the
+/// part, and Specify's general tolerance note. Empty when the intent gives none, or the same.
+fn general_giving_way(
+    loaded: &LoadedPart,
+    intent: &Intent,
+    before: &PartPmi,
+    prov: &pmi::PartProvenance,
+    doc: &Document,
+) -> Result<BTreeSet<(String, usize)>, WriteError> {
+    let mut out = BTreeSet::new();
+    let Some(general) = intent
+        .part
+        .get("general_tolerance")
+        .filter(|v| truthy(Some(v)))
+    else {
+        return Ok(out);
+    };
+    let file_unit = crate::existing::file_length_unit(loaded);
+    let new = general_shown(&py_str(general), &file_unit)?;
+    let notes: Vec<usize> = before
+        .attributes
+        .iter()
+        .enumerate()
+        .filter(|(i, a)| {
+            crate::existing::general_tolerance_text(a).is_some()
+                && provenance::marked(doc, &prov.attributes[*i], "attribute")
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let old = before
+        .general
+        .iter()
+        .find_map(|g| match g {
+            GeneralTolerance::Class { text, .. } => Some(text.clone()),
+            // A table, or a form this build does not know, states no class.
+            GeneralTolerance::Table { .. } | _ => None,
+        })
+        .or_else(|| {
+            let note = notes
+                .first()
+                .and_then(|&i| crate::existing::general_tolerance_text(&before.attributes[i]));
+            crate::existing::general_tolerance_shown(before, note, &file_unit)
+        });
+    if old.is_some_and(|old| old != new) {
+        out.extend((0..before.general.len()).map(|i| ("general".to_string(), i)));
+        out.extend(notes.into_iter().map(|i| ("attributes".to_string(), i)));
+    }
+    Ok(out)
+}
 
 /// One-based order of a free-text part note within its `semantic text` attribute set.
 pub const NOTE_INDEX: &str = "note index";
 
-/// A finish as specify-core states it (`Ra 3.2`, micrometres: `extras` and the rules' choices)
+/// A finish as specify-pmi states it (`Ra 3.2`, micrometres: `extras` and the rules' choices)
 /// as a surface texture parameter; `None` for anything else.
 fn texture(value: &str) -> Option<SurfaceTextureParameter> {
     let number = value.strip_prefix("Ra ")?;
     let ra = pyfmt::parse_float(number).filter(|ra| ra.is_finite() && *ra > 0.0)?;
-    Some(SurfaceTextureParameter {
-        characteristic: "Ra".into(),
-        value: Length {
-            value: decimal(ra).ok()?,
-            unit: LengthUnit::Micrometre,
-        },
-    })
+    Some(SurfaceTextureParameter::new(
+        "Ra".into(),
+        Length::new(decimal(ra).ok()?, LengthUnit::Micrometre),
+    ))
 }
 
 /// The features of the part being built: one per distinct face set (haecceity writes features
@@ -1190,6 +2886,34 @@ fn face_ids(faces: Option<&Json>) -> Option<Vec<usize>> {
 
 /// What of a requirement names no faces (`the size on holes:16`), if anything does: such a
 /// requirement has nothing in the file to be written on (question Q17).
+/// Whether `before` already states the hole note `req` asks for, on the same faces.
+fn hole_note_stated(before: &PartPmi, req: &Map<String, Json>) -> bool {
+    let (Some(words), Some(faces)) = (
+        req.get("text").and_then(Json::as_str),
+        face_ids(req.get("faces")),
+    ) else {
+        return false;
+    };
+    let mut wanted = faces;
+    wanted.sort_unstable();
+    wanted.dedup();
+    before.attributes.iter().any(|a| {
+        let Some(NoteOwner::Feature(g)) = a.on else {
+            return false;
+        };
+        a.name == SEMANTIC_TEXT
+            && a.items.iter().any(|(name, v)| {
+                name == HOLE_NOTE && matches!(v, AttributeValue::Text(t) if t == words)
+            })
+            && {
+                let mut have = crate::existing::faces_of(before, &[g]);
+                have.sort_unstable();
+                have.dedup();
+                have == wanted
+            }
+    })
+}
+
 fn faceless(kind: &str, req: &Map<String, Json>) -> Option<String> {
     let name = py_str(req.get("feature").unwrap_or(&Json::Null));
     let none = |key: &str| face_ids(req.get(key)).is_none();
@@ -1199,6 +2923,7 @@ fn faceless(kind: &str, req: &Map<String, Json>) -> Option<String> {
         "location" if none("reference") => Some(format!("the reference of the location of {name}")),
         "thread" if none("faces") => Some(format!("the thread on {name}")),
         "knurl" if none("faces") => Some(format!("the knurl on {name}")),
+        "note" if none("faces") => Some(format!("the note on {name}")),
         other if tolerance_kind(other).is_some() && none("faces") => {
             Some(format!("the {other} tolerance on {name}"))
         }
@@ -1206,11 +2931,438 @@ fn faceless(kind: &str, req: &Map<String, Json>) -> Option<String> {
     }
 }
 
+const NEAR: f64 = crate::dimensioning::DEPTH_NEAR;
+/// A legacy General plane span's end, or a written depth's end: coplanar planar faces of one
+/// body, compared by haecceity's exact plane (`measure::plane`, `measure::coplanar`).
+#[derive(Clone)]
+struct DepthPlane {
+    plane: haecceity::measure::Plane,
+    body: Option<usize>,
+    faces: Vec<usize>,
+}
+
+impl DepthPlane {
+    fn of(part: &haecceity::Part, faces: &[usize]) -> Option<Self> {
+        use haecceity::measure::{coplanar, plane};
+        let first = *faces.first()?;
+        let depth = Self {
+            plane: plane(part, first)?,
+            body: part.faces.get(first)?.solid,
+            faces: faces.to_vec(),
+        };
+        faces
+            .iter()
+            .all(|&i| {
+                part.faces.get(i).is_some_and(|f| f.solid == depth.body)
+                    && plane(part, i).is_some_and(|p| coplanar(&depth.plane, &p))
+            })
+            .then_some(depth)
+    }
+
+    /// The same physical carrier: one body, a face in common, one plane.
+    fn same(&self, other: &Self) -> bool {
+        self.body == other.body
+            && self.faces.iter().any(|f| other.faces.contains(f))
+            && haecceity::measure::coplanar(&self.plane, &other.plane)
+    }
+
+    fn feature(part: &haecceity::Part, features: &[Feature], id: FeatureId) -> Option<Self> {
+        fn faces(features: &[Feature], id: FeatureId) -> Option<Vec<usize>> {
+            match &features[id.0] {
+                Feature::Items(items) => items
+                    .iter()
+                    .map(|a| match a {
+                        Anchor::Face(f) => Some(f.0),
+                        _ => None,
+                    })
+                    .collect(),
+                Feature::Group { members, .. } => Some(
+                    members
+                        .iter()
+                        .map(|&f| faces(features, f))
+                        .collect::<Option<Vec<_>>>()?
+                        .into_iter()
+                        .flatten()
+                        .collect(),
+                ),
+                // A derived feature, or a kind this build does not know, has no faces here.
+                Feature::Derived { .. } | _ => None,
+            }
+        }
+        Self::of(part, &faces(features, id)?)
+    }
+}
+
+fn legacy_depth_span(
+    part: &haecceity::Part,
+    row: &Map<String, Json>,
+) -> Option<(DepthPlane, DepthPlane, f64)> {
+    if row.contains_key("planner")
+        || row.get("kind").and_then(Json::as_str) != Some("location")
+        || !truthy(row.get("general"))
+        || truthy(row.get("stored"))
+        || row
+            .get("not_written_reason")
+            .and_then(Json::as_str)
+            .is_some()
+    {
+        return None;
+    }
+    Some((
+        DepthPlane::of(part, &face_ids(row.get("reference"))?)?,
+        DepthPlane::of(part, &face_ids(row.get("faces"))?)?,
+        row.get("distance")?.as_f64()?,
+    ))
+}
+
+fn planned_depth_kind(
+    planned: &crate::dimensioning::Planned,
+    input: &quiddity::dimensioning::Input,
+    part: &haecceity::Part,
+    features: &mut Features<'_>,
+    pmi: &mut PartPmi,
+    unit: &LengthUnit,
+) -> Result<DimensionKind, WriteError> {
+    let checkpoint = (
+        features.0.len(),
+        pmi.geometry.len(),
+        pmi.derived_geometry.len(),
+    );
+    let result = resolve_depth_kind(planned, input, part, features, pmi, unit);
+    if result.is_err() {
+        features.0.truncate(checkpoint.0);
+        pmi.geometry.truncate(checkpoint.1);
+        pmi.derived_geometry.truncate(checkpoint.2);
+    }
+    result
+}
+
+/// A depth is the straight separation of two stations, not a length along a curve
+/// (CAx-IF PMI RP 4.1 §§5.1.1, 5.1.5, 5.1.9). quiddity publishes each depth's two ends and what
+/// lies there (`DepthEnd`): the planes bounding the stage, else its circular rims (a drill-point
+/// shoulder), else a point on the axis. The writer lowers each end to a shape aspect, or a point
+/// on the axis to a derived shape aspect with explicit supplemental geometry (RP §5.1.4).
+fn resolve_depth_kind(
+    planned: &crate::dimensioning::Planned,
+    input: &quiddity::dimensioning::Input,
+    part: &haecceity::Part,
+    features: &mut Features<'_>,
+    pmi: &mut PartPmi,
+    unit: &LengthUnit,
+) -> Result<DimensionKind, WriteError> {
+    use haecceity::geom::Surface;
+    use quiddity::dimensioning::Anchor as End;
+    let quiddity::dimensioning::Kind::Size { role, .. } = &planned.required.kind else {
+        unreachable!("depth is a planner size");
+    };
+    if planned.required.covers.is_empty() {
+        return invalid(format!(
+            "depth {} has no hole supports",
+            planned.required.id
+        ));
+    }
+    let mut ends = [Vec::new(), Vec::new()];
+    for id in &planned.required.covers {
+        let hole = input
+            .holes
+            .iter()
+            .find(|h| &h.support.feature == id)
+            .or_else(|| {
+                // Older analyses name only the cylinders; recognition now adds
+                // flat floors to hole identities. The same physical faces still
+                // establish the hole, without changing stored planner identities.
+                let support = planned.supports.iter().find(|s| &s.feature == id)?;
+                input
+                    .holes
+                    .iter()
+                    .find(|h| support.faces.iter().any(|f| h.support.faces.contains(f)))
+            })
+            .ok_or_else(|| WriteError::Invalid(format!("depth hole {id} is absent")))?;
+        let published = if role == "bore.depth" {
+            // A threaded hole's bore depth is its drilling depth (quiddity's `Hole::drill`).
+            input.bore_depth(hole).map_or(&hole.ends[..], |d| d.2)
+        } else {
+            &hole
+                .details
+                .iter()
+                .find(|s| &s.role == role)
+                .ok_or_else(|| WriteError::Invalid(format!("depth {id}/{role} is absent")))?
+                .ends[..]
+        };
+        let [from, to] = published else {
+            return invalid(format!("depth {id}/{role} has no published ends"));
+        };
+        // A plan that disagrees with the geometry (an older plan's figure) is not written
+        // rather than corrected.
+        let span = (to.station - from.station).abs();
+        if (span - planned.required.nominal).abs() > NEAR {
+            return invalid(format!(
+                "planned depth {} differs from the axis/entry depth {span}",
+                planned.required.nominal
+            ));
+        }
+        for (end, at) in [from, to].into_iter().enumerate() {
+            let feature = match &at.anchor {
+                End::Faces(faces) => {
+                    Feature::Items(faces.iter().map(|&f| Anchor::Face(FaceIndex(f))).collect())
+                }
+                End::Edges(edges) => Feature::Items(
+                    edges
+                        .iter()
+                        .map(|&e| Anchor::Edge(pmi::EdgeIndex(e)))
+                        .collect(),
+                ),
+                End::AxisPoint { point, faces } => {
+                    // RP §5.1.4: a point on the hole axis is a derived shape aspect
+                    // with explicit supplemental geometry, derived from the stage's cylinders.
+                    let mut deriving = faces.clone();
+                    deriving.sort_unstable();
+                    let Some(Surface::Cylinder { frame, radius }) =
+                        deriving.first().map(|&f| &part.faces[f].surface)
+                    else {
+                        return invalid(format!(
+                            "depth {id}/{role} has an axis point on no cylinder"
+                        ));
+                    };
+                    let coords = input
+                        .frame
+                        .to_world(*point)
+                        .into_iter()
+                        .map(|v| decimal(crate::rules::round(v, 9) / unit.millimetres() + 0.0))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut item = pmi::GeometryItem::default();
+                    item.leaves = vec![(
+                        "CARTESIAN_POINT".into(),
+                        vec![
+                            pmi::GeometryValue::Text(String::new()),
+                            pmi::GeometryValue::List(
+                                coords.into_iter().map(pmi::GeometryValue::Real).collect(),
+                            ),
+                        ],
+                    )];
+                    let mut geometry = pmi::Geometry::new(item);
+                    geometry.length_unit = Some(unit.clone());
+                    let base = features.intern(Feature::Items(
+                        deriving
+                            .iter()
+                            .map(|&i| Anchor::Face(FaceIndex(i)))
+                            .collect(),
+                    ));
+                    let g = pmi::GeometryId(pmi.geometry.len());
+                    pmi.geometry.push(geometry);
+                    let dg = pmi::DerivedGeometryId(pmi.derived_geometry.len());
+                    let axis = haecceity::geom::unit(frame.z).expect("cylinder axis is nonzero");
+                    // This descriptor validates the deriving cylinder axis. The
+                    // supplemental CARTESIAN_POINT alone is emitted, not an axis;
+                    // the pinned API has no point descriptor variant.
+                    let mut deriving_axis = pmi::DerivedGeometry::new(
+                        pmi::DerivedGeometryKind::Axis,
+                        [
+                            length(frame.origin[0], &LengthUnit::Millimetre)?,
+                            length(frame.origin[1], &LengthUnit::Millimetre)?,
+                            length(frame.origin[2], &LengthUnit::Millimetre)?,
+                        ],
+                        pmi::Direction([decimal(axis[0])?, decimal(axis[1])?, decimal(axis[2])?]),
+                    );
+                    deriving_axis.deriving_faces =
+                        deriving.iter().copied().map(FaceIndex).collect();
+                    deriving_axis.radius = deriving
+                        .iter()
+                        .all(|&i| matches!(&part.faces[i].surface, Surface::Cylinder {radius: r,..} if (r-radius).abs() <= 1e-7))
+                        // haecceity's reader re-derives the axis in millimetres, whatever the
+                        // file's unit: this descriptor is compared, not written.
+                        .then(|| length(*radius, &LengthUnit::Millimetre))
+                        .transpose()?;
+                    deriving_axis.supplemental = vec![g];
+                    pmi.derived_geometry.push(deriving_axis);
+                    Feature::Derived {
+                        kind: pmi::DerivedKind::Derived,
+                        from: vec![base],
+                        geometry: Some(dg),
+                    }
+                }
+                other => return invalid(format!("depth {id}/{role} end {other:?} is unknown")),
+            };
+            ends[end].push(features.intern(feature));
+        }
+    }
+    let [from, to] = ends.map(|mut members| {
+        members.sort();
+        members.dedup();
+        if members.len() == 1 {
+            members[0]
+        } else {
+            features.intern(Feature::Group {
+                members,
+                kind: pmi::GroupKind::MultipleElements,
+            })
+        }
+    });
+    Ok(DimensionKind::Location {
+        from,
+        to,
+        kind: LocationKind::LinearDistance,
+        path: None,
+        directed: false,
+        angle: None,
+    })
+}
+
+/// A plan written before quiddity's `Hole::carriers` names a blind hole's planar floor among
+/// its support faces. Such a hole's sizes and locations are carried on quiddity's carriers for
+/// the same hole id (joint list 1.3); a current plan already names them, and needs no input.
+fn hole_carriers<'a>(
+    planned: &mut crate::dimensioning::Planned,
+    part: &haecceity::Part,
+    input: impl FnOnce() -> Result<&'a quiddity::dimensioning::Input, ()>,
+) {
+    use quiddity::dimensioning::Support;
+    let floored = |s: &Support| {
+        s.feature.starts_with("hole:")
+            && s.faces.iter().any(|&f| {
+                part.faces
+                    .get(f)
+                    .is_some_and(|f| matches!(f.surface, haecceity::geom::Surface::Plane { .. }))
+            })
+    };
+    let witnesses = planned.witnesses.iter().flatten();
+    let located = match &planned.required.kind {
+        quiddity::dimensioning::Kind::Location { from, to, .. } => vec![from, to],
+        _ => vec![],
+    };
+    if !planned
+        .supports
+        .iter()
+        .chain(located)
+        .chain(witnesses)
+        .any(floored)
+    {
+        return;
+    }
+    let Ok(input) = input() else {
+        return;
+    };
+    let carry = |s: &mut Support| {
+        if let Some(h) = input
+            .holes
+            .iter()
+            .find(|h| h.support.feature == s.feature && !h.carriers.is_empty())
+        {
+            s.faces = h.carriers.clone();
+        }
+    };
+    planned.supports.iter_mut().for_each(carry);
+    if let quiddity::dimensioning::Kind::Location { from, to, .. } = &mut planned.required.kind {
+        carry(from);
+        carry(to);
+    }
+    if let Some(pair) = &mut planned.witnesses {
+        pair.iter_mut().for_each(carry);
+    }
+}
+
+/// A step's diameter (a counterbore's, a spotface's, a far step's or a lip's) is carried on
+/// that step's own cylinder, which quiddity publishes as its size's `stage`, not on the whole
+/// hole. The bore's diameter stays on the hole's carriers less its steps' cylinders: a
+/// counterbored hole's ⌀22 is not on the ⌀32 counterbore's face (#372).
+fn step_stages<'a>(
+    planned: &mut crate::dimensioning::Planned,
+    input: impl FnOnce() -> Option<&'a quiddity::dimensioning::Input>,
+) {
+    let quiddity::dimensioning::Kind::Size { role, kind, .. } = &planned.required.kind else {
+        return;
+    };
+    // A step's diameter, and a mouth chamfer's size and angle (quiddity 0.7.1, #464): each is
+    // on its own stage's faces, never on the bore's.
+    let chamfer = role.starts_with("mouth_chamfer.") || role.starts_with("far_mouth_chamfer.");
+    if !chamfer && *kind != quiddity::dimensioning::SizeKind::Diameter {
+        return;
+    }
+    let Some(input) = input() else {
+        return;
+    };
+    if role == "bore.diameter" {
+        for s in &mut planned.supports {
+            if !planned.required.covers.contains(&s.feature) {
+                continue;
+            }
+            let Some(hole) = input.holes.iter().find(|h| h.support.feature == s.feature) else {
+                continue;
+            };
+            let steps: std::collections::BTreeSet<usize> = hole
+                .details
+                .iter()
+                .flat_map(|d| d.stage.iter().copied())
+                .collect();
+            let bore: Vec<usize> = s
+                .faces
+                .iter()
+                .copied()
+                .filter(|f| !steps.contains(f))
+                .collect();
+            if !bore.is_empty() {
+                s.faces = bore;
+            }
+        }
+        return;
+    }
+    for s in &mut planned.supports {
+        if !planned.required.covers.contains(&s.feature) {
+            continue;
+        }
+        if let Some(stage) = input
+            .holes
+            .iter()
+            .find(|h| h.support.feature == s.feature)
+            .and_then(|h| h.details.iter().find(|d| &d.role == role))
+            .map(|d| &d.stage)
+            .filter(|stage| !stage.is_empty())
+        {
+            s.faces = stage.clone();
+        }
+    }
+    if chamfer {
+        countersink_form(planned, input);
+    }
+}
+
+/// A mouth chamfer written in a countersink's form (Paul, 4 Dec 2026; CAx-IF PMI v4.1 §5.1.9 states
+/// a compound feature as separate dimensions, and neither AP242 nor OpenCascade names a chamfer):
+/// its size, the leg from the bore wall, as the mouth's diameter (the bore's plus twice the leg);
+/// its angle, to the surface the hole opens on, as the cone's included angle (180° less twice it).
+/// Both on the cone, as a countersink's diameter and angle are. The plan and table keep leg × angle.
+fn countersink_form(
+    planned: &mut crate::dimensioning::Planned,
+    input: &quiddity::dimensioning::Input,
+) {
+    let quiddity::dimensioning::Kind::Size { role, kind, .. } = &mut planned.required.kind else {
+        return;
+    };
+    if role.ends_with(".angle") {
+        planned.required.nominal = 180.0 - 2.0 * planned.required.nominal;
+        return;
+    }
+    // Every hole it covers has one bore diameter (a pattern's, or the one hole's).
+    let bores: Vec<f64> = input
+        .holes
+        .iter()
+        .filter(|h| planned.required.covers.contains(&h.support.feature))
+        .map(|h| h.diameter)
+        .collect();
+    let Some(&bore) = bores.first() else { return };
+    if bores.iter().any(|d| (d - bore).abs() > 1e-6) {
+        return;
+    }
+    *kind = quiddity::dimensioning::SizeKind::Diameter;
+    planned.required.nominal = bore + 2.0 * planned.required.nominal;
+}
+
 fn planned_kind(
     planned: &crate::dimensioning::Planned,
     features: &mut Features<'_>,
     geometry: &mut Vec<pmi::Geometry>,
     unit: &LengthUnit,
+    letters: &[String],
 ) -> Result<DimensionKind, WriteError> {
     fn resolve(
         id: &str,
@@ -1219,14 +3371,25 @@ fn planned_kind(
         geometry: &mut Vec<pmi::Geometry>,
         cache: &mut std::collections::BTreeMap<String, FeatureId>,
         unit: &LengthUnit,
+        letters: &[String],
     ) -> Result<FeatureId, WriteError> {
         if let Some(id) = cache.get(id) {
             return Ok(*id);
         }
-        let feature = if let Some(members) = planned.groups.get(id) {
+        let feature = if let Some(label) = id.strip_prefix("datum:") {
+            // A location from a datum given by its plane (one its targets set up: NIST CTC-02's
+            // B) is measured from the datum itself, not from the faces its targets lie on: its
+            // end is the datum (`Feature::Datum`), which haecceity's add resolves to the file's.
+            let at = letters.iter().position(|x| x == label).ok_or_else(|| {
+                WriteError::Invalid(format!(
+                    "planner support {id} names datum {label}, which the intent does not define"
+                ))
+            })?;
+            Feature::Datum(pmi::DatumId(at))
+        } else if let Some(members) = planned.groups.get(id) {
             let members = members
                 .iter()
-                .map(|id| resolve(id, planned, f, geometry, cache, unit))
+                .map(|id| resolve(id, planned, f, geometry, cache, unit, letters))
                 .collect::<Result<Vec<_>, _>>()?;
             Feature::Group {
                 members,
@@ -1242,7 +3405,17 @@ fn planned_kind(
                 .iter()
                 .find(|s| s.feature == id)
                 .ok_or_else(|| WriteError::Invalid(format!("planner support {id} is absent")))?;
-            if !support.faces.is_empty() {
+            // A curved end (`end:`) is measured at the point where the part's bound touches
+            // its cylinder: a point-specific aspect, the end's faces with the tangent point on
+            // them. On the faces alone a reader would measure to the cylinder's axis (#314); the
+            // faces stay the support's, so a reopened file states the row it was written for.
+            let tangent = support.tangent.as_deref();
+            if support.feature.starts_with("end:") && tangent.is_none() {
+                return invalid(format!(
+                    "curved end {id} touches the part's bound on no cylinder"
+                ));
+            }
+            if !support.faces.is_empty() && tangent.is_none() {
                 Feature::Items(
                     support
                         .faces
@@ -1253,29 +3426,42 @@ fn planned_kind(
             } else {
                 let point = planned
                     .frame
-                    .to_world(support.at)
+                    .to_world(tangent.map_or(support.at, |t| t.point))
                     .map(|v| v / unit.millimetres());
                 let coords = point
                     .into_iter()
                     .map(|v| decimal(crate::rules::round(v, 9) + 0.0))
                     .collect::<Result<Vec<_>, _>>()?;
-                let item = pmi::GeometryItem {
-                    leaves: vec![(
-                        "CARTESIAN_POINT".into(),
-                        vec![
-                            pmi::GeometryValue::Text(PMI_PROVENANCE.into()),
-                            pmi::GeometryValue::List(
-                                coords.into_iter().map(pmi::GeometryValue::Real).collect(),
-                            ),
-                        ],
-                    )],
-                };
-                let i = geometry.len();
-                geometry.push(pmi::Geometry {
-                    item,
-                    length_unit: Some(unit.clone()),
-                });
-                Feature::Items(vec![Anchor::Geometry(pmi::GeometryId(i))])
+                let mut item = pmi::GeometryItem::default();
+                item.leaves = vec![(
+                    "CARTESIAN_POINT".into(),
+                    vec![
+                        pmi::GeometryValue::Text(PMI_PROVENANCE.into()),
+                        pmi::GeometryValue::List(
+                            coords.into_iter().map(pmi::GeometryValue::Real).collect(),
+                        ),
+                    ],
+                )];
+                let mut item_geometry = pmi::Geometry::new(item);
+                item_geometry.length_unit = Some(unit.clone());
+                // One point, one item: two dimensions from the same tangent share its aspect.
+                let i = geometry
+                    .iter()
+                    .position(|g| *g == item_geometry)
+                    .unwrap_or_else(|| {
+                        geometry.push(item_geometry);
+                        geometry.len() - 1
+                    });
+                let point = Anchor::Geometry(pmi::GeometryId(i));
+                Feature::Items(match tangent {
+                    Some(_) => support
+                        .faces
+                        .iter()
+                        .map(|&i| Anchor::Face(FaceIndex(i)))
+                        .chain([point])
+                        .collect(),
+                    None => vec![point],
+                })
             }
         };
         let at = f.0.iter().position(|x| *x == feature).unwrap_or_else(|| {
@@ -1290,14 +3476,36 @@ fn planned_kind(
     let mut ids = std::collections::BTreeMap::new();
     match &planned.required.kind {
         quiddity::dimensioning::Kind::Size { feature, .. } => {
-            resolve(feature, planned, features, geometry, &mut ids, unit)?;
+            resolve(
+                feature, planned, features, geometry, &mut ids, unit, letters,
+            )?;
         }
         quiddity::dimensioning::Kind::Location { from, to, .. } => {
-            resolve(&from.feature, planned, features, geometry, &mut ids, unit)?;
-            resolve(&to.feature, planned, features, geometry, &mut ids, unit)?;
+            resolve(
+                &from.feature,
+                planned,
+                features,
+                geometry,
+                &mut ids,
+                unit,
+                letters,
+            )?;
+            resolve(
+                &to.feature,
+                planned,
+                features,
+                geometry,
+                &mut ids,
+                unit,
+                letters,
+            )?;
             if let Some([a, b]) = &planned.witnesses {
-                let af = resolve(&a.feature, planned, features, geometry, &mut ids, unit)?;
-                let bf = resolve(&b.feature, planned, features, geometry, &mut ids, unit)?;
+                let af = resolve(
+                    &a.feature, planned, features, geometry, &mut ids, unit, letters,
+                )?;
+                let bf = resolve(
+                    &b.feature, planned, features, geometry, &mut ids, unit, letters,
+                )?;
                 ids.insert(from.feature.clone(), af);
                 ids.insert(to.feature.clone(), bf);
             }
@@ -1308,15 +3516,21 @@ fn planned_kind(
                 } else {
                     &alias
                 };
-                let group = resolve(target, planned, features, geometry, &mut ids, unit)?;
+                let group = resolve(target, planned, features, geometry, &mut ids, unit, letters)?;
                 ids.insert(to.feature.clone(), group);
             }
+        }
+        // A planned dimension this build does not know cannot be written correctly.
+        other => {
+            return Err(WriteError::Invalid(format!(
+                "cannot write the planned dimension kind {other:?}"
+            )));
         }
     }
     // Both (or the sole size) resolver keys were checked above.
     let mut kind = planned.required.dimension_kind(|id| ids[id]);
-    // The planner's generic "length" is not an AP242 Table 4 size name. Axial
-    // lengths use its standard curve-length size; the exact depth role stays in the UDA.
+    // Non-depth curve lengths retain their existing size form. Straight depths
+    // are lowered separately, with two physical endpoint aspects.
     if matches!(
         &planned.required.kind,
         quiddity::dimensioning::Kind::Size {
@@ -1331,6 +3545,18 @@ fn planned_kind(
 }
 
 impl Features<'_> {
+    fn intern(&mut self, feature: Feature) -> FeatureId {
+        let i = self
+            .0
+            .iter()
+            .position(|f| *f == feature)
+            .unwrap_or_else(|| {
+                self.0.push(feature);
+                self.0.len() - 1
+            });
+        FeatureId(i)
+    }
+
     fn of(&mut self, faces: Option<&Json>, what: &str) -> Result<FeatureId, WriteError> {
         let Some(ids) = face_ids(faces) else {
             return invalid(format!("{what} names no faces"));
@@ -1349,17 +3575,41 @@ impl Features<'_> {
 }
 
 /// The geometric tolerance kinds of the intent (Python's `_GEOM_TYPES`).
+const TOLERANCE_KINDS: [(&str, ToleranceKind); 12] = [
+    ("position", ToleranceKind::Position),
+    ("flatness", ToleranceKind::Flatness),
+    ("straightness", ToleranceKind::Straightness),
+    ("circularity", ToleranceKind::Roundness),
+    ("cylindricity", ToleranceKind::Cylindricity),
+    ("angularity", ToleranceKind::Angularity),
+    ("line_profile", ToleranceKind::LineProfile),
+    ("perpendicularity", ToleranceKind::Perpendicularity),
+    ("parallelism", ToleranceKind::Parallelism),
+    ("profile", ToleranceKind::SurfaceProfile),
+    ("runout", ToleranceKind::CircularRunout),
+    ("total_runout", ToleranceKind::TotalRunout),
+];
+
+/// The requirement kinds the writer writes other than tolerances: one arm each in
+/// [`part_pmi_observed`]'s match.
+const OWN_KINDS: [&str; 6] = ["size", "location", "thread", "knurl", "note", "finish"];
+
+/// Every requirement kind the writer writes (an intent requirement's `kind`): its own kinds,
+/// then the geometric tolerances. Anything else is refused as an unknown kind. The read-back
+/// round trip (`tests/readback.rs`) is driven from this list, so a kind added here without a
+/// read-back case fails there.
+pub fn requirement_kinds() -> Vec<&'static str> {
+    OWN_KINDS
+        .into_iter()
+        .chain(TOLERANCE_KINDS.iter().map(|(name, _)| *name))
+        .collect()
+}
+
 fn tolerance_kind(kind: &str) -> Option<ToleranceKind> {
-    Some(match kind {
-        "position" => ToleranceKind::Position,
-        "flatness" => ToleranceKind::Flatness,
-        "perpendicularity" => ToleranceKind::Perpendicularity,
-        "parallelism" => ToleranceKind::Parallelism,
-        "profile" => ToleranceKind::SurfaceProfile,
-        "runout" => ToleranceKind::CircularRunout,
-        "total_runout" => ToleranceKind::TotalRunout,
-        _ => return None,
-    })
+    TOLERANCE_KINDS
+        .iter()
+        .find(|(name, _)| *name == kind)
+        .map(|(_, k)| *k)
 }
 
 /// An ISO 286 class from its name (`H7`, `g6`, `js11`), refused when it is not one.
@@ -1368,18 +3618,78 @@ fn fit_class(name: &str) -> Result<Iso286Class, WriteError> {
     let split = name
         .find(|c: char| c.is_ascii_digit())
         .ok_or_else(refused)?;
-    Ok(Iso286Class {
+    Ok(Iso286Class::new(
         // find() returned the UTF-8 byte boundary of an ASCII digit, so both string slices are valid.
-        deviation: FundamentalDeviation::parse(&name[..split]).map_err(|_| refused())?,
-        grade: ToleranceGrade::parse(&name[split..]).map_err(|_| refused())?,
-    })
+        FundamentalDeviation::parse(&name[..split]).map_err(|_| refused())?,
+        ToleranceGrade::parse(&name[split..]).map_err(|_| refused())?,
+    ))
 }
 
 /// Signed deviations `upper`/`lower` from nominal, refused unless `upper > lower`.
-fn deviations(upper: f64, lower: f64, what: &str) -> Result<DimTolerance, WriteError> {
-    let bounds = Bounds::new(mm(upper)?, mm(lower)?)
+fn deviations(
+    upper: f64,
+    lower: f64,
+    what: &str,
+    unit: &LengthUnit,
+) -> Result<DimTolerance, WriteError> {
+    let bounds = Bounds::new(mm(upper, unit)?, mm(lower, unit)?)
         .map_err(|e| WriteError::Invalid(format!("{what}: {}", e.0)))?;
     Ok(DimTolerance::Deviations(bounds))
+}
+
+/// Keep the answer's absolute limits; deviations remain the legacy intent form.
+fn dimension_tolerance(
+    req: &Map<String, Json>,
+    what: &str,
+    unit: &LengthUnit,
+) -> Result<DimTolerance, WriteError> {
+    if let Some(bounds) = req.get("limits") {
+        let [lower, upper]: [f64; 2] = serde_json::from_value(bounds.clone()).map_err(|e| {
+            WriteError::Invalid(format!("{what}: limits must be [lower, upper]: {e}"))
+        })?;
+        let bounds = Bounds::new(mm(upper, unit)?, mm(lower, unit)?)
+            .map_err(|e| WriteError::Invalid(format!("{what}: {}", e.0)))?;
+        return Ok(DimTolerance::Limits(bounds));
+    }
+    deviations(number(req, "upper")?, number(req, "lower")?, what, unit)
+}
+
+fn limit_label(req: &Map<String, Json>) -> Option<String> {
+    let bounds = req.get("limits")?.as_array()?;
+    let [lower, upper] = bounds.as_slice() else {
+        return None;
+    };
+    Some(format!(
+        "{}/{}",
+        pyfmt::g(lower.as_f64()?),
+        pyfmt::g(upper.as_f64()?)
+    ))
+}
+
+fn size_label(req: &Map<String, Json>, nominal: f64) -> Result<String, WriteError> {
+    if let Some(limits) = limit_label(req) {
+        return Ok(format!("Ø{limits}"));
+    }
+    // Basic dimensions keep the existing report's empty fit slot; their box is
+    // represented by the semantic/presentation model.
+    if truthy(req.get("basic")) {
+        return Ok(format!("Ø{} ", pyfmt::g(nominal)));
+    }
+    let how = if let Some(fit) = req
+        .get("fit")
+        .and_then(Json::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        fit.to_owned()
+    } else {
+        let (upper, lower) = (number(req, "upper")?, number(req, "lower")?);
+        if upper == -lower {
+            format!("±{}", pyfmt::g(upper))
+        } else {
+            format!("{}/{}", pyfmt::signed_g(upper), pyfmt::signed_g(lower))
+        }
+    };
+    Ok(format!("Ø{} {how}", pyfmt::g(nominal)))
 }
 
 /// The intent of one part as haecceity's model, and the report's lines for it. `before` is the
@@ -1389,8 +3699,16 @@ fn part_pmi(
     intent: &Intent,
     before: &PartPmi,
     mode: Mode,
+    retained_dimensions: &[Map<String, Json>],
 ) -> Result<(PartPmi, Lines), WriteError> {
-    part_pmi_observed(loaded, intent, before, mode, &mut |_, _, _| {})
+    part_pmi_observed(
+        loaded,
+        intent,
+        before,
+        mode,
+        retained_dimensions,
+        &mut |_, _, _| {},
+    )
 }
 
 pub(crate) fn scene_model(
@@ -1400,7 +3718,7 @@ pub(crate) fn scene_model(
     mode: Mode,
     observe: &mut impl FnMut(&str, usize, &Map<String, Json>),
 ) -> Result<PartPmi, WriteError> {
-    part_pmi_observed(loaded, intent, before, mode, observe).map(|(p, _)| p)
+    part_pmi_observed(loaded, intent, before, mode, &[], observe).map(|(p, _)| p)
 }
 
 // Add mode retains imported thread manufacturing attributes. They already carry
@@ -1439,12 +3757,28 @@ fn part_pmi_observed(
     intent: &Intent,
     before: &PartPmi,
     mode: Mode,
+    retained_dimensions: &[Map<String, Json>],
     observe: &mut impl FnMut(&str, usize, &Map<String, Json>),
 ) -> Result<(PartPmi, Lines), WriteError> {
     // Old JSON analyses/intents lack the typed planner input. Upgrade only rule-generated
     // intent here; a caller's hand-authored dimensions remain authoritative as stated.
     // Rule-produced General rows always carry a feature key (empty for plane levels).
+    let original_general = &intent.general;
+    // The intent's lengths are millimetres; the file's new PMI states them in the file's own
+    // length unit, as its existing PMI does (one unit per file).
+    let written_unit = crate::existing::file_length_unit(loaded);
+    // The process is the questions' own: the answer, else (where the file's PMI stays, in Add
+    // mode) the one the file states. The upgrade's draft limit and the finish follow it.
+    let stated_process = crate::process::read_pmi(before)
+        .filter(|f| f.source != "default" && mode == Mode::Add)
+        .and_then(|f| f.value.as_str().and_then(crate::process::normalised));
+    let current_process = intent
+        .part
+        .get(crate::process::INTENT_KEY)
+        .and_then(Json::as_str)
+        .or(stated_process);
     let mut upgraded;
+    let mut lines = Lines::default();
     let intent = if !intent
         .requirements
         .iter()
@@ -1463,11 +3797,77 @@ fn part_pmi_observed(
                 .requirements
                 .extend(crate::dimensioning::stated(before));
         }
-        let input = crate::dimensioning::input(&loaded.part).map_err(WriteError::Failed)?;
-        crate::dimensioning::apply(input, &mut upgraded).map_err(WriteError::Failed)?;
-        &upgraded
+        match crate::dimensioning::input(&loaded.part) {
+            Ok(mut input) => {
+                // The holes the file's thread callouts own are threaded (`apply` marks the
+                // intent's own).
+                crate::dimensioning::mark_threaded(
+                    &mut input,
+                    crate::dimensioning::file_threads(before),
+                );
+                // Draft follows the process: the answer, else the file's, else machined.
+                input.policy.draft_angle_max_deg = crate::process::draft_angle_max_deg(
+                    current_process.unwrap_or(crate::process::MACHINED),
+                );
+                crate::dimensioning::upgrade(input, &mut upgraded, same_general_measurement)
+                    .map_err(WriteError::Failed)?;
+                for row in &mut upgraded.general {
+                    if !row.contains_key("question")
+                        && let Some(question) = original_general.iter().find_map(|original| {
+                            let question = original.get("question")?.as_str()?;
+                            (crate::rules::general_rows::is_id(question)
+                                && same_general_measurement(original, row))
+                            .then_some(question)
+                        })
+                    {
+                        row.insert("question".into(), Json::from(question));
+                    }
+                }
+                for row in &intent.general {
+                    if !upgraded
+                        .general
+                        .iter()
+                        .any(|r| row == r || same_general_measurement(row, r))
+                    {
+                        if intent.accept_defaults
+                            || row
+                                .get("question")
+                                .and_then(Json::as_str)
+                                .is_some_and(crate::rules::general_rows::is_id)
+                        {
+                            // A named edit approves this exact measurement. Legacy intents
+                            // that accepted all defaults also retain their approved rows.
+                            upgraded.general.push(row.clone());
+                        } else {
+                            lines.not_written.push(format!(
+                                "{}: the shared planner did not retain this dimension when upgrading the intent",
+                                general_dimension_label(row)
+                            ));
+                        }
+                    }
+                }
+                &upgraded
+            }
+            // A face whose area cannot be computed, or a solid whose volume is refused, leaves
+            // the part without a frame to plan in (quiddity needs the solid's volume): those
+            // reasons alone. The intent is written as stated, as a hand-authored one is, and
+            // the report says so.
+            Err(why) if crate::dimensioning::is_unmeasured_frame(&why) => {
+                lines
+                    .warnings
+                    .push(crate::dimensioning::unplanned_note(loaded, &why));
+                intent
+            }
+            Err(why) => return Err(WriteError::Failed(why)),
+        }
     } else {
         intent
+    };
+    // A finish on a printed, moulded or cast part is as made: no material is removed for it.
+    let removal = if current_process.is_some_and(crate::process::removes_no_material) {
+        MaterialRemoval::NotAllowed
+    } else {
+        MaterialRemoval::AnyProcessAllowed
     };
     let has_points = intent
         .requirements
@@ -1477,11 +3877,20 @@ fn part_pmi_observed(
         .filter_map(|p| p.get("supports").and_then(Json::as_array))
         .flatten()
         .any(|s| {
-            s.get("faces")
-                .and_then(Json::as_array)
-                .is_some_and(Vec::is_empty)
+            // A faceless support, or a curved end's tangent point (#314), is a written point.
+            s.get("tangent").is_some_and(|t| !t.is_null())
+                || s.get("faces")
+                    .and_then(Json::as_array)
+                    .is_some_and(Vec::is_empty)
         });
-    let point_unit = if has_points {
+    let has_depths = intent
+        .requirements
+        .iter()
+        .chain(&intent.general)
+        .filter_map(|r| r.get("planner"))
+        .filter_map(|p| serde_json::from_value::<crate::dimensioning::Planned>(p.clone()).ok())
+        .any(|p| crate::dimensioning::is_straight_depth(&p.required.kind));
+    let point_unit = if has_points || has_depths {
         let (model, _) = step_io::read(loaded.bytes.as_slice())
             .map_err(|e| WriteError::Failed(format!("planner point units: {e}")))?;
         let u =
@@ -1506,7 +3915,19 @@ fn part_pmi_observed(
     };
     let mut p = PartPmi::default();
     let origins = crate::pmi_origin::Planner::new(loaded).map_err(WriteError::Failed)?;
-    let mut lines = Lines::default();
+    let mut depth_input = None;
+    // The planner's input with the holes the intent's or the file's threads own marked
+    // threaded, as the plan was made: a threaded blind hole's bore depth is its drilling depth.
+    let threaded_input = || {
+        crate::dimensioning::input(&loaded.part).map(|mut input| {
+            crate::dimensioning::mark_threaded(
+                &mut input,
+                crate::dimensioning::internal_threads(&intent.requirements)
+                    .chain(crate::dimensioning::file_threads(before)),
+            );
+            input
+        })
+    };
     let mut features = Vec::new();
     let mut f = Features(&mut features);
 
@@ -1561,13 +3982,9 @@ fn part_pmi_observed(
                         py_str(l)
                     ))
                 })?;
-            compartments.push(Compartment {
-                references: vec![DatumReference {
-                    datum: pmi::DatumId(at),
-                    modifiers: Vec::new(),
-                }],
-                modifiers: Vec::new(),
-            });
+            let mut compartment = Compartment::default();
+            compartment.references = vec![DatumReference::new(pmi::DatumId(at))];
+            compartments.push(compartment);
         }
         DatumSystem::new(compartments)
             .map(Some)
@@ -1578,34 +3995,148 @@ fn part_pmi_observed(
     // written with its nominal alone: the general tolerance written for the part governs it, as
     // on a drawing (#63). They are counted in one report line. Shared slice-one rows account
     // for stored PMI; deferred General rows keep their original Add-mode omission.
-    let mut general = 0usize;
-    // The shared planner has accounted for stored dimensions. Its slice-one rows are
-    // required in Add mode too; only later-slice legacy General rows retain the old omission.
-    let covered = intent
-        .general
-        .iter()
-        .filter(|r| mode == Mode::Replace || r.contains_key("planner"));
-    for req in intent.requirements.iter().chain(covered) {
-        if truthy(req.get("stored")) {
-            continue;
-        }
-        let kind = req.get("kind").and_then(Json::as_str).unwrap_or("");
-        let under_general = truthy(req.get("general"));
-        // Not on a datum's own faces: a size there makes the datum a datum feature of size
-        // (dimensional_size_with_datum_feature), a complex instance the authorship contract
-        // does not mark (docs/pmi-provenance.md), so a resumed write would not keep its bytes.
-        // The general tolerance still covers it.
-        if under_general
-            && !req.contains_key("planner")
-            && kind == "size"
-            && intent.datums.iter().any(|d| {
-                face_ids(d.get("faces")).is_some()
-                    && face_ids(d.get("faces")) == face_ids(req.get("faces"))
-            })
+    // A legacy General plane span may already state an enlargement depth,
+    // including on nonprincipal planes outside the planner's plane ladder.
+    // Once depth is a location, retain that quantity once, on its depth plan.
+    // Explicit/stored requirements and all other legacy dimensions stay intact.
+    let legacy_spans: Vec<_> = if mode == Mode::Replace {
+        intent
+            .general
+            .iter()
+            .filter_map(|r| legacy_depth_span(&loaded.part, r))
+            .collect()
+    } else {
+        vec![]
+    };
+    let mut depth_spans = Vec::new();
+    for row in intent.requirements.iter().chain(&intent.general) {
+        if legacy_spans.is_empty()
+            || truthy(row.get("stored"))
+            || row
+                .get("not_written_reason")
+                .and_then(Json::as_str)
+                .is_some()
         {
             continue;
         }
-        if let Some(reason) = req.get("not_written_reason").and_then(Json::as_str) {
+        let Some(value) = row.get("planner") else {
+            continue;
+        };
+        let mut plan: crate::dimensioning::Planned = serde_json::from_value(value.clone())
+            .map_err(|e| WriteError::Invalid(format!("planned dimension: {e}")))?;
+        if !crate::dimensioning::is_straight_depth(&plan.required.kind)
+            || !legacy_spans
+                .iter()
+                .any(|(_, _, n)| (n - plan.required.nominal).abs() < NEAR)
+        {
+            continue;
+        }
+        let Ok(input) = depth_input.get_or_insert_with(threaded_input) else {
+            continue;
+        };
+        hole_carriers(&mut plan, &loaded.part, || Ok(&*input));
+        let mut scratch = Vec::new();
+        let Ok(kind) = planned_depth_kind(
+            &plan,
+            input,
+            &loaded.part,
+            &mut Features(&mut scratch),
+            &mut PartPmi::default(),
+            &point_unit,
+        ) else {
+            // An unresolved depth cannot convey a valid legacy plane span. The
+            // normal lowering pass below records its single not_written reason.
+            continue;
+        };
+        if let DimensionKind::Location { from, to, .. } = kind
+            && let (Some(from), Some(to)) = (
+                DepthPlane::feature(&loaded.part, &scratch, from),
+                DepthPlane::feature(&loaded.part, &scratch, to),
+            )
+        {
+            depth_spans.push((from, to, plan.required.nominal));
+        }
+    }
+    let mut general = 0usize;
+    // The shared planner has accounted for stored dimensions. Its slice-one rows are
+    // required in Add mode too; only later-slice legacy General rows retain the old omission.
+    for (req, general_row) in intent
+        .requirements
+        .iter()
+        .map(|r| (r, false))
+        .chain(intent.general.iter().map(|r| (r, true)))
+    {
+        let mut skip = |reason: &str| {
+            if let Some(id) = req.get("question").and_then(Json::as_str) {
+                lines.answer_skips.insert(id.into(), reason.into());
+            }
+            if general_row {
+                let mut original = original_general
+                    .iter()
+                    .filter(|r| *r == req || same_general_measurement(r, req))
+                    .peekable();
+                if original.peek().is_none() {
+                    lines
+                        .not_written
+                        .push(format!("{}: {reason}", general_dimension_label(req)));
+                }
+                for row in original {
+                    lines
+                        .not_written
+                        .push(format!("{}: {reason}", general_dimension_label(row)));
+                }
+            }
+        };
+        let reported_reason = req.get("not_written_reason").and_then(Json::as_str);
+        if general_row && let Some(reason) = reported_reason {
+            skip(reason);
+            continue;
+        }
+        if general_row
+            && mode == Mode::Add
+            && !intent.accept_defaults
+            && !req.contains_key("planner")
+            && !req
+                .get("question")
+                .and_then(Json::as_str)
+                .is_some_and(|id| {
+                    crate::rules::general_rows::is_id(id)
+                        || general_size_question(req).as_deref() == Some(id)
+                })
+        {
+            skip("adding PMI skips dimensions deferred by the shared planner");
+            continue;
+        }
+        if truthy(req.get("stored")) {
+            skip("the intent marks the measurement as already stated");
+            continue;
+        }
+        let kind = req.get("kind").and_then(Json::as_str).unwrap_or("");
+        // A retained file dimension takes precedence over a generated dimension
+        // for the same measurement, including when their nominal values differ.
+        if matches!(kind, "location" | "size")
+            && retained_dimensions.iter().any(|old| {
+                ["kind", "faces", "reference", "size_kind"]
+                    .iter()
+                    .all(|key| req.get(*key) == old.get(*key))
+            })
+        {
+            skip("the file already states this measurement");
+            continue;
+        }
+        let under_general = truthy(req.get("general"));
+        if let Some((from, to, nominal)) = legacy_depth_span(&loaded.part, req)
+            && depth_spans.iter().any(|(a, b, n)| {
+                (n - nominal).abs() < NEAR
+                    && (a.same(&from) && b.same(&to) || a.same(&to) && b.same(&from))
+            })
+        {
+            skip("the same distance is conveyed by a straight depth dimension");
+            lines.conveyed_depth_spans.push((from, to, nominal));
+            continue;
+        }
+        if let Some(reason) = reported_reason {
+            skip(reason);
             lines.not_written.push(reason.into());
             continue;
         }
@@ -1613,13 +4144,15 @@ fn part_pmi_observed(
         // A requirement on no faces (a hole whose bores the rules keep no cylinder for) is
         // listed and the rest written (question Q17).
         if let Some(what) = faceless(kind, req).filter(|_| !req.contains_key("planner")) {
-            // One the general tolerance covers is not a requirement: nothing to report.
-            if under_general {
-                continue;
+            if general_row {
+                skip(&format!("{what} names no faces (question Q17)"));
+            } else if !under_general {
+                let reason = format!(
+                    "{what} names no faces, so nothing in the file can carry it (question Q17)"
+                );
+                skip(&reason);
+                lines.not_written.push(reason);
             }
-            lines.not_written.push(format!(
-                "{what} names no faces, so nothing in the file can carry it (question Q17)"
-            ));
             continue;
         }
         if let Some(planned) = req.get("planner") {
@@ -1641,16 +4174,77 @@ fn part_pmi_observed(
                 if from.faces.is_empty() || to.faces.is_empty()
                     || planned.witnesses.as_ref().is_some_and(|pair| pair.iter().any(|s| s.faces.is_empty())))
             {
-                lines.not_written.push(format!(
+                let reason = format!(
                     "location {} has a support with no faces; not written",
                     planned.required.id
-                ));
+                );
+                if general_row {
+                    skip(&reason);
+                } else {
+                    lines.not_written.push(reason);
+                }
+                continue;
+            }
+            // A curved end is written at its tangent point (#314); quiddity gives one only where
+            // the bound touches a cylinder. Without it a reader would measure to an axis.
+            if let quiddity::dimensioning::Kind::Location { from, to, .. } = &planned.required.kind
+                && [from, to]
+                    .into_iter()
+                    .chain(planned.witnesses.iter().flatten())
+                    .any(|s| s.feature.starts_with("end:") && s.tangent.is_none())
+            {
+                let reason = format!(
+                    "location {} measures from a curved end with no cylinder tangent; not written",
+                    planned.required.id
+                );
+                if general_row {
+                    skip(&reason);
+                } else {
+                    lines.not_written.push(reason);
+                }
                 continue;
             }
             if mode == Mode::Add && thread_carries_planned(before, &planned) {
+                skip("the file's thread manufacturing data already states it");
                 continue;
             }
-            let dimension_kind = planned_kind(&planned, &mut f, &mut p.geometry, &point_unit)?;
+            hole_carriers(&mut planned, &loaded.part, || {
+                depth_input
+                    .get_or_insert_with(threaded_input)
+                    .as_ref()
+                    .map_err(|_| ())
+            });
+            let dimension_kind = if crate::dimensioning::is_straight_depth(&planned.required.kind) {
+                let result = match depth_input.get_or_insert_with(threaded_input) {
+                    Ok(input) => planned_depth_kind(
+                        &planned,
+                        input,
+                        &loaded.part,
+                        &mut f,
+                        &mut p,
+                        &point_unit,
+                    ),
+                    Err(reason) => Err(WriteError::Failed(reason.clone())),
+                };
+                match result {
+                    Ok(kind) => kind,
+                    Err(reason) => {
+                        let reason =
+                            format!("depth {}: {reason}; not written", planned.required.id);
+                        if general_row {
+                            skip(&reason);
+                        } else {
+                            lines.not_written.push(reason);
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                step_stages(&mut planned, || {
+                    depth_input.get_or_insert_with(threaded_input).as_ref().ok()
+                });
+                planned_kind(&planned, &mut f, &mut p.geometry, &point_unit, &letters)?
+            };
             // Keep generated measurements at Specify's established six decimal places in mm;
             // sub-nanometre frame-inference noise must not create inspection revisions.
             let measured = if planned.required.id.starts_with("specified:")
@@ -1669,7 +4263,7 @@ fn part_pmi_observed(
             ) {
                 Value::angle(decimal(measured)?, pmi::AngleUnit::Degree)
             } else {
-                mm(measured)?
+                mm(measured, &written_unit)?
             };
             let tolerance = match &planned.required.tolerance {
                 quiddity::dimensioning::Tolerance::Basic => DimTolerance::Basic,
@@ -1695,54 +4289,71 @@ fn part_pmi_observed(
                             limits: None,
                         }
                     } else {
-                        deviations(
-                            number(req, "upper")?,
-                            number(req, "lower")?,
-                            "planned dimension",
-                        )?
+                        dimension_tolerance(req, "planned dimension", &written_unit)?
                     }
+                }
+                // A tolerance this build does not know cannot be written correctly.
+                other => {
+                    return invalid(format!(
+                        "cannot write the planned dimension tolerance {other:?}"
+                    ));
                 }
             };
             observe("dimensions", p.dimensions.len(), req);
-            p.dimensions.push(Dimension {
-                kind: dimension_kind,
-                nominal: Some(nominal),
-                tolerance,
-                qualifier: None,
-                modifiers: if planned.required.reference.is_some() {
+            {
+                let mut dimension = Dimension::new(dimension_kind, tolerance);
+                dimension.nominal = Some(nominal);
+                dimension.modifiers = if planned.required.reference.is_some() {
                     vec![pmi::DimensionModifier::Reference]
                 } else {
                     vec![]
-                },
-                principle: None,
-            });
+                };
+                p.dimensions.push(dimension);
+            }
             origins.dimension(&mut p, req, under_general, f.0);
-            p.attributes.push(AttributeSet {
-                name: "specify dimension plan".into(),
-                on: Some(NoteOwner::Dimension(pmi::DimensionId(
+            p.attributes.push(crate::pmi_origin::attribute_set(
+                "specify dimension plan",
+                Some(NoteOwner::Dimension(pmi::DimensionId(
                     p.dimensions.len() - 1,
                 ))),
-                items: vec![(
+                vec![(
                     "requirement".into(),
                     AttributeValue::Text(
                         crate::dimensioning::metadata(&planned)
                             .map_err(|e| WriteError::Failed(e.to_string()))?,
                     ),
                 )],
-                description: None,
-                general_property: None,
-            });
+            ));
             if under_general {
                 general += 1;
             } else if kind == "size" {
-                lines.written.push(format!(
-                    "Ø{} {} on {}",
-                    pyfmt::g(planned.required.nominal),
-                    req.get("fit").map_or(String::new(), py_str),
+                // A stage's size (a counterbore's, a far step's) is on that stage's faces, not
+                // the whole hole the answer names: say which, so one answer written on two
+                // stages reads as two lines, not one repeated (#441).
+                let stage = matches!(&planned.required.kind,
+                    quiddity::dimensioning::Kind::Size { role, .. }
+                        if role != "bore.diameter" && role.ends_with(".diameter"));
+                let on = if stage {
+                    let mut faces: Vec<usize> = planned
+                        .supports
+                        .iter()
+                        .filter(|s| planned.required.covers.contains(&s.feature))
+                        .flat_map(|s| s.faces.iter().copied())
+                        .collect();
+                    faces.sort_unstable();
+                    faces.dedup();
+                    format!("{} faces {faces:?}", feature_name())
+                } else {
                     feature_name()
+                };
+                lines.written.push(format!(
+                    "{} on {on}",
+                    size_label(req, planned.required.nominal)?,
                 ));
             } else {
-                let how = if truthy(req.get("basic")) {
+                let how = if req.contains_key("limits") {
+                    String::new()
+                } else if truthy(req.get("basic")) {
                     "basic".into()
                 } else {
                     let (upper, lower) = (number(req, "upper")?, number(req, "lower")?);
@@ -1754,7 +4365,7 @@ fn part_pmi_observed(
                 };
                 lines.written.push(format!(
                     "location {} {how} to {} from faces {}",
-                    pyfmt::g(planned.required.nominal),
+                    limit_label(req).unwrap_or_else(|| pyfmt::g(planned.required.nominal)),
                     feature_name(),
                     face_list(req.get("reference"))
                 ));
@@ -1790,34 +4401,33 @@ fn part_pmi_observed(
                             limits: None,
                         }
                     }
-                    _ => deviations(
-                        number(req, "upper")?,
-                        number(req, "lower")?,
+                    _ => dimension_tolerance(
+                        req,
                         &format!("size on {}", feature_name()),
+                        &written_unit,
                     )?,
                 };
                 observe("dimensions", p.dimensions.len(), req);
-                p.dimensions.push(Dimension {
-                    kind: DimensionKind::Size {
-                        feature,
-                        kind: SizeKind::Diameter,
-                        path: None,
-                        angle: None,
-                    },
-                    nominal: Some(mm(nominal)?),
-                    tolerance,
-                    qualifier: None,
-                    modifiers: Vec::new(),
-                    principle: None,
-                });
+                {
+                    let mut dimension = Dimension::new(
+                        DimensionKind::Size {
+                            feature,
+                            kind: SizeKind::Diameter,
+                            path: None,
+                            angle: None,
+                        },
+                        tolerance,
+                    );
+                    dimension.nominal = Some(mm(nominal, &written_unit)?);
+                    p.dimensions.push(dimension);
+                }
                 origins.dimension(&mut p, req, under_general, f.0);
                 if under_general {
                     general += 1;
                 } else {
                     lines.written.push(format!(
-                        "Ø{} {} on {}",
-                        pyfmt::g(nominal),
-                        fit.map_or(String::new(), py_str),
+                        "{} on {}",
+                        size_label(req, nominal)?,
                         feature_name()
                     ));
                 }
@@ -1839,37 +4449,39 @@ fn part_pmi_observed(
                     (DimTolerance::None, "general".to_string())
                 } else {
                     let (upper, lower) = (number(req, "upper")?, number(req, "lower")?);
-                    let how = if upper == -lower {
+                    let how = if req.contains_key("limits") {
+                        String::new()
+                    } else if upper == -lower {
                         format!("±{}", pyfmt::g(upper))
                     } else {
                         format!("+{}/{}", pyfmt::g(upper), pyfmt::signed_g(lower))
                     };
                     let what = format!("location to {}", feature_name());
-                    (deviations(upper, lower, &what)?, how)
+                    (dimension_tolerance(req, &what, &written_unit)?, how)
                 };
                 observe("dimensions", p.dimensions.len(), req);
-                p.dimensions.push(Dimension {
-                    kind: DimensionKind::Location {
-                        from,
-                        to,
-                        kind: LocationKind::LinearDistance,
-                        path: None,
-                        directed: false,
-                        angle: None,
-                    },
-                    nominal: Some(mm(distance)?),
-                    tolerance,
-                    qualifier: None,
-                    modifiers: Vec::new(),
-                    principle: None,
-                });
+                {
+                    let mut dimension = Dimension::new(
+                        DimensionKind::Location {
+                            from,
+                            to,
+                            kind: LocationKind::LinearDistance,
+                            path: None,
+                            directed: false,
+                            angle: None,
+                        },
+                        tolerance,
+                    );
+                    dimension.nominal = Some(mm(distance, &written_unit)?);
+                    p.dimensions.push(dimension);
+                }
                 origins.dimension(&mut p, req, under_general, f.0);
                 if under_general {
                     general += 1;
                 } else {
                     lines.written.push(format!(
                         "location {} {how} to {} from faces {}",
-                        pyfmt::g(distance),
+                        limit_label(req).unwrap_or_else(|| pyfmt::g(distance)),
                         feature_name(),
                         face_list(req.get("reference"))
                     ));
@@ -1880,7 +4492,7 @@ fn part_pmi_observed(
                     req.get("faces"),
                     &format!("the thread on {}", feature_name()),
                 )?;
-                let (pmi_thread, attributes) = thread(req, feature)?;
+                let (pmi_thread, attributes) = thread(req, feature, &written_unit)?;
                 observe("threads", p.threads.len(), req);
                 p.threads.push(pmi_thread);
                 p.attributes.push(attributes);
@@ -1894,7 +4506,7 @@ fn part_pmi_observed(
             }
             "knurl" => {
                 let pattern = text(req, "pattern")?;
-                match knurl(req, pattern, &feature_name())? {
+                match knurl(req, pattern, &feature_name(), &written_unit)? {
                     Err(why) => lines.not_written.push(format!(
                         "{pattern} knurl on {}: {why}, so AP242's turned_knurl cannot be \
                          completed (it needs at least three of the number of teeth, tooth \
@@ -1916,6 +4528,25 @@ fn part_pmi_observed(
                     }
                 }
             }
+            "note" if mode == Mode::Add && hole_note_stated(before, req) => {
+                lines.warnings.push(format!(
+                    "note {} on {} is already stated in the file; not written again",
+                    text(req, "text")?,
+                    feature_name()
+                ));
+            }
+            "note" => {
+                let words = text(req, "text")?;
+                let on = f.of(req.get("faces"), &format!("the note on {}", feature_name()))?;
+                p.attributes.push(crate::pmi_origin::attribute_set(
+                    SEMANTIC_TEXT,
+                    Some(NoteOwner::Feature(on)),
+                    vec![(HOLE_NOTE.into(), AttributeValue::Text(words.into()))],
+                ));
+                lines
+                    .written
+                    .push(format!("note {words} on {}", feature_name()));
+            }
             "finish" => {
                 let value = py_str(req.get("value").unwrap_or(&Json::Null));
                 let faces = face_list(req.get("faces"));
@@ -1923,11 +4554,10 @@ fn part_pmi_observed(
                     Some(parameter) if face_ids(req.get("faces")).is_some() => {
                         let on = f.of(req.get("faces"), &format!("the surface finish {value}"))?;
                         observe("surface_textures", p.surface_textures.len(), req);
-                        p.surface_textures.push(SurfaceTexture {
-                            on: Some(on),
-                            material_removal: MaterialRemoval::AnyProcessAllowed,
-                            parameters: vec![parameter],
-                        });
+                        let mut texture = SurfaceTexture::new(removal);
+                        texture.on = Some(on);
+                        texture.parameters = vec![parameter];
+                        p.surface_textures.push(texture);
                         lines
                             .written
                             .push(format!("surface finish {value} on faces {faces}"));
@@ -1949,37 +4579,45 @@ fn part_pmi_observed(
                         pyfmt::repr_str(other)
                     ));
                 };
-                let target = f.of(
-                    req.get("faces"),
-                    &format!("the {other} tolerance on {}", feature_name()),
-                )?;
+                // A line element (#426): the tolerance is on its supplemental line, as the file
+                // it came from states it, not on the faces the line lies on.
+                let target = match req.get("line") {
+                    Some(_) if other != "straightness" => {
+                        return invalid(format!(
+                            "the {other} tolerance on {}: only a straightness is written on a line",
+                            feature_name()
+                        ));
+                    }
+                    Some(line) => {
+                        let (from, to) = line_ends(line).ok_or_else(|| {
+                            WriteError::Invalid(format!(
+                                "the {other} tolerance on {}: its line is not two distinct ends",
+                                feature_name()
+                            ))
+                        })?;
+                        let g = pmi::GeometryId(p.geometry.len());
+                        p.geometry.push(line_geometry(from, to, &written_unit)?);
+                        f.intern(Feature::Items(vec![Anchor::Geometry(g)]))
+                    }
+                    None => f.of(
+                        req.get("faces"),
+                        &format!("the {other} tolerance on {}", feature_name()),
+                    )?,
+                };
                 let value = number(req, "tolerance")?;
                 let mmc = truthy(req.get("mmc"));
                 observe("tolerances", p.tolerances.len(), req);
-                p.tolerances.push(GeometricTolerance {
-                    kind: tolerance_kind,
-                    target: ToleranceTarget::Feature(target),
-                    magnitude: Some(mm(value)?),
-                    zone: truthy(req.get("diametral")).then_some(Zone {
-                        form: ZoneForm::CylindricalOrCircular,
-                        projected: None,
-                        non_uniform: None,
-                        runout_angle: None,
-                        affected_plane: None,
-                        affected_plane_kind: None,
-                    }),
-                    modifiers: if mmc {
-                        vec![ToleranceModifier::MaximumMaterialRequirement]
-                    } else {
-                        Vec::new()
-                    },
-                    unit_basis: None,
-                    maximum: None,
-                    unequal: None,
-                    datums: system(req)?,
-                    auxiliary: Vec::new(),
-                    description: Some(PMI_PROVENANCE.into()),
-                });
+                let mut tolerance =
+                    GeometricTolerance::new(tolerance_kind, ToleranceTarget::Feature(target));
+                tolerance.magnitude = Some(mm(value, &written_unit)?);
+                tolerance.zone = truthy(req.get("diametral"))
+                    .then(|| Zone::new(ZoneForm::CylindricalOrCircular));
+                if mmc {
+                    tolerance.modifiers = vec![ToleranceModifier::MaximumMaterialRequirement];
+                }
+                tolerance.datums = system(req)?;
+                tolerance.description = Some(PMI_PROVENANCE.into());
+                p.tolerances.push(tolerance);
                 let on = if truthy(req.get("feature")) {
                     feature_name()
                 } else {
@@ -1994,10 +4632,7 @@ fn part_pmi_observed(
         }
     }
     if general > 0 {
-        lines.written.push(format!(
-            "{general} dimension{} under the general tolerance",
-            if general == 1 { "" } else { "s" }
-        ));
+        lines.written.push(general_count_line(general));
     }
     for d in &intent.datums {
         let letter = d.get("letter").and_then(Json::as_str).unwrap_or("");
@@ -2021,8 +4656,8 @@ fn part_pmi_observed(
             Ok(false)
         }
         Some(old) => invalid(format!(
-            "the part already states {what} {old}; adding {new} would give it two (it was \
-             not written by specify-core, so it is added to, not replaced)"
+            "the part already states {what} {old}; adding {new} would give it two (the \
+             file's value stands whoever wrote it: changing it is an explicit edit)"
         )),
         None => Ok(true),
     };
@@ -2035,11 +4670,7 @@ fn part_pmi_observed(
             .map(|m| m.id.as_str())
             .filter(|_| add);
         if stated("material", old, &name, &mut lines)? {
-            p.material = Some(Material {
-                id: name.clone(),
-                name: None,
-                density: None,
-            });
+            p.material = Some(Material::new(name.clone()));
             lines.written.push(format!("material {name}"));
         }
     }
@@ -2049,15 +4680,41 @@ fn part_pmi_observed(
         .filter(|v| truthy(Some(v)))
     {
         let text = py_str(general);
-        let old = before
-            .general
-            .iter()
-            .find_map(|g| match g {
-                GeneralTolerance::Class { text, .. } => Some(text.as_str()),
-                GeneralTolerance::Table { .. } => None,
-            })
-            .filter(|_| add);
-        if stated("general tolerance", old, &text, &mut lines)? {
+        let file_unit = crate::existing::file_length_unit(loaded);
+        // What the file states, in any form (a class, a table and its note, a ± note),
+        // whoever wrote it: a different one is refused, as add cannot replace it.
+        let shown = stated_general(before, &file_unit).filter(|_| add);
+        let old = shown.as_deref();
+        let block = crate::tolerance_block::parse(&text).map_err(WriteError::Invalid)?;
+        if let Some(block) = block {
+            // A block as stated (#228): the decimal-place lines as AP242's default tolerance
+            // table, in the block's unit; the lines it cannot express in the general tolerance
+            // note beside it. Nothing else: no class, no dimension.
+            let written = block.written(&file_unit).map_err(WriteError::Invalid)?;
+            let new = general_shown(&text, &file_unit)?;
+            if stated("general tolerance", old, &new, &mut lines)? {
+                lines.warnings.extend(block.warnings());
+                if let Some(table) = written.table {
+                    p.general.push(table);
+                    lines.written.push(format!(
+                        "general tolerance table in {}",
+                        unit_label(&block.unit_in(&file_unit))
+                    ));
+                }
+                if let Some(note) = written.note {
+                    p.attributes.push(general_tolerance_note_set(&note));
+                    lines.written.push(format!("general tolerance note {note}"));
+                }
+                lines.written.push(format!("general tolerance {new}"));
+            }
+        } else if crate::tolerancing::plus_minus(&text).is_some() {
+            // A ± figure is no ISO 2768 class, which the kernel's general tolerance carries:
+            // it is written as the part's general tolerance note.
+            if stated("general tolerance", old, &text, &mut lines)? {
+                p.attributes.push(general_tolerance_note_set(&text));
+                lines.written.push(format!("general tolerance note {text}"));
+            }
+        } else if stated("general tolerance", old, &text, &mut lines)? {
             p.general.push(GeneralTolerance::Class {
                 standard: pmi::standards::Iso2768::recognise(&text),
                 text: text.clone(),
@@ -2069,7 +4726,7 @@ fn part_pmi_observed(
     // as a surface texture on the part (ISO 10303-1110), the rest as the PMI practice's
     // 'semantic text' on the part (§7.4), one attribute set per note. Its text item is named by
     // the kind Python's text route gives the note ('surface treatment', 'heat treatment',
-    // 'edge condition'), so specify-core's `part_settings`, which scans for an item of that
+    // 'edge condition'), so specify-pmi's `part_settings`, which scans for an item of that
     // name, reads it too.
     for key in crate::rules::NOTES {
         if key == "notes" {
@@ -2089,21 +4746,19 @@ fn part_pmi_observed(
                         return invalid(
                             "the part already states general notes; adding a different list \
                              would give it conflicting note indices (it was not written by \
-                             specify-core, so it is added to, not replaced)",
+                             specify-pmi, so it is added to, not replaced)",
                         );
                     }
                 }
                 for (i, words) in notes.into_iter().enumerate() {
-                    p.attributes.push(AttributeSet {
-                        description: None,
-                        general_property: None,
-                        name: SEMANTIC_TEXT.into(),
-                        on: None,
-                        items: vec![
+                    p.attributes.push(crate::pmi_origin::attribute_set(
+                        SEMANTIC_TEXT,
+                        None,
+                        vec![
                             ("general note".into(), AttributeValue::Text(words.into())),
                             (NOTE_INDEX.into(), AttributeValue::Integer((i + 1) as i64)),
                         ],
-                    });
+                    ));
                     lines
                         .written
                         .push(format!("general note {} {words}", i + 1));
@@ -2123,25 +4778,59 @@ fn part_pmi_observed(
                 ));
                 continue;
             };
-            p.surface_textures.push(SurfaceTexture {
-                on: None,
-                material_removal: MaterialRemoval::AnyProcessAllowed,
-                parameters: vec![parameter],
-            });
+            let mut texture = SurfaceTexture::new(removal);
+            texture.parameters = vec![parameter];
+            p.surface_textures.push(texture);
         } else {
             let kind = crate::existing::PART_NOTES
                 .iter()
                 .find(|(k, _)| *k == key)
                 .map_or(name.as_str(), |(_, kind)| kind);
-            p.attributes.push(AttributeSet {
-                description: None,
-                general_property: None,
-                name: SEMANTIC_TEXT.into(),
-                on: None,
-                items: vec![(kind.to_string(), AttributeValue::Text(words.clone()))],
-            });
+            p.attributes.push(crate::pmi_origin::attribute_set(
+                SEMANTIC_TEXT,
+                None,
+                vec![(kind.to_string(), AttributeValue::Text(words.clone()))],
+            ));
         }
         lines.written.push(format!("{name} {words}"));
+    }
+    // How the part is made: a user defined attribute on its product definition, only when
+    // answered or a suggestion was accepted (an unanswered part is machined, and writes none).
+    if let Some(process) = intent
+        .part
+        .get(crate::process::INTENT_KEY)
+        .and_then(Json::as_str)
+    {
+        if crate::process::normalised(process) != Some(process) {
+            return invalid(format!(
+                "the intent's process {} is not one of {}",
+                pyfmt::repr_str(process),
+                crate::process::PROCESSES.join(", ")
+            ));
+        }
+        let suggested = truthy(intent.part.get(crate::process::INTENT_DEFAULT_KEY));
+        // Add retains the source's process UDA. Accept an equal intent without writing a
+        // second UDA, and refuse a contradictory direct intent that bypassed the rules.
+        if add && before.attributes.iter().any(crate::process::is_process_set) {
+            let old = crate::process::indexed_pmi(before, true);
+            let old = old.as_ref().and_then(|(_, field)| field.value.as_str());
+            if old != Some(process) {
+                let old = old.unwrap_or("with an unsupported value");
+                return invalid(format!(
+                    "the part already states process {old}; adding {process} would give it two"
+                ));
+            }
+            lines.warnings.push(format!(
+                "process {process} is already stated in the file; not written again"
+            ));
+        } else {
+            p.attributes
+                .push(crate::process::attribute_set(process, suggested));
+            lines.written.push(format!(
+                "process {process}{}",
+                if suggested { " (suggested)" } else { "" }
+            ));
+        }
     }
     p.features = features;
     Ok((p, lines))
@@ -2149,7 +4838,7 @@ fn part_pmi_observed(
 
 /// A thread of the intent as haecceity's `Thread`, with what is not thread semantics (pitch,
 /// tapping drill, depths, through) as a user defined attribute set on its feature. haecceity's
-/// own mapping of specify-core's threads (its `pmi_write.rs` test): one thread ('number of
+/// own mapping of specify-pmi's threads (its `pmi_write.rs` test): one thread ('number of
 /// threads' 1), form "M", the designation as the qualifier, the major diameter the nominal
 /// (upstream need U8: what 'number of threads' counts and where the pitch goes are open). The
 /// attribute names are Python's UDA names; 'through' is the string "true" as Python writes it
@@ -2157,6 +4846,7 @@ fn part_pmi_observed(
 fn thread(
     req: &Map<String, Json>,
     feature: FeatureId,
+    unit: &LengthUnit,
 ) -> Result<(Thread, AttributeSet), WriteError> {
     let side = text(req, "side")?;
     let internal = match side {
@@ -2184,39 +4874,37 @@ fn thread(
                 })?
         }
     };
-    let major = length(major)?;
-    let thread = Thread {
+    let major = length(major, unit)?;
+    let mut thread = Thread::new(
         feature,
-        partial_area: Some(feature),
-        side: if internal {
+        if internal {
             ThreadSide::Internal
         } else {
             ThreadSide::External
         },
-        major_diameter: major.clone(),
-        minor_diameter: None,
-        pitch_diameter: None,
+        major.clone(),
         // The literal 1. is a valid Decimal, independent of the STEP input.
-        number_of_threads: Ratio(Decimal::parse("1.").expect("a decimal")),
-        form: "M".into(),
-        fit_class: text(req, "class")?.into(),
-        fit_class_2: None,
-        hand: if req.get("hand").and_then(Json::as_str) == Some("LH") {
+        Ratio(Decimal::parse("1.").expect("a decimal")),
+        "M".into(),
+        text(req, "class")?.into(),
+        if req.get("hand").and_then(Json::as_str) == Some("LH") {
             Hand::Left
         } else {
             Hand::Right
         },
-        crest: None,
-        qualifier: Some(text(req, "spec")?.into()),
-        nominal_size: Some(major),
-        runout: None,
-    };
+    );
+    thread.partial_area = Some(feature);
+    thread.qualifier = Some(text(req, "spec")?.into());
+    thread.nominal_size = Some(major);
     let mut items = vec![(
         "pitch".to_string(),
-        AttributeValue::Measure(mm(number(req, "pitch")?)?),
+        AttributeValue::Measure(mm(number(req, "pitch")?, unit)?),
     )];
     let mut measure = |key: &str, name: &str| -> Result<(), WriteError> {
-        items.push((name.into(), AttributeValue::Measure(mm(number(req, key)?)?)));
+        items.push((
+            name.into(),
+            AttributeValue::Measure(mm(number(req, key)?, unit)?),
+        ));
         Ok(())
     };
     if internal {
@@ -2232,13 +4920,11 @@ fn thread(
     }
     Ok((
         thread,
-        AttributeSet {
-            description: None,
-            general_property: None,
-            name: "thread manufacturing".into(),
-            on: Some(NoteOwner::Feature(feature)),
+        crate::pmi_origin::attribute_set(
+            "thread manufacturing",
+            Some(NoteOwner::Feature(feature)),
             items,
-        },
+        ),
     ))
 }
 
@@ -2257,6 +4943,7 @@ fn knurl(
     req: &Map<String, Json>,
     pattern: &str,
     name: &str,
+    unit: &LengthUnit,
 ) -> Result<Result<(pmi::Knurl, Vec<String>), String>, WriteError> {
     let diamond = match pattern {
         "straight" => false,
@@ -2336,29 +5023,23 @@ fn knurl(
             crate::standards::KNURL_STANDARD
         ));
     }
-    let optional_length = |x: Option<f64>| x.map(length).transpose();
-    let k = pmi::Knurl {
-        feature: FeatureId(0),
-        pattern: if diamond {
+    let optional_length = |x: Option<f64>| x.map(|x| length(x, unit)).transpose();
+    let mut k = pmi::Knurl::new(
+        FeatureId(0),
+        if diamond {
             pmi::KnurlPattern::Diamond
         } else {
             pmi::KnurlPattern::Straight
         },
-        major_diameter: length(diameter)?,
-        nominal_diameter: length(diameter)?,
-        diametral_pitch: length(pitch)?,
-        number_of_teeth: teeth.map(pmi::Count),
-        tooth_depth: optional_length(tooth_depth)?,
-        root_fillet: optional_length(root_fillet)?,
-        helix_angle: helix_angle
-            .map(|a| {
-                Ok::<_, WriteError>(pmi::Angle {
-                    value: decimal(a)?,
-                    unit: pmi::AngleUnit::Degree,
-                })
-            })
-            .transpose()?,
-        helix_hand: None,
-    };
+        length(diameter, unit)?,
+        length(diameter, unit)?,
+        length(pitch, unit)?,
+    );
+    k.number_of_teeth = teeth.map(pmi::Count);
+    k.tooth_depth = optional_length(tooth_depth)?;
+    k.root_fillet = optional_length(root_fillet)?;
+    k.helix_angle = helix_angle
+        .map(|a| Ok::<_, WriteError>(pmi::Angle::new(decimal(a)?, pmi::AngleUnit::Degree)))
+        .transpose()?;
     Ok(Ok((k, warnings)))
 }

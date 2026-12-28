@@ -1,4 +1,4 @@
-//! `specify-core serve`: a long-lived child process speaking JSON lines (port of `serve.py`).
+//! `specify-pmi serve`: a long-lived child process speaking JSON lines (port of `serve.py`).
 //!
 //! A host sends one request per line on stdin; one reply per line comes back on stdout, and
 //! nothing else is ever written to stdout (diagnostics, such as a panic's message, go to
@@ -12,23 +12,22 @@
 //! -> {"id": 6, "ok": true, "result": {"parts": [{"part": 0, "name": ..., "product_id": ...,
 //!    ...}, ...]}} (a part is named on the wire by its index, "part")
 //!    and "analyse" of an assembly says which: {..., "part": 1}
+//!    Optional "max_deviation_mm": finite mm, at least 0.001, for a measured mesh bound;
+//!    omitted/null keeps the default mesh. Unmet bounds refuse the whole request as invalid.
 //! {"id": 2, "op": "questions", "analysis": {...}, "answers": {...}}
 //! {"id": 3, "op": "preview", "analysis": {...}, "answers": {...}, "step": "/path/part.step"}
 //! -> the intent, with "anchors" for its labels when the step is given
 //! {"id": 5, "op": "interpret", "analysis": ..., "answers": ..., "question": id, "text": "M6"}
 //! -> {"id": 5, "ok": true, "result": {"value": "clearance:M6", "code": ..., "callout": ...}}
-//! {"id": 4, "op": "write", "step": ..., "analysis": ..., "answers": ...,
-//!  "output": "/path/out.step", "accept_defaults": true}
-//! -> the report and the intent; the answers are stored in the file
-//! -> {"id": 4, "ok": false, "error": {"code": "incomplete", "message": ..., "missing": [...]}}
-//! {"id": 7, "op": "write", "step": ..., "output": ..., "accept_defaults": true,
-//!  "parts": [{"analysis": ..., "answers": ...}, ...]}
-//! -> parts of an assembly, written together (one part may be written alone: the others and
-//!    their stored answers are left as they are)
+//! {"id": 4, "op": "write", "step": ..., "edits": {...}, "output": "/path/out.step", "part": 0}
+//! -> {"id": 4, "ok": true, "result": {"report": {...}}}: an edit list (or a 0.2 answers file),
+//!    applied all or nothing as the command line's `write STEP EDITS.json -o OUT --part K`
+//!    does; an edit list that cannot be applied is `invalid`, naming every failing entry, and
+//!    writes nothing. (Before 0.4.0 `write` took an analysis and answers; that is refused.)
 //! ```
 //!
 //! Errors are `{code, message}`: `incomplete` (with `missing`, and `part` in an assembly),
-//! `invalid` (an answer specify-core refuses, or a malformed request: a missing field is
+//! `invalid` (an answer specify-pmi refuses, or a malformed request: a missing field is
 //! `missing field 'name'`, as Python's `KeyError` reads), or `failed` (anything else, with a
 //! `trace`: the error's debug form, or a panic's message, location and backtrace). A line that
 //! is not JSON, or JSON that is not an object, is answered as `invalid` and the child carries
@@ -71,7 +70,12 @@ const KEEP: usize = 2;
 enum Failure {
     Incomplete(IncompleteError),
     Invalid(String),
-    Failed { message: String, trace: String },
+    /// An approved default refused: `invalid`, naming it (and both values when they differ).
+    Unapproved(api::Unapproved),
+    Failed {
+        message: String,
+        trace: String,
+    },
 }
 
 impl From<Error> for Failure {
@@ -83,6 +87,7 @@ impl From<Error> for Failure {
             Error::Rules(rules::Error::Invalid(m)) => Failure::Invalid(m),
             Error::Load(e) => Failure::Invalid(e.to_string()),
             Error::Write(WriteError::Invalid(m)) => Failure::Invalid(m),
+            Error::Unapproved(u) => Failure::Unapproved(u),
             other => Failure::Failed {
                 message: other.to_string(),
                 trace: format!("{other:?}"),
@@ -121,7 +126,7 @@ pub fn serve(input: impl BufRead, mut replies: impl Write) -> io::Result<()> {
     panic::set_hook(Box::new(|info| {
         let text = format!("{info}\n{}", std::backtrace::Backtrace::force_capture());
         // The panic goes to stderr as well, never to stdout.
-        eprintln!("specify-core serve: {info}");
+        eprintln!("specify-pmi serve: {info}");
         PANIC.with(|p| *p.borrow_mut() = Some(text));
     }));
     let mut server = Server::default();
@@ -210,6 +215,18 @@ impl Server {
                 return Ok(json!({ "parts": parts }));
             }
             Some("analyse") => {
+                let max_deviation_mm = match request.get("max_deviation_mm") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => {
+                        let limit = value.as_f64().ok_or_else(|| {
+                            Failure::Invalid(
+                                "max_deviation_mm must be a positive finite number in mm".into(),
+                            )
+                        })?;
+                        crate::mesh::validate_max_deviation(limit).map_err(Failure::Invalid)?;
+                        Some(limit)
+                    }
+                };
                 let step = path(request, "step")?;
                 let part = match request.get("part") {
                     None | Some(Value::Null) => None,
@@ -221,13 +238,16 @@ impl Server {
                 let (analysis, warnings) = api::analyse_reporting_in(&file, &loaded)?;
                 let mut result = Map::new();
                 result.insert("analysis".into(), analysis);
-                result.insert("mesh".into(), api::mesh(&loaded));
+                result.insert(
+                    "mesh".into(),
+                    api::mesh_with_max_deviation(&loaded, max_deviation_mm)?,
+                );
                 if !warnings.is_empty() {
                     result.insert("warnings".into(), json!(warnings));
                 }
                 return Ok(Value::Object(result));
             }
-            Some("write") if request.contains_key("parts") => return write_parts(request),
+            Some("write") => return write_edits(request),
             // Only in this module's unit tests: a request that panics.
             #[cfg(test)]
             Some("panic for a test") => panic!("a panic for a test"),
@@ -236,16 +256,20 @@ impl Server {
         // Every other op works on an analysis passed back in (asked for before the op is
         // known, as Python's `request["analysis"]` is).
         let analysis = field(request, "analysis")?;
-        let answers = answers(request.get("answers"))?;
+        // What the file decided stays decided (ADR P11), as the sessions resume it.
+        let answers = api::with_stored(analysis, &answers(request.get("answers"))?);
         match op.as_str() {
             Some("questions") => {
                 let qs = api::questions(analysis, &answers)?;
+                // Each default's rule (docs/rule-sources.md), when asked for: the reply
+                // otherwise stays the Python implementation's.
+                let traced = request.get("sources").is_some_and(truthy);
                 let open: Vec<&str> = rules::open_questions(&qs, &answers)
                     .iter()
                     .map(|q| q.id.as_str())
                     .collect();
                 Ok(json!({
-                    "questions": qs.iter().map(|q| q.to_dict()).collect::<Vec<_>>(),
+                    "questions": qs.iter().map(|q| q.to_dict_with(traced)).collect::<Vec<_>>(),
                     "open": open,
                     "problems": problems(analysis, &answers)?,
                 }))
@@ -261,20 +285,6 @@ impl Server {
                     intent["anchors"] = Value::Object(anchors);
                 }
                 Ok(json!({ "intent": intent }))
-            }
-            Some("write") => {
-                let defaults = request.get("accept_defaults").is_some_and(truthy);
-                let mut intent = api::apply(analysis, &answers, defaults)?;
-                if request.get("bom").is_some_and(truthy) {
-                    crate::bom::accept_suggestions(analysis, &answers, &mut intent)
-                        .map_err(Failure::Invalid)?;
-                }
-                // The answers as given, defaults not filled in: resumed, a default not chosen
-                // stays a default and follows the rules as they then are.
-                let step = path(request, "step")?;
-                let output = path(request, "output")?;
-                let report = api::write_file(&step, &intent, &output, Some(&answers))?;
-                Ok(json!({"report": report.to_dict(), "intent": intent.to_dict()}))
             }
             _ => Err(Failure::Invalid(format!("unknown op {}", repr(op)))),
         }
@@ -371,45 +381,34 @@ impl Server {
     }
 }
 
-/// `write` with `parts`: several parts of an assembly, each applied with its answers (a
-/// refusal naming the part), then written together.
-fn write_parts(request: &Map<String, Value>) -> Handled {
-    let defaults = request.get("accept_defaults").is_some_and(truthy);
-    let Some(parts) = field(request, "parts")?.as_array() else {
-        return Err(Failure::Invalid("'parts' is not a list".into()));
-    };
-    let mut written = Vec::with_capacity(parts.len());
-    for p in parts {
-        let analysis = field_of(p, "analysis")?;
-        let part = analysis
-            .get("binding")
-            .and_then(|b| b.get("part"))
-            .unwrap_or(&json!(0))
-            .clone();
-        let answers = answers(p.get("answers"))?;
-        let mut intent = api::apply(analysis, &answers, defaults).map_err(|e| match e {
-            Error::Rules(rules::Error::Incomplete(e)) => Failure::Incomplete(IncompleteError::new(
-                e.missing,
-                Some(part.as_u64().unwrap_or(0) as usize),
-            )),
-            Error::Rules(rules::Error::Invalid(m)) => {
-                Failure::Invalid(format!("part {}: {m}", python_str(&part)))
-            }
-            other => Failure::from(other),
-        })?;
-        if request.get("bom").is_some_and(truthy) {
-            crate::bom::accept_suggestions(analysis, &answers, &mut intent)
-                .map_err(Failure::Invalid)?;
-        }
-        written.push((intent, Some(answers)));
+/// `write`: an edit list (or a 0.2 answers file) applied to a part of the file, all or nothing,
+/// and written to `output`, as the command line's `write STEP EDITS.json -o OUT [--part K]`.
+fn write_edits(request: &Map<String, Value>) -> Handled {
+    if request.contains_key("analysis") || request.contains_key("parts") {
+        return Err(Failure::Invalid(
+            "a write of an analysis and answers was removed in 0.4.0: send \
+             {\"op\": \"write\", \"step\", \"edits\", \"output\", \"part\"?} \
+             (an edit list, or a 0.2 answers file)"
+                .into(),
+        ));
     }
     let step = path(request, "step")?;
     let output = path(request, "output")?;
-    let report = api::write_parts(&step, &written, &output)?;
-    Ok(json!({
-        "report": report.to_dict(),
-        "intents": written.iter().map(|(i, _)| i.to_dict()).collect::<Vec<_>>(),
-    }))
+    let part = match request.get("part") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(index(v, "part")?),
+    };
+    let text = match field(request, "edits")? {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    let refused = |failures: Vec<crate::edits::Failure>| {
+        Failure::Invalid(crate::session::edits_refused(&failures))
+    };
+    let list = crate::edits::read(&text).map_err(refused)?;
+    let loaded = part::load(&step, part).map_err(Error::Load)?;
+    let applied = crate::writer::apply::apply_to(&loaded, &list, &output).map_err(refused)?;
+    Ok(json!({"report": applied.to_dict()}))
 }
 
 /// What someone typed for a question, read as the answer it means.
@@ -465,6 +464,16 @@ fn error(failure: Failure) -> Value {
             Value::Object(out)
         }
         Failure::Invalid(message) => json!({"code": "invalid", "message": message}),
+        Failure::Unapproved(u) => {
+            let mut out = json!({"code": "invalid", "message": u.message, "part": u.part,
+                                 "question": u.question});
+            if let Some(values) = u.values {
+                let (expected, current) = *values;
+                out["expected"] = expected;
+                out["current"] = current;
+            }
+            out
+        }
         Failure::Failed { message, trace } => {
             json!({"code": "failed", "message": message, "trace": trace})
         }

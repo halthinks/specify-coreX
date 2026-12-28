@@ -2,18 +2,120 @@
 //! alpha.6 inputs, not outputs recaptured from Python or regenerated after the pin changed.
 use haecceity::p21::{Attribute, Document, Edit, RawEntity};
 use serde_json::{Map, Value, json};
-use specify_core::{
+use specify_pmi::{
     api,
     features::{self, Feature},
     part, resume, rules, writer,
 };
 mod common;
+
+fn open_measurements(analysis: &Value) -> Vec<String> {
+    analysis["table"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            row["open"] == true && matches!(row["kind"].as_str(), Some("length" | "location"))
+        })
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect()
+}
 use std::{collections::BTreeSet, path::Path};
 
 fn fixture(name: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(name)
+}
+
+/// ADR P11 (D6): of the saved answers `expected`, a resumed analysis keeps those that leave no
+/// PMI and that the file does not state; one whose requirement the file states, or whose
+/// question has no row, is dropped silently; one with no requirement for it in the file is dropped with exactly one warning,
+/// and its question is open again. Returns the kept answers and the reopened ids.
+fn p11_resumed(
+    expected: &Map<String, Value>,
+    analysis: &Value,
+    warnings: &[String],
+) -> (Map<String, Value>, BTreeSet<String>) {
+    use specify_pmi::feature_table::{is_requirement, leaves_nothing};
+    let state = |id: &str| {
+        analysis["table"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .map(|r| r["state"].as_str().unwrap().to_string())
+    };
+    let tail = ": no requirement for this answer in the file; the question is open again";
+    let mut kept = Map::new();
+    let mut reopened = BTreeSet::new();
+    for (id, value) in expected {
+        let row = state(id);
+        if !is_requirement(id) || (leaves_nothing(value) && row.as_deref() != Some("stated")) {
+            kept.insert(id.clone(), value.clone());
+            continue;
+        }
+        let said = format!(
+            "saved answer {id} ({}){tail}",
+            specify_pmi::choices::short_repr(value, 6)
+        );
+        let times = warnings.iter().filter(|w| **w == said).count();
+        match row.as_deref() {
+            Some("gap") => {
+                assert_eq!(times, 1, "{said}: {warnings:?}");
+                reopened.insert(id.clone());
+            }
+            // Stated, or no row: the question is not asked (another feature's row covers its
+            // faces); neither is said.
+            other => {
+                assert!(matches!(other, Some("stated") | None), "{id}: {other:?}");
+                assert!(
+                    !warnings
+                        .iter()
+                        .any(|w| w.starts_with(&format!("saved answer {id} "))),
+                    "{id}: {warnings:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(analysis["resume"]["answers"], json!(kept));
+    assert_eq!(
+        warnings.iter().filter(|w| w.ends_with(tail)).count(),
+        reopened.len(),
+        "{warnings:?}"
+    );
+    (kept, reopened)
+}
+
+/// The saved answers `saved` as the resumed analysis carries them: migrated ids renamed,
+/// unresolved ones left out (they are reported apart).
+fn carried(saved: &Value, analysis: &Value) -> Map<String, Value> {
+    let resume = &analysis["resume"];
+    let moves: Vec<(&str, &str)> = resume["migrated"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|pair| (pair[0].as_str().unwrap(), pair[1].as_str().unwrap()))
+        .collect();
+    let unresolved: Vec<&str> = resume["unresolved"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|u| u["id"].as_str().unwrap())
+        .collect();
+    saved
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(id, _)| !unresolved.contains(&id.as_str()))
+        .map(|(id, value)| {
+            let id = moves
+                .iter()
+                .find(|(old, _)| old == id)
+                .map_or(id.as_str(), |(_, new)| new);
+            (id.to_string(), value.clone())
+        })
+        .collect()
 }
 
 #[test]
@@ -27,8 +129,45 @@ fn five_real_alpha6_files_resume_all_87_answers_including_a_rotated_part() {
         .unwrap();
         let loaded = part::load(&fixture(&format!("resume-alpha6/{name}.step.gz")), None).unwrap();
         let (analysis, warnings) = api::analyse_reporting(&loaded).unwrap();
-        assert!(warnings.is_empty(), "{name}: {warnings:?}");
-        assert_eq!(analysis["resume"]["answers"], base["answers"], "{name}");
+        // #216 adds planar floor ownership. Only these two saved hole IDs grow;
+        // compare every answer value and the complete migration list exactly.
+        let rekey = |id: &str| {
+            match name {
+                "shaft" => id
+                    .strip_suffix(":holes:15")
+                    .map(|q| format!("{q}:holes:15.16")),
+                "pin" => id
+                    .strip_suffix(":holes:3")
+                    .map(|q| format!("{q}:holes:3.5")),
+                _ => None,
+            }
+            .unwrap_or_else(|| id.into())
+        };
+        let expected: Map<String, Value> = base["answers"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(id, value)| (rekey(id), value.clone()))
+            .collect();
+        let migrated: Vec<_> = base["answers"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|id| rekey(id) != **id)
+            .map(|id| json!([id, rekey(id)]))
+            .collect();
+        // ADR P11 (D6): the answers the file states, or whose requirement it lacks (each said
+        // once, its question open again), are not resumed; every saved answer is accounted for.
+        let (kept, reopened) = p11_resumed(&expected, &analysis, &warnings);
+        assert_eq!(warnings.len(), reopened.len(), "{name}: {warnings:?}");
+        assert_eq!(
+            analysis["resume"]
+                .get("migrated")
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+            json!(migrated),
+            "{name}"
+        );
         assert!(analysis["resume"]["unresolved"].is_null());
         let ids = |value: &Value| {
             value
@@ -42,29 +181,92 @@ fn five_real_alpha6_files_resume_all_87_answers_including_a_rotated_part() {
             changed_parts += 1;
         }
         let answers = analysis["resume"]["answers"].as_object().unwrap();
-        total += answers.len();
-        assert!(
-            api::review(&analysis, answers).unwrap()["open"]
-                .as_array()
-                .unwrap()
-                .is_empty(),
+        total += expected.len();
+        // ADR P11 (D6): the reopened legacy questions stay open. Standalone
+        // measurements also stay open because their suggestions write PMI.
+        let measurements = open_measurements(&analysis);
+        let review = api::review(&analysis, answers).unwrap();
+        let open = review["open"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| id.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        let (new, old): (Vec<_>, Vec<_>) =
+            open.into_iter().partition(|id| measurements.contains(id));
+        assert_eq!(json!(old), json!(reopened), "{name}");
+        assert_eq!(
+            new.into_iter().collect::<BTreeSet<_>>(),
+            measurements.iter().cloned().collect(),
             "{name}"
         );
-        let intent = rules::apply(&analysis, answers).unwrap();
-        let (bytes, _) = writer::write_bytes(&loaded, &intent, Some(answers)).unwrap();
+        // The reopened questions are answered again as saved: their PMI is written, and the
+        // answers stored are the kept ones (ADR P11: an answer that writes PMI is not stored).
+        let mut given = answers.clone();
+        for id in &reopened {
+            given.insert(id.clone(), expected[id].clone());
+        }
+        let Err(api::Error::Rules(rules::Error::Incomplete(incomplete))) =
+            api::apply(&analysis, &given, false)
+        else {
+            panic!("{name}: expected the measurement gaps to remain open");
+        };
+        assert_eq!(
+            incomplete.missing.into_iter().collect::<BTreeSet<_>>(),
+            measurements.into_iter().collect(),
+            "{name}"
+        );
+        // Replay the legacy answers as a raw intent, including answers whose
+        // value is retained because the writer cannot emit PMI for it.
+        let mut intent = api::preview(&analysis, &given).unwrap();
+        intent
+            .requirements
+            .extend(rules::unasked_rows(&analysis, &given).unwrap());
+        let (bytes, _) = writer::write_bytes(&loaded, &intent, Some(&given)).unwrap();
         let back = part::File::of_bytes(Path::new(name), bytes)
             .unwrap()
             .load(None)
             .unwrap();
-        assert_eq!(resume::answers_for(&back).unwrap().as_ref(), Some(answers));
-        // Stored base64 bytes and literal Unicode/quote/backslash text survive step-io 0.3.
-        let before = resume::stored(&loaded.bytes);
+        // ADR P11 rule 2: a reopened answer that wrote nothing (the plate's Ø8 left to the
+        // general tolerance, on datum B's own faces) is stored too, listed as such.
+        let stored = resume::answers_for(&back).unwrap().unwrap();
+        let mut kept = kept.clone();
+        let listed: Vec<String> = stored
+            .get("_specify")
+            .and_then(|m| m.get("no_pmi"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        for id in &listed {
+            assert!(reopened.contains(id), "{name}: {id} was not reopened");
+            kept.insert(id.clone(), expected[id].clone());
+        }
+        let payload_no_pmi = (!listed.is_empty()).then(|| json!(listed));
+        if let Some(list) = &payload_no_pmi {
+            kept.insert("_specify".into(), json!({"no_pmi": list}));
+        }
+        assert_eq!(stored, kept, "{name}");
+        kept.shift_remove("_specify");
+        // Rewriting upgrades the old schema-2 payload to schema 3 (Quiddity fingerprints),
+        // keeping every answer, no_pmi entry, pmi_scope, and literal Unicode/quote/backslash text.
         let after = resume::stored(&back.bytes);
+        assert_eq!(after[&0]["schema"], json!(3), "{name}");
+        assert_eq!(after[&0]["answers"], json!(kept), "{name}");
+        assert_eq!(after[&0].get("no_pmi"), payload_no_pmi.as_ref(), "{name}");
         assert_eq!(
-            resume::encode(&json!(before[&0])),
-            resume::encode(&json!(after[&0]))
+            after[&0]["pmi_scope"],
+            json!("specify-core:written:v1"),
+            "{name}"
         );
-        let settings = specify_core::existing::part_settings(&back).unwrap();
+        assert_eq!(
+            after[&0]["geometry"]["fingerprint_version"],
+            json!(quiddity::correspondence::FINGERPRINT_VERSION),
+            "{name}"
+        );
+        assert!(after[&0].get("faces").is_none(), "{name}");
+        let settings = specify_pmi::existing::part_settings(&back).unwrap();
         assert_eq!(settings["notes"], base["answers"]["part.notes"]);
     }
     assert_eq!(total, 87);
@@ -293,10 +495,28 @@ fn named_parts_keep_questions_defaults_locations_and_written_pmi_under_rigid_mot
                 }
             }
         }
+        // An axial frame fixes only its axis: its x and y are any pair about it, so a moved
+        // turned part may report another pair (quiddity 0.7.0 plans the pin's step levels).
+        let mut actual_intent = ib.to_dict();
+        for intent in [&mut expected_intent, &mut actual_intent] {
+            for collection in ["requirements", "general"] {
+                for row in intent[collection].as_array_mut().unwrap() {
+                    if let Some(frame) = row
+                        .get_mut("planner")
+                        .and_then(|p| p.get_mut("frame"))
+                        .and_then(Value::as_object_mut)
+                        .filter(|frame| frame.get("gauge") == Some(&json!("axial")))
+                    {
+                        frame.remove("x");
+                        frame.remove("y");
+                    }
+                }
+            }
+        }
         let differences = common::compare(
             name,
             &expected_intent,
-            &ib.to_dict(),
+            &actual_intent,
             &common::Tolerances::default().with("*", 1e-5, 1e-8),
         );
         assert!(differences.is_empty(), "{name}: {differences:?}");
@@ -314,7 +534,7 @@ fn named_parts_keep_questions_defaults_locations_and_written_pmi_under_rigid_mot
                 .unwrap()
                 .load(None)
                 .unwrap();
-            let existing = specify_core::existing::read_existing(&back).unwrap();
+            let existing = specify_pmi::existing::read_existing(&back).unwrap();
             if name.starts_with("corpus/") {
                 // Some generic dimensions on 10224 have no semantic writer mapping.
                 // The explicit write/refusal report must also be invariant under motion.
@@ -332,8 +552,7 @@ fn named_parts_keep_questions_defaults_locations_and_written_pmi_under_rigid_mot
                 );
             }
             readbacks.push(
-                serde_json::to_value(specify_core::existing::read_existing(&back).unwrap())
-                    .unwrap(),
+                serde_json::to_value(specify_pmi::existing::read_existing(&back).unwrap()).unwrap(),
             );
             let doc = Document::parse(back.bytes.to_vec()).unwrap();
             written_pmi.push(
@@ -377,29 +596,53 @@ fn named_parts_keep_questions_defaults_locations_and_written_pmi_under_rigid_mot
             // now defaults to a thread rather than an H11 size; positions precede
             // the two internal threads. Stored-frame view/position order can change under rotation. Pin both
             // allocations explicitly; every other PMI field still compares below.
+            // quiddity rc.3/stage23 plans nine General lengths ahead of them, not six: the
+            // curved ends' tangent-point rows (#314: 0.1 to 12, 0.1 to 4, 2.6 to 0.1) and the
+            // chain from 2.6 (2.6 to 8 for the old 8 to 10; 4 to 12 is now from the end).
             let numbers: Vec<_> = readbacks[0]
                 .as_array()
                 .unwrap()
                 .iter()
                 .map(|r| r["number"].clone())
                 .collect();
-            assert_eq!(json!(numbers), json!([9, 10, 1, 2, 11, 12]));
+            // No datum B (nothing cites GRM-02's end seat, the norm): one number fewer.
+            assert_eq!(json!(numbers), json!([11, 12, 1, 13, 14]));
             // Rotated Z coordinates separate the end-on holes and side flat that
-            // coincide in the original right view. Datums A/B remain first.
+            // coincide in the original right view. Datum A remains first. With nine
+            // General rows the moved pose now takes the same numbers 12..15, in another order.
             for (row, number) in expected_readback
                 .as_array_mut()
                 .unwrap()
                 .iter_mut()
-                .zip([9, 12, 1, 2, 10, 13])
+                .zip([11, 13, 1, 12, 14])
             {
                 row["number"] = json!(number);
             }
         }
         if name == "corpus/mfcadpp/10224" {
-            // Independent first writes: the recovered #75 hole dimensions enter
-            // different stored-frame view positions after the move. Pin just
-            // these four changed allocations; all other fields/numbers compare.
-            for (index, before, after) in [(3, 19, 20), (5, 20, 21), (8, 18, 19), (10, 21, 22)] {
+            // Recovering the rounded Ø2.22857 bore also writes its 3.52 mm depth
+            // between the physical endpoint planes, adding one characteristic.
+            for loaded in &written_parts {
+                let analysis = api::analyse(loaded).unwrap();
+                let depth = analysis["existing"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| {
+                        item["type"] == "Location_LinearDistance"
+                            && item["origin"] == "general_tolerance"
+                            && common::near_json(&item["value"], 3.52)
+                            // rc.3: from the surface the hole opens on, with its coplanar face 26.
+                            && item["faces"] == json!([2, 26])
+                            && item["faces2"] == json!([24])
+                    })
+                    .count();
+                assert_eq!(depth, 1, "{name}: 3.52 mm bore depth");
+            }
+            // Four numbers are pose-dependent: one allocation falls before the four rows of
+            // the 6.8.12 hole in the original pose and after them in the moved one (stage23's
+            // plan; before, it was the four rows of hole 7, one later in the moved pose).
+            for (index, before, after) in [(2, 25, 24), (4, 26, 25), (7, 24, 23), (9, 27, 26)] {
                 assert_eq!(expected_readback[index]["number"], before);
                 expected_readback[index]["number"] = json!(after);
             }
@@ -472,7 +715,7 @@ fn named_parts_keep_questions_defaults_locations_and_written_pmi_under_rigid_mot
 }
 
 #[test]
-fn unresolved_saved_answers_reach_review_and_leave_questions_open() {
+fn unresolved_saved_answers_reach_review_and_the_file_answers_the_current_question() {
     let loaded = part::load(&fixture("resume-alpha6/pin.step.gz"), None).unwrap();
     let mut payload = json!(resume::stored(&loaded.bytes)[&0]);
     let key = payload["answers"]
@@ -511,16 +754,56 @@ fn unresolved_saved_answers_reach_review_and_leave_questions_open() {
         .load(None)
         .unwrap();
     let (analysis, warnings) = api::analyse_reporting(&part).unwrap();
-    assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("hole.function:holes:999"));
+    // ADR P11 (D6): beside the unresolved answer, each saved answer whose PMI the alpha.6 file
+    // never wrote is said once, its question open again.
+    let (_, reopened) = p11_resumed(
+        &carried(&payload["answers"], &analysis),
+        &analysis,
+        &warnings,
+    );
+    assert_eq!(warnings.len(), reopened.len() + 1, "{warnings:?}");
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|w| w.contains("hole.function:holes:999"))
+            .count(),
+        1
+    );
     assert_eq!(analysis["resume"]["unresolved"][0]["answer"], value);
     assert_eq!(analysis["resume"]["unresolved"][0]["feature"], "holes:999");
+    // File-only consumers get applicable answers, while analysis keeps the
+    // unsupported answer above for review instead of applying an unknown ID.
+    assert!(
+        !resume::answers_for(&part)
+            .unwrap()
+            .unwrap()
+            .contains_key("hole.function:holes:999")
+    );
     let review = api::review(
         &analysis,
         analysis["resume"]["answers"].as_object().unwrap(),
     )
     .unwrap();
-    assert!(review["open"].as_array().unwrap().contains(&json!(key)));
+    // The unanswered current question includes the floor; the orphan retains its saved key.
+    // ADR P9: the file still states the hole's requirement as its default would, so the
+    // question is answered by the file (`resume.present`), not open.
+    assert_eq!(key, "hole.function:holes:3");
+    // ADR P11: `resume.present` is gone; the feature table's row says the file states it.
+    assert!(
+        analysis["table"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "hole.function:holes:3.5" && r["state"] == "stated"),
+        "{}",
+        analysis["table"]
+    );
+    assert!(
+        !review["open"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("hole.function:holes:3.5"))
+    );
     assert!(
         review["problems"]
             .as_array()
@@ -544,8 +827,33 @@ fn unresolved_saved_answers_reach_review_and_leave_questions_open() {
             .load(None)
             .unwrap();
         let (analysis, warnings) = api::analyse_reporting(&part).unwrap();
-        assert!(analysis.get("resume").is_none(), "{field}");
-        assert!(warnings.is_empty(), "{field}: {warnings:?}");
+        assert_eq!(analysis["resume"]["answers"], json!({}), "{field}");
+        assert_eq!(
+            analysis["resume"]["unresolved"].as_array().unwrap().len(),
+            original["answers"].as_object().unwrap().len(),
+            "{field}: {}",
+            analysis["resume"]
+        );
+        assert_eq!(
+            analysis["resume_warning"].as_str(),
+            Some(resume::NOT_REUSED_MESSAGE),
+            "{field}"
+        );
+        assert!(
+            warnings.iter().any(|w| w == resume::NOT_REUSED_MESSAGE),
+            "{field}: {warnings:?}"
+        );
+        let review = api::review(&analysis, &Map::new()).unwrap();
+        assert!(
+            review["problems"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["code"] == "saved_answers_not_reused"
+                    && p["message"] == resume::NOT_REUSED_MESSAGE),
+            "{field}: {}",
+            review["problems"]
+        );
         assert!(
             !analysis["existing"].as_array().unwrap().is_empty(),
             "{field}"
@@ -568,11 +876,16 @@ fn real_alpha6_ctc02_answers_exercise_changed_ids_and_explicit_refusals() {
     let (analysis, warnings) = api::analyse_reporting(&loaded).unwrap();
     let resumed = &analysis["resume"];
 
-    assert_eq!(resumed["answers"].as_object().unwrap().len(), 32);
-    // #100 adds the same holes' tip cones: 13 exact answer moves, two #82 refusals remain.
+    // ADR P11 (D6): of the 32 resolved answers, those the file states or lacks are not
+    // resumed; each one it lacks is said once.
+    let resolved = carried(&base["answers"], &analysis);
+    assert_eq!(resolved.len(), 32);
+    let (_, reopened) = p11_resumed(&resolved, &analysis, &warnings);
+    // #100 tip cones and quiddity 0.7.0 far_steps (two holes): 15 exact answer moves, two #82
+    // refusals remain.
     common::upgrade::check(&loaded, &base, &analysis, common::upgrade::CTC02);
     assert_eq!(resumed["unresolved"].as_array().unwrap().len(), 2);
-    assert_eq!(warnings.len(), 2);
+    assert_eq!(warnings.len(), reopened.len() + 2, "{warnings:?}");
     for unresolved in resumed["unresolved"].as_array().unwrap() {
         assert!(
             unresolved["id"]
@@ -602,21 +915,120 @@ fn real_alpha6_ftc10_answers_migrate_to_larger_geometric_supports() {
     let loaded = part::load(&fixture("resume-alpha6/ftc10-reid.step.gz"), Some(0)).unwrap();
     let (analysis, warnings) = api::analyse_reporting(&loaded).unwrap();
     let resumed = &analysis["resume"];
-    assert!(warnings.is_empty());
-    assert_eq!(resumed["answers"].as_object().unwrap().len(), 29);
+    // ADR P11 (D6): all 29 resolve; those the file states or lacks are not resumed, and each
+    // one it lacks is said once.
+    let resolved = carried(&base["answers"], &analysis);
+    assert_eq!(resolved.len(), 29);
+    let (_, reopened) = p11_resumed(&resolved, &analysis, &warnings);
+    assert_eq!(warnings.len(), reopened.len(), "{warnings:?}");
     // #100 adds tip cones to two bores and one row: six new moves, plus the two
     // schema-6 counterbore-pattern moves. Exact IDs and cone adjacency are checked.
     common::upgrade::check(&loaded, &base, &analysis, common::upgrade::FTC10);
     assert!(resumed["unresolved"].is_null());
     let review = api::review(&analysis, resumed["answers"].as_object().unwrap()).unwrap();
+    // ADR P11: the file's PMI on the twin 188/194 patterns states their two questions (whoever
+    // wrote it), so they are not open. The shared rows take the first pattern's id, and which
+    // twin comes first follows quiddity's tie-break on their equal 22 mm spans: 194 through
+    // quiddity 0.7.2, 188 in 0.7.3 (#722), 194 again since 0.7.4. No answer is lost: all 29
+    // resolve and 8 migrate. The reopened questions (D6) and newly offered standalone
+    // measurements still need a decision.
+    for id in [
+        "hole.function:hole_patterns.linear:194.195.196.197.198.199",
+        "hole.position:hole_patterns.linear:194.195.196.197.198.199",
+    ] {
+        assert!(
+            analysis["table"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == id && r["state"] == "stated"),
+            "{id}"
+        );
+    }
     assert_eq!(
-        review["open"],
-        json!([
-            "hole.function:hole_patterns.linear:194.195.196.197.198.199",
-            "hole.position:hole_patterns.linear:194.195.196.197.198.199"
-        ])
+        review["open"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| id.as_str().unwrap().to_string())
+            .collect::<BTreeSet<_>>(),
+        reopened
+            .into_iter()
+            .chain(open_measurements(&analysis))
+            // The holes whose function the file's sizes state have their General sizes asked
+            // (#451; #450 listed them unapproved).
+            .chain(FTC10_GENERAL_SIZES.iter().map(|id| id.to_string()))
+            .collect()
     );
     for pair in resumed["migrated"].as_array().unwrap() {
         assert!(!review["open"].as_array().unwrap().contains(&pair[1]));
     }
+}
+
+/// FTC-10's `hole.general_sizes` rows (#451): holes whose function the file states.
+/// The twin patterns' row takes the first twin's id, which follows quiddity's tie-break (194
+/// since 0.7.4, 188 in 0.7.3).
+const FTC10_GENERAL_SIZES: [&str; 4] = [
+    "hole.general_sizes:hole_patterns.linear:130.132.134.136.138.140.142.144.146.147.148.149",
+    "hole.general_sizes:hole_patterns.linear:194.195.196.197.198.199",
+    "hole.general_sizes:holes:174.175",
+    "hole.general_sizes:holes:176.177",
+];
+
+/// Sidecars/projects and legacy payloads lack face evidence: only an exact ID or
+/// a unique same-family strict superset of the ID faces may carry an answer.
+#[test]
+fn id_only_answers_require_a_unique_same_family_strict_id_face_superset() {
+    let loaded = part::load(&fixture("parts/plate.step"), None).unwrap();
+    let answers = json!({"hole.function:holes:6":"tapped:M2", "part.material":"steel"});
+    let run = |features: Vec<Feature>| {
+        resume::rematch_answers(&loaded, &features, answers.as_object().unwrap(), None, None)
+            .unwrap()
+    };
+    let unique = run(vec![feature("holes:6.7", "holes", vec![6, 7])]);
+    assert_eq!(
+        unique.answers,
+        json!({"hole.function:holes:6.7":"tapped:M2", "part.material":"steel"})
+            .as_object()
+            .unwrap()
+            .clone()
+    );
+    assert_eq!(
+        unique.migrated,
+        [(
+            "hole.function:holes:6".into(),
+            "hole.function:holes:6.7".into()
+        )]
+    );
+    assert!(unique.unresolved.is_empty());
+    assert!(unique.unverified.is_some());
+    for features in [
+        vec![
+            feature("holes:6.7", "holes", vec![6, 7]),
+            feature("holes:6.8", "holes", vec![6, 8]),
+        ],
+        vec![feature("bosses:6.7", "bosses", vec![6, 7])],
+        // Record faces alone do not establish an ID-face superset.
+        vec![feature("holes:7", "holes", vec![6, 7])],
+    ] {
+        let refused = run(features);
+        assert_eq!(
+            refused.answers,
+            json!({"part.material":"steel"})
+                .as_object()
+                .unwrap()
+                .clone()
+        );
+        assert!(refused.migrated.is_empty());
+        assert_eq!(refused.unresolved.len(), 1);
+        assert_eq!(refused.unresolved[0].id, "hole.function:holes:6");
+        assert_eq!(refused.unresolved[0].answer, "tapped:M2");
+    }
+    let exact = run(vec![
+        feature("holes:6", "holes", vec![6]),
+        feature("holes:6.7", "holes", vec![6, 7]),
+    ]);
+    assert_eq!(exact.answers, *answers.as_object().unwrap());
+    assert!(exact.migrated.is_empty());
+    assert!(exact.unresolved.is_empty());
 }

@@ -1,14 +1,18 @@
 # STEP diff action
 
 A pull request that changes a STEP file gets a comment saying what changed in the part, in
-words a person can check against the model, with a picture of the new part coloured by what
-changed. If the part has been specified with [Specify](../README.md), the comment also carries
-its manufacturing intent (material, fits, threads, datums, tolerances) to the new revision.
+words a person can check against the model, with a Before and After picture coloured by what
+changed. If the two files state requirements as PMI (tolerances, threads, datums,
+notes), the comment also lists those added, removed and changed, and those to check because the
+part changed under them.
 
-![The comment on a pull request that thickens a flange and shrinks its bolt holes](comment.png)
+![The comment on a thicker flange with smaller bolt holes](comment.png)
 
-That comment is on [pzfreo/step-diff-demo#2](https://github.com/pzfreo/step-diff-demo/pull/2).
-The [demo repository](https://github.com/pzfreo/step-diff-demo) is a working example to copy.
+This is what the action writes with specify-pmi 0.5.1 for the files of
+[pzfreo/step-diff-demo#2](https://github.com/pzfreo/step-diff-demo/pull/2), drawn as GitHub shows
+it. The comment on that pull request itself comes from the Draftwright app, running an older
+version, so its words differ. The [demo repository](https://github.com/pzfreo/step-diff-demo) has
+the parts and pull requests to look at; it doesn't run this action.
 
 ## Adding it to a repository
 
@@ -18,7 +22,7 @@ The [demo repository](https://github.com/pzfreo/step-diff-demo) is a working exa
    name: STEP diff
    on:
      pull_request:
-       paths: ['**.step', '**.stp', '**.STEP', '**.STP', '**.answers.json']
+       paths: ['**.step', '**.stp', '**.STEP', '**.STP']
    permissions:
      contents: write       # the pictures, on the step-diff-images branch
      pull-requests: write  # the comment
@@ -26,30 +30,34 @@ The [demo repository](https://github.com/pzfreo/step-diff-demo) is a working exa
      diff:
        runs-on: ubuntu-latest
        steps:
-         - uses: pzfreo/specify-core/step-diff@main
+         - uses: pzfreo/specify-pmi/step-diff@main
    ```
 
 2. Commit it to the default branch.
 
 The next pull request that changes a STEP file gets the comment. Every later push to that pull
 request rewrites the same comment, so there's only ever one. Nothing else is needed: no token, no
-secret, no build. The action checks the repository out, downloads the specify-core release and
+secret, no build. The action checks the repository out, downloads the specify-pmi release and
 checks its checksum.
 
 ## Reading the comment
 
 - **The summary line** counts what changed by family ("2 holes changed, 8 rounds and surfaces
-  with them") and says whether the requirements still apply. ✅ means every requirement
-  applies and there are no new requirements to specify. ⚠️ means a decision is needed: a
-  requirement could not be applied, or there are new requirements to specify. ❌ means
-  Specify's review finds problems in the new part that it didn't find in the old one.
-- **The picture** is the new part. Faces that changed are orange, new faces are green, faces
-  that can't be told apart from a matching one are purple, and the old part's faces that are
-  gone or moved are drawn over it in translucent red.
+  with them"), then names any requirements that need checking. ✅ means no requirement needs
+  checking and none was changed or removed; one that was only added keeps it. ⚠️ means a person
+  should look: a requirement is on a feature or face that changed, or a requirement was changed or
+  removed. An assembly takes the worst mark of its changed
+  parts; a part added or removed is listed and doesn't change the mark.
+- **The picture** shows the part **Before** and **After**, from the same viewpoint. In Before, the
+  faces that changed, moved or are gone are red. In After, changed faces are orange, new faces are
+  green and faces that can't be told apart from a matching one are purple, with the old part's
+  faces that are gone or moved over it in translucent red.
 - **Turn the part round in 3D:** in a public repository, the picture and the line under it link to
   [draftwright.io/diff](https://draftwright.io/diff). That page fetches the two revisions from
   GitHub, compares them in your browser, and shows the part coloured the same way, to turn round
-  and zoom. A private repository's comment has the picture only, because the page can't read its
+  and zoom. The page compares the base with the
+  pull request's own commit, and the comment compares it with the merged result, so the two can
+  differ when the base branch has moved on. A private repository's comment has the picture only, because the page can't read its
   files.
 - **The parts table**, for an assembly, lists the parts that differ: changed, added, removed,
   placed a different number of times, or moved, with a count of the rest. Each changed part
@@ -60,41 +68,31 @@ checks its checksum.
 - **What changed** names each feature as a drawing would ("2× Ø10 × 11 through holes") and
   places it so it can be found ("on the −Z side, at X 10.9, Y 28.4 from the −X, −Y corner"),
   then says what changed: "depth 11 → 13; diameter 10 → 9", "moved Z +2", "removed".
-- **Requirements to check** are applied but listed to check. A clearance hole
-  that got smaller may no longer clear its bolt.
-- **Requirements not applied** keep their value and say why: the feature was removed, or the new
-  part has several features it could be.
-- **Requirements to specify** are decisions needed for new features, such as a new hole.
-- **PMI** lists the dimensions, tolerances and datums in the STEP files themselves that were
-  added, removed or changed.
-- **A stale sidecar** is reported in one line when `<part>.answers.json` differs from the
-  comparison's requirements, with a 3D review link for public repositories. The comment
-  never includes the JSON payload.
+  A line of information follows when a new feature has neither PMI nor a saved decision on its
+  faces: "New in
+  this revision with nothing stated: 1.5 × 45° chamfer." It changes nothing else.
+- **PMI** lists the requirements (dimensions, tolerances, datums, notes, material) the two STEP
+  files state that were added, removed or changed, with their
+  characteristic numbers where they have one.
+- **Requirements to check** are the new file's requirements on a feature that moved or changed
+  size, or that rest on a face that changed. A clearance hole that got smaller may no longer clear
+  its bolt.
 
-How `diff` matches the two parts and decides what carries is in [docs/diff.md](../docs/diff.md).
+How `diff` matches the two parts and their requirements is in [docs/diff.md](../docs/diff.md).
 
 ## Requirements
 
-The requirements are the decisions made about the part: its material, what each hole is for, which
-faces are datums, the tolerances. The action looks for them in two places:
+The requirements are what each STEP file states as PMI: its tolerances, threads, datums and notes,
+whoever wrote them. A file written by Specify, including one exported from the Specify
+editor at [draftwright.io](https://draftwright.io), is read the same as any other. The annotated
+STEP is the committed record; no answers file is read (ADR P11).
 
-- **A file beside the part.** For `bracket.step`, the file is `bracket.answers.json`, a JSON object
-  mapping question ids to values, as `specify-core write` takes. The base branch's file is the
-  one used for the comparison. If the new revision's sidecar differs from the resulting
-  requirements, the comment says it is stale. Run the comparison locally to produce the
-  updated `answers.json` for review and commit.
-- **The STEP file itself.** A STEP file written by Specify, including one exported from the
-  Specify editor at [draftwright.io](https://draftwright.io), stores its requirements as PMI. When
-  there's no sidecar, those are used.
-
-A part with no saved requirements still gets the comment: what changed, the picture and the measures.
+A part with no requirements still gets the comment: what changed, the picture and the measures.
 
 ## What it compares
 
 - **Changed files:** each STEP file the pull request changes, as it would be once merged, is
   compared with the base branch's version.
-- **Sidecar changed without the STEP file:** the part is compared too, so the comment
-  reviews its requirements.
 - **New and removed files** are listed as new or removed parts.
 - **Renames:** a renamed file is compared with its old path when the rename leaves it
   unchanged. Otherwise it's reported as one part removed and another added, because STEP
@@ -105,25 +103,24 @@ A part with no saved requirements still gets the comment: what changed, the pict
   by part. Parts are paired by their names in the STEP file, so a renamed part shows as one
   removed and another added. The comment has the parts table (changed, added, removed, quantity
   changed and moved, plus a count of the unchanged), a section for each changed part, and a
-  picture of the whole assembly: changed, re-counted and moved parts orange, added green,
-  removed red. In a public
-  repository each changed part links to /diff with `&part=` to open it there. An assembly's
-  sidecar maps part names to their requirements: `{"GRM-04 drive plate": {"part.material":
-  "6061-T6"}}`. A file that was a single part keeps its old sidecar: it is taken as that
-  part's.
+  Before and After picture of the whole assembly. In Before, the parts whose shape changed, the
+  parts removed, and the places parts have left are red. In After, parts changed in shape,
+  re-counted or moved are orange, added parts green and what is gone translucent red. A part with
+  only PMI changes is grey in both. In a public repository each changed part links to /diff with `&part=` to open it there.
 
 ## Options
 
 ```yaml
-      - uses: pzfreo/specify-core/step-diff@main
+      - uses: pzfreo/specify-pmi/step-diff@main
         with:
-          version: v0.1.7         # the specify-core release to run
+          version: v0.5.1         # the specify-pmi release to run
           token: ${{ secrets.MY_TOKEN }}
 ```
 
-- **`version`:** with the default, `@main` runs the latest specify-core release that has a
-  Linux build, and a release tag such as `@v0.1.0` runs that release. Pin a tag, or set
-  `version`, to stop the comment changing when a new release comes out.
+- **`version`:** with the default, `@main` runs the newest of the last five specify-pmi releases
+  that has a Linux build, release candidates included, and a release tag such as `@v0.5.1` runs that release.
+  Pin a tag, or set `version`, to stop the comment changing when a new release comes out.
+  `version` takes v0.3.0 or later: earlier releases have the files under another name.
 - **`token`:** pushes the pictures and writes the comment. The default is the job's
   `github.token`, which needs the `permissions` above.
 
@@ -138,7 +135,7 @@ A part with no saved requirements still gets the comment: what changed, the pict
 ## From another web page
 
 A CAD tool's own page can open the same 3D comparison with two files it already has: it opens
-https://editor.draftwright.io/diff and posts it the files, which are compared in the browser and
+https://draftwright.io/diff and posts it the files, which are compared in the browser and
 never uploaded. [HANDOFF.md](HANDOFF.md) gives the message and the few lines that send it.
 
 ## Limits
@@ -146,17 +143,17 @@ never uploaded. [HANDOFF.md](HANDOFF.md) gives the message and the few lines tha
 - **Runner:** it runs on `ubuntu-latest` (Linux x86_64).
 - **Pull requests from forks** get a read-only token, so there the action can't push pictures or
   comment. It passes with a notice saying so.
-- **Comment size:** a comment longer than GitHub's 65,536-character limit is cut short; the
-  whole report is in the job's log.
+- **Comment size:** a comment over 65,000 characters is cut to its first 60,000 bytes, to stay
+  inside GitHub's limit; the whole report is in the job's log.
 
 ## Running the same comparison yourself
 
-The action runs `specify-core diff`. The same report comes from the command line:
+The action runs `specify-pmi diff`. The same report comes from the command line:
 
 ```bash
-specify-core diff old.step new.step --answers old.answers.json -o changes
+specify-pmi diff old.step new.step -o changes
 ```
 
-`changes/` gets `report.md` (the comment), `model.png` (the picture), `report.json` and the
-carried `answers.json`. An assembly gives the same four files, its requirements by part name.
-Installing the command line is described in [the README](../README.md#install).
+`changes/` gets `report.md` (the comment), `model.png` (the picture) and `report.json`. An
+assembly gives the same three files.
+Installing the command line is described in [the README](../README.md#install-the-command-line).

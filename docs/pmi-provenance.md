@@ -12,7 +12,11 @@ The writer uses free standard AP242 fields and `DESCRIPTION_ATTRIBUTE(descriptio
 described_item)`. In the table, **D(X)** means exactly
 `DESCRIPTION_ATTRIBUTE('specify-core:written:v1', #X)`: find this inverse reference in the
 same `p21::Document`, checking both fields, not an arbitrary string in the consumed graph.
-Slots below are zero-based Part 21 attribute positions.
+Slots below are zero-based Part 21 attribute positions. Caller attribute sets use
+`specify-pmi:caller-attribute:v1` on their own property link. The legacy replay
+replaces this payload. Older generic markers do not distinguish caller attributes
+from engine data, so replay preserves those properties unless the caller supplies
+a replacement with the same name and owner.
 
 | PMI kind | Exact STEP marker location | quiddity alpha.8 access |
 |---|---|---|
@@ -23,9 +27,10 @@ Slots below are zero-based Part 21 attribute positions.
 | Knurl | Inherited `CHARACTERIZED_OBJECT.name` = token (`TURNED_KNURL` slot 0); description retains the pattern | `provenance.parts[p].knurls[i]` + raw root slot |
 | General tolerance | D(its `PROPERTY_DEFINITION_REPRESENTATION`, whose slot 0 references `PROPERTY_DEFINITION('default tolerances', '', ...)`) | `provenance.parts[p].general[i]` + raw Document / inverse references |
 | Face / default surface finish (texture) | D(its root `PROPERTY_DEFINITION_REPRESENTATION`, whose slot 0 references `PROPERTY_DEFINITION('surface texture', '', ...)`) | `provenance.parts[p].surface_textures[i]` + raw Document / inverse references |
-| Part notes, coating, heat treatment, edges; thread manufacturing; caller UDAs (including carried payloads and the `specify-core original` record); stored answers | D(each set's `PROPERTY_DEFINITION_REPRESENTATION`, whose slot 0 references that set's `PROPERTY_DEFINITION`) | `provenance.parts[p].attributes[i]` + raw Document / inverse references |
+| Part notes, coating, heat treatment, edges; thread manufacturing; the `specify-core original` record; stored answers | D(each set's `PROPERTY_DEFINITION_REPRESENTATION`, whose slot 0 references that set's `PROPERTY_DEFINITION`) | `provenance.parts[p].attributes[i]` + raw Document / inverse references |
 | Material | D(its `PROPERTY_DEFINITION_REPRESENTATION`, whose slot 0 references `PROPERTY_DEFINITION('material property', 'material name', ...)`) | `provenance.parts[p].material` (one ID list) + raw Document / inverse references |
 | New ordinary feature / datum feature | Empty inherited `SHAPE_ASPECT.description` becomes the token (slot 1) | `provenance.parts[p].features[i]` + raw root slot |
+| Datum feature of size | Both rows above: D(the size's `SHAPE_DIMENSION_REPRESENTATION`), and the datum feature's inherited `SHAPE_ASPECT.description` | as for a dimension and a feature |
 
 For property-based requirements, check the root property definition belongs to that item's
 ID list as well as the marked link. Never transfer authorship from a shared feature or
@@ -132,3 +137,70 @@ A newly saved scoped answer frame supersedes older frames for the same part in f
 This lets Add save usable answers even when an unmarked legacy frame has a stale face
 fingerprint. That older frame and its complete entity text are retained; files with only
 legacy frames keep their existing first-frame selection rule.
+
+Since the v0.4.6 pin, neutral per-face geometry carriers can be shared by foreign and
+Specify-owned requirements. `without_owned` protects the complete forward graph
+of each foreign root, even if a protected carrier itself has Specify's marker.
+Removing the owned control must retain that carrier at its original id and text;
+`removing_owned_control_keeps_its_carrier_when_foreign_control_uses_it` covers it.
+Complex datum/composite carriers use the same inherited `SHAPE_ASPECT.description`
+marker as simple carriers. Replace stamps new complex roots after the kernel edit.
+
+A general size on a datum's own faces (a datum feature of size, CAx-IF PMI RP 4.1) is
+written (#339); until then the writer omitted it and reported "the faces establish a datum
+and the writer cannot mark a datum feature of size". Haecceity built with its default
+`presentation` feature, as both Specify crates use it, writes it as a `DATUM_FEATURE` and a
+separate `DIMENSIONAL_SIZE` whose `applies_to` is that datum feature (two callouts need
+distinct semantic definitions, IIRU UR2), so the two existing rows mark it. Haecceity's
+other form, one `(DATUM_FEATURE DIMENSIONAL_SIZE DIMENSIONAL_SIZE_WITH_DATUM_FEATURE
+SHAPE_ASPECT)` complex instance, is marked the same way: the complex's `SHAPE_ASPECT` part
+takes the token and the size's representation the description (`provenance::tests`); one
+kept from a source file is never claimed. GRM-03's ⌀5 datum A
+(`a_datum_feature_of_size_keeps_its_size_through_save_reopen_and_resave`) is written, read
+back on datum A's own feature, reopens stated, and a second Save with the same answers keeps
+every byte.
+
+Haecceity v0.4.6 itself preserves every original entity's bytes in Add, including
+legacy endpoint wrappers, usages, controls and presentation. Specify's former
+`preserve_add` restoration workaround is removed. Ownership stamping and
+`without_owned` remain necessary: the kernel does not infer Specify's scoped
+answer ownership, and shared inverse GISU support must survive owned-item removal.
+
+Adding a datum to a kept carrier now emits an independent `.T.` datum feature;
+it never specializes the original aspect. CTC-01 datum D on face 24 is tested
+through write, reopen and edited write, retaining NIST's perpendicularity and all
+original entity spans. Actual preserved-carrier exceptions are reported as
+`kept-carrier-datum-feature` (a single face), `kept-carrier-datum-composite`,
+`kept-carrier-datum-member` or `kept-carrier-independent-feature` in
+`geometry_carrier_exemptions`. These names come from the released code; the
+release summary mentions only the member and independent-feature forms.
+
+Add upgrades requiring source repairs return `AddPreservation`, naming the ids
+and required repairs. Specify reports this as a refused write to CLI/Python/WASM
+callers and never retries with Replace: that would re-author foreign PMI.
+PMI-less inputs already select Replace before writing. The six AP203 NIST
+repair cases therefore continue to write in Specify; see the per-case audit in
+[the NIST fixture README](../tests/fixtures/nist/README.md).
+
+Reports additionally expose optional `preserved_normalizations` (`{id,
+normalization}` records) and `presentation_warnings` (strings); both are omitted
+when empty. Skipped normalizations are `legacy-text-rechunking`,
+`kept-usage-factoring`, `functional-sar-isolation`, `functional-sar-unwrapping`
+and `legacy-endpoint-retirement`.
+
+With the v0.4.7 pin, Replace keeps auxiliary support (such as datum features)
+that PMI the reader cannot read still uses, rebinding it only to equal replacement
+datums; reports list those ids in the optional `retained_shared`. Upgrade repair R3
+(INTEGER items written as integral REALs) joins R1 and R2: in Add it is refused like
+them, naming the ids. Dimensions with no stated value are written through unchanged,
+and a projected zone with no end geometry is read as a `fact` finding, not a
+nonconformance. Specify's read-back check compares findings before and after a
+write by value, so a `fact` the input already had is not reported as new.
+
+With the v0.4.8 pin, writes that carry general notes add a default AP242 Notes saved
+view framing the part and its notes; Add keeps foreign views and reuses its own Notes
+view, edition-1 Add skips it, and Replace upgrades edition 1 to 4 only when it can
+write it. Reports list why a view was not written in the optional
+`saved_view_findings`. Remove and Replace clean up the writer's Notes view. New
+draughting models get unique names (`PMI callouts (2)`), and materials without a
+separate name repeat their id as description.

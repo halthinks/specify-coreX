@@ -13,6 +13,10 @@ use crate::rules::Question;
 pub const PROPERTY: &str = "specify bom";
 pub const HISTORY: &str = "specify bom item numbers";
 pub const CARRY: &str = "_specify_bom";
+/// The code every refusal to write a BOM into a file with no assembly structure carries, at the
+/// start of its message: a stable contract (docs/wasm.md, "Errors") a caller matches instead of
+/// the prose after it.
+pub const NO_ASSEMBLY: &str = "bom_no_assembly";
 
 /// Every field carries its provenance, including missing/default values.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -80,16 +84,23 @@ fn present(s: Option<String>) -> Option<String> {
 }
 fn text(doc: &Document, id: u64, entity: &str, index: usize) -> Option<String> {
     let a = attrs(doc, id, entity)?;
-    if entity == "PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE" && a.len() == 1 {
-        return if index == 3 {
-            present(string(a.first()))
+    let specified_source = entity == "PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE";
+    let attribute = if specified_source && a.len() == 1 {
+        if index == 3 {
+            a.first()
         } else {
-            present(string(
-                attrs(doc, id, "PRODUCT_DEFINITION_FORMATION")?.get(index),
-            ))
-        };
+            attrs(doc, id, "PRODUCT_DEFINITION_FORMATION")?.get(index)
+        }
+    } else {
+        a.get(index)
+    };
+    if specified_source
+        && index == 3
+        && matches!(attribute, Some(A::Enum(s)) if s.eq_ignore_ascii_case("NOT_KNOWN"))
+    {
+        return None;
     }
-    present(string(a.get(index)))
+    present(string(attribute))
 }
 fn formations(doc: &Document, pd: u64) -> (u64, u64, &'static str) {
     let formation = attrs(doc, pd, "PRODUCT_DEFINITION")
@@ -112,7 +123,10 @@ fn formations(doc: &Document, pd: u64) -> (u64, u64, &'static str) {
     (formation, product, ty)
 }
 fn occurrences(doc: &Document, pd: u64) -> Vec<u64> {
-    doc.ids()
+    // Only what references `pd` can name it; the index is ascending, as `ids()` is.
+    doc.referrers(pd)
+        .iter()
+        .copied()
         .filter(|&id| {
             attrs(doc, id, "NEXT_ASSEMBLY_USAGE_OCCURRENCE")
                 .is_some_and(|a| reference(a.get(4)) == Some(pd))
@@ -121,7 +135,7 @@ fn occurrences(doc: &Document, pd: u64) -> Vec<u64> {
 }
 
 /// UDA property -> representation -> text/integer/boolean values. No geometric loading.
-fn properties(doc: &Document, owner: u64) -> Vec<(String, Map<String, Value>)> {
+pub(crate) fn properties(doc: &Document, owner: u64) -> Vec<(String, Map<String, Value>)> {
     let mut out = Vec::new();
     for &id in doc.referrers(owner) {
         let Some(a) = attrs(doc, id, "PROPERTY_DEFINITION") else {
@@ -176,7 +190,36 @@ fn properties(doc: &Document, owner: u64) -> Vec<(String, Map<String, Value>)> {
     out
 }
 
-fn guessed(name: &str) -> (&'static str, &'static str) {
+/// The stock proposal that follows make/buy: bought parts come from stock, made parts are
+/// to be made, and an unknown source proposes nothing.
+fn stock_for(make_buy: &Value) -> Value {
+    match make_buy.as_str() {
+        Some("bought") => json!("from stock"),
+        Some("made") => json!("to be made"),
+        _ => Value::Null,
+    }
+}
+
+/// What a part's name says about whether it is made or bought.
+enum Guess {
+    /// A project drawing/part number: made, including bespoke hardware.
+    PartNumber,
+    /// Its last noun names standard hardware (the noun).
+    Standard(String),
+    /// Anything else: made.
+    Other,
+}
+
+impl Guess {
+    fn value(&self) -> &'static str {
+        match self {
+            Guess::Standard(_) => "bought",
+            _ => "made",
+        }
+    }
+}
+
+fn guessed(name: &str) -> Guess {
     let tokens: Vec<_> = name
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
@@ -188,32 +231,24 @@ fn guessed(name: &str) -> (&'static str, &'static str) {
             && p[0].chars().all(|c| c.is_ascii_uppercase())
             && p[1].chars().all(|c| c.is_ascii_digit())
     }) {
-        return (
-            "made",
-            "The name carries a project drawing/part number; propose made, including bespoke hardware.",
-        );
+        return Guess::PartNumber;
     }
     let words: Vec<_> = tokens.iter().map(|s| s.to_lowercase()).collect();
     // Ignore size/designation suffixes; the last noun determines the kind of part.
     let noun = words.iter().rev().find(|s| {
         !s.chars().any(|c| c.is_ascii_digit()) && !["mm", "iso", "din", "x"].contains(&s.as_str())
     });
-    if noun.is_some_and(|s| {
-        [
-            "screw", "washer", "dowel", "bearing", "nut", "fastener", "bolt", "rivet", "circlip",
-            "pin", "stud",
-        ]
-        .contains(&s.as_str())
-    }) {
-        (
-            "bought",
-            "The final noun identifies standard hardware; review against recognition and bespoke features.",
-        )
-    } else {
-        (
-            "made",
-            "The final noun does not identify standard hardware; propose a manufactured part and review it.",
-        )
+    match noun {
+        Some(noun)
+            if [
+                "screw", "washer", "dowel", "bearing", "nut", "fastener", "bolt", "rivet",
+                "circlip", "pin", "stud",
+            ]
+            .contains(&noun.as_str()) =>
+        {
+            Guess::Standard(noun.clone())
+        }
+        _ => Guess::Other,
     }
 }
 
@@ -268,7 +303,7 @@ pub(crate) fn read_parsed(
     definitions: &[haecceity::step::PartDefinition],
     offset: usize,
 ) -> Result<Vec<Item>, String> {
-    let pmi = haecceity::pmi::read(doc, definitions).map_err(|e| e.to_string())?;
+    let pmi = crate::pmi_read::read(doc, definitions).map_err(|e| e.to_string())?;
     read_rows(doc, definitions, offset, &pmi.parts)
 }
 
@@ -278,7 +313,6 @@ pub(crate) fn read_rows(
     offset: usize,
     pmi: &[haecceity::pmi::PartPmi],
 ) -> Result<Vec<Item>, String> {
-    let saved = crate::resume::stored_in(doc);
     let mut rows = Vec::new();
     for (index, def) in definitions.iter().enumerate() {
         let part = index + offset;
@@ -307,7 +341,7 @@ pub(crate) fn read_rows(
             })),
             quantity: field(def.placements.len(), "file"),
             optional: field(false, "default"),
-            stock: field("to be made", "default"),
+            stock: field(Value::Null, "default"),
         };
         let occurrences_here = occurrences(doc, pd);
         let native_numbers: Option<Vec<u64>> = occurrences_here
@@ -383,23 +417,180 @@ pub(crate) fn read_rows(
             }
         }
         if row.make_buy.value.is_null() {
-            row.make_buy = field(guessed(&def.name).0, "default");
+            row.make_buy = field(guessed(&def.name).value(), "default");
+        }
+        // A defaulted stock, including one accepted before stock followed make/buy, is
+        // re-proposed from make/buy; an unknown make/buy leaves it as it is.
+        let proposed = stock_for(&row.make_buy.value);
+        if row.stock.source == "default" && (row.stock.value.is_null() || !proposed.is_null()) {
+            row.stock = field(proposed, "default");
         }
         if row.description.value.is_null() {
             row.description = field(def.name.clone(), "default");
         }
-        if let Some(a) = saved
-            .get(&part)
-            .and_then(|p| p.get("answers"))
-            .and_then(Value::as_object)
-            && a.get("part.material")
-                .is_some_and(|m| Some(m) == Some(&row.material.value))
-        {
-            row.material.source = "answered".into();
-        }
         rows.push(row);
     }
     Ok(rows)
+}
+
+/// A part that is a copy of an earlier one ([`copies`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartCopy {
+    /// The index of the first part of its kind.
+    pub of: usize,
+    /// For each of this part's faces, in its own order, the face of `of` it lands on.
+    pub faces: Vec<usize>,
+}
+
+/// For each part of `file` (parsed as `doc`), the earlier part it is a copy of, or `None`
+/// (`same_as` and `faces_of_first` in [`crate::api::parts`]). A copy has the same geometry up
+/// to a proper rigid motion, proven face by face (`quiddity::correspondence::congruent`), the
+/// same stated BOM facts ([`stated`]), effective stated process (answer before file), and the
+/// same saved `part.*` and `bom.*` answers. A bought part has no process; a guessed or defaulted
+/// process is not stated, so it differs from a stated one. Answers
+/// given for faces (datums, feature questions) may be shared through the face pairing or given
+/// per copy, so they never decide it; nor do names, `PRODUCT.id` or defaults, as in
+/// draftwright's pack (`Metadata::compatible`). Parts keep their own indexes (decision D1); a
+/// copy points at the first of its kind. Only parts that share a face count with another are
+/// built, and only congruent ones have their BOM facts and process read, so a file of distinct
+/// parts costs next to nothing more.
+pub fn copies(file: &File, doc: &Document) -> Vec<Option<PartCopy>> {
+    let defs = file.definitions();
+    let mut out = vec![None; defs.len()];
+    let shares = |i: usize| {
+        defs.iter()
+            .enumerate()
+            .any(|(j, d)| j != i && d.faces.len() == defs[i].faces.len())
+    };
+    let shapes: Vec<_> = (0..defs.len())
+        .map(|i| {
+            shares(i)
+                .then(|| file.load(Some(i)).ok())
+                .flatten()
+                .map(|l| {
+                    let prints = qc::fingerprint(&l.part, &Default::default());
+                    (l.part, prints)
+                })
+        })
+        .collect();
+    // Each part's face to the face of its group's first part it lands on.
+    let onto = |a: usize, b: usize| match (&shapes[a], &shapes[b]) {
+        (Some((s, p)), Some((t, q))) => qc::congruent_with(s, p, t, q).map(|(_, pairs)| {
+            let mut faces = vec![0; pairs.len()];
+            for (first, copy) in pairs {
+                faces[copy] = first;
+            }
+            faces
+        }),
+        _ => None,
+    };
+    // Groups by geometry alone, then each is split by what the parts state.
+    let mut groups: Vec<Vec<(usize, Vec<usize>)>> = Vec::new();
+    for i in (0..defs.len()).filter(|&i| shapes[i].is_some()) {
+        match groups
+            .iter_mut()
+            .find_map(|g| onto(g[0].0, i).map(|faces| (g, faces)))
+        {
+            Some((g, faces)) => g.push((i, faces)),
+            None => {
+                let n = shapes[i].as_ref().map_or(0, |(s, _)| s.faces.len());
+                groups.push(vec![(i, (0..n).collect())]);
+            }
+        }
+    }
+    groups.retain(|g| g.len() > 1);
+    if groups.is_empty() {
+        return out;
+    }
+    let members: Vec<usize> = groups.iter().flatten().map(|(i, _)| *i).collect();
+    let chosen: Vec<_> = members.iter().map(|&i| defs[i].clone()).collect();
+    let Ok(rows) = read_parsed(doc, &chosen, 0) else {
+        return out;
+    };
+    let saved = crate::resume::stored_in(doc);
+    let key = |i: usize| {
+        let row = &rows[members.iter().position(|&m| m == i).unwrap_or_default()];
+        let answers = shared_answers(saved.get(&i));
+        // As process::of: a bought part has no process, and a valid answer wins over the
+        // file. read normalises the file's process and distinguishes accepted suggestions.
+        let bought = answers.get("bom.make_buy").map_or_else(
+            || row.make_buy.source != "default" && row.make_buy.value == "bought",
+            |a| a == "bought",
+        );
+        let process = (!bought)
+            .then(|| {
+                answers
+                    .get(crate::process::QUESTION)
+                    .filter(|v| {
+                        v.as_str()
+                            .is_some_and(|a| crate::process::PROCESSES.contains(&a))
+                    })
+                    .cloned()
+                    .or_else(|| {
+                        crate::process::read(doc, defs[i].product_definition)
+                            .filter(|f| f.source != "default")
+                            .map(|f| f.value)
+                    })
+            })
+            .flatten();
+        (stated(row, &defs[i].product_id), process, answers)
+    };
+    for group in groups {
+        // The first of each kind, with its faces' inverse: the group's first face to its own.
+        let mut firsts: Vec<(usize, _, Vec<usize>)> = Vec::new();
+        for (i, faces) in group {
+            let k = key(i);
+            match firsts.iter().find(|(_, f, _)| *f == k) {
+                Some((of, _, back)) => {
+                    let faces = faces.iter().map(|&h| back[h]).collect();
+                    out[i] = Some(PartCopy { of: *of, faces });
+                }
+                None => {
+                    let mut back = vec![0; faces.len()];
+                    for (own, &h) in faces.iter().enumerate() {
+                        back[h] = own;
+                    }
+                    firsts.push((i, k, back));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The saved answers two copies must share: the part's own (`part.*`) and its BOM's (`bom.*`).
+/// Answers given for faces (`datum.*`, feature questions) are left out, as they may be shared
+/// through the face pairing or given per copy.
+fn shared_answers(payload: Option<&Map<String, Value>>) -> Map<String, Value> {
+    payload
+        .and_then(|p| p.get("answers"))
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(id, _)| id.starts_with("part.") || id.starts_with("bom."))
+        .map(|(id, v)| (id.clone(), v.clone()))
+        .collect()
+}
+
+/// The BOM facts a row states, which two copies must share: part number, description, revision,
+/// make/buy, material, optional and stock, each only where the file or an answer states it (a
+/// default is derived from the name). A part number that is only `PRODUCT.id` is an exporter's
+/// identifier, not a stated part number, and is left out.
+fn stated(row: &Item, product_id: &str) -> Vec<Option<Value>> {
+    let raw_id = row.part_number.source == "file" && row.part_number.value == json!(product_id);
+    [
+        &row.part_number,
+        &row.description,
+        &row.revision,
+        &row.make_buy,
+        &row.material,
+        &row.optional,
+        &row.stock,
+    ]
+    .iter()
+    .enumerate()
+    .map(|(n, f)| (f.source != "default" && !(n == 0 && raw_id)).then(|| f.value.clone()))
+    .collect()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -410,38 +601,34 @@ pub fn read_bytes(bytes: Vec<u8>) -> Result<Vec<Item>, String> {
     read(&File::of_bytes(Path::new("bom.step"), bytes).map_err(|e| e.to_string())?)
 }
 
+/// The BOM questions: optional, never blocking a write, and without a `default`, so accepting
+/// defaults never writes them; their proposals are `suggestions`, accepted only explicitly
+/// ([`accept_suggestions`]). Each is `routine`, except a make/buy proposal its name and its
+/// recognised pockets disagree on (`check`). Stock is not asked: it follows make/buy.
 pub(crate) fn questions(analysis: &Map<String, Value>) -> Vec<Question> {
     let Some(bom) = analysis.get("bom") else {
         return vec![];
     };
+    let machined = analysis
+        .get("features")
+        .and_then(Value::as_array)
+        .is_some_and(|features| {
+            features
+                .iter()
+                .filter_map(|f| f.get("family").and_then(Value::as_str))
+                .any(|family| family.contains("pocket") || family.contains("keyway"))
+        });
     let mut out = Vec::new();
-    for (key, prompt, default, options) in [
+    for (key, prompt, options) in [
         (
             "make_buy",
-            "Is this part made or bought?",
-            json!("not known"),
+            "Made or bought?",
             vec!["made", "bought", "not known"],
         ),
-        (
-            "description",
-            "What does this BOM item describe?",
-            json!(""),
-            vec![],
-        ),
-        ("part_number", "What is the part number?", json!(""), vec![]),
-        ("revision", "What is the part revision?", json!(""), vec![]),
-        (
-            "optional",
-            "Is this item optional (quantity 0–1)?",
-            json!("no"),
-            vec!["no", "yes"],
-        ),
-        (
-            "stock",
-            "Is this item from stock or to be made?",
-            json!("to be made"),
-            vec!["from stock", "to be made"],
-        ),
+        ("description", "Description", vec![]),
+        ("part_number", "Part number", vec![]),
+        ("revision", "Revision", vec![]),
+        ("optional", "Optional item?", vec!["no", "yes"]),
     ] {
         if matches!(key, "part_number" | "revision") && bom[key]["source"] == "file" {
             continue;
@@ -453,44 +640,50 @@ pub(crate) fn questions(analysis: &Map<String, Value>) -> Vec<Question> {
             prompt.into(),
             vec![],
         );
-        q.default = Some(if key == "optional" {
-            json!(if value == true { "yes" } else { "no" })
-        } else if value.is_null() {
-            default
-        } else {
-            value.clone()
-        });
         q.options = options.into_iter().map(String::from).collect();
-        q.why = "The STEP assembly is the BOM authority for drawings and CSV.".into();
-        q.basis = if bom[key]["source"] == "file" {
-            "Existing export data; preserved unless changed.".into()
-        } else if key == "make_buy" {
-            guessed(bom["name"]["value"].as_str().unwrap_or(""))
-                .1
-                .into()
-        } else {
-            "BOM setting; review against the manufacturing specification.".into()
+        q.why = "Shown in the drawing's parts list.".into();
+        q.attention = "routine";
+        let suggestion = match key {
+            "make_buy" if bom[key]["source"] == "answered" => {
+                q.reason = "Your answer".into();
+                q.source = Some(&crate::rule_sources::MAKE_BUY_RECORDED);
+                value.clone()
+            }
+            "make_buy" if bom[key]["source"] != "default" => {
+                q.reason = "From the file".into();
+                q.source = Some(&crate::rule_sources::MAKE_BUY_RECORDED);
+                value.clone()
+            }
+            "make_buy" => {
+                q.source = Some(&crate::rule_sources::MAKE_BUY_GUESS);
+                let guess = guessed(bom["name"]["value"].as_str().unwrap_or(""));
+                q.reason = match &guess {
+                    Guess::PartNumber => "Proposed: made (the name carries a part number)".into(),
+                    Guess::Standard(noun) if machined => {
+                        q.attention = "check";
+                        format!(
+                            "Its name says {noun}, but it has machined pockets: made to your \
+                             drawing, or bought?"
+                        )
+                    }
+                    Guess::Standard(noun) => format!("Proposed: bought (a standard {noun})"),
+                    Guess::Other => "Proposed: made (it isn't a standard part)".into(),
+                };
+                // The row's proposal (`read_rows`: the name's guess, or one accepted earlier).
+                if machined {
+                    json!("made")
+                } else {
+                    value.clone()
+                }
+            }
+            "description" => value.clone(),
+            "optional" => json!(if value == true { "yes" } else { "no" }),
+            _ => Value::Null,
         };
-        if key == "make_buy"
-            && bom[key]["source"] == "default"
-            && analysis
-                .get("features")
-                .and_then(Value::as_array)
-                .is_some_and(|features| {
-                    features
-                        .iter()
-                        .filter_map(|f| f.get("family").and_then(Value::as_str))
-                        .any(|family| family.contains("pocket") || family.contains("keyway"))
-                })
-        {
-            q.default = Some(json!("made"));
-            q.basis = "Recognition found machined pockets/keyways beyond a standard fastener; propose made and review it.".into();
+        if !suggestion.is_null() {
+            q.suggestions.push(suggestion);
         }
-        if let Some(value) = q.default.take() {
-            q.suggestions.push(value);
-        }
-        q.attention = "check";
-        q.reason = q.basis.clone();
+        q.basis = q.reason.clone();
         out.push(q);
     }
     out
@@ -505,7 +698,10 @@ pub fn accept_suggestions(
 ) -> Result<(), String> {
     let object = analysis.as_object().ok_or("analysis is not an object")?;
     if !analysis.get("bom").is_some_and(Value::is_object) {
-        return Err("BOM acceptance requires a current assembly analysis (analyse --part)".into());
+        return Err(format!(
+            "{NO_ASSEMBLY}: the file has no assembly structure, so there is no BOM to write \
+             (BOM acceptance needs a part of an assembly, analysed with analyse --part)"
+        ));
     }
     let mut fields = intent
         .part
@@ -514,14 +710,33 @@ pub fn accept_suggestions(
         .cloned()
         .unwrap_or_default();
     let mut suggested = Vec::new();
-    for q in questions(object) {
-        let key = q.id.strip_prefix("bom.").unwrap_or("");
-        if !answers.contains_key(&q.id)
+    let questions = questions(object);
+    // Stock is not asked but is proposed with the rest: from the file, or following make/buy
+    // (an explicit answer over the proposal).
+    let stock = if analysis["bom"]["stock"]["source"] == "default" {
+        let make_buy = answers.get("bom.make_buy").cloned().or_else(|| {
+            questions
+                .iter()
+                .find(|q| q.id == "bom.make_buy")
+                .and_then(|q| q.suggestions.first().cloned())
+        });
+        make_buy.map_or(Value::Null, |m| stock_for(&m))
+    } else {
+        analysis["bom"]["stock"]["value"].clone()
+    };
+    let proposals = questions
+        .iter()
+        .map(|q| (q.id.as_str(), q.suggestions.first().cloned()))
+        .chain([("bom.stock", Some(stock).filter(|v| !v.is_null()))]);
+    for (id, value) in proposals {
+        let key = id.strip_prefix("bom.").unwrap_or("");
+        if !answers.contains_key(id)
+            && !crate::rules::has_unresolved_id(analysis, id)
             && analysis["bom"][key]["source"] != "answered"
-            && let Some(value) = q.suggestions.first()
+            && let Some(value) = value
             && !value.as_str().is_some_and(|s| s.trim().is_empty())
         {
-            fields.insert(key.into(), value.clone());
+            fields.insert(key.into(), value);
             suggested.push(key.to_owned());
         }
     }
@@ -570,18 +785,80 @@ pub(crate) fn answered_in(
     values
 }
 
-pub(crate) fn validate(key: &str, value: &Value) -> Result<(), String> {
-    let ok = match key {
-        "make_buy" => value
-            .as_str()
-            .is_some_and(|s| ["made", "bought", "not known"].contains(&s)),
-        "optional" => value.as_str().is_some_and(|s| ["yes", "no"].contains(&s)),
-        "stock" => value
-            .as_str()
-            .is_some_and(|s| ["from stock", "to be made"].contains(&s)),
-        "description" | "part_number" | "revision" | "name" => value.is_string(),
-        _ => false,
+/// The `bom.*` answer keys. A contract (docs/ids.md, pinned by `tests/ids_contract.rs`).
+#[doc(hidden)]
+pub const KEYS: &[&str] = &[
+    "make_buy",
+    "description",
+    "part_number",
+    "revision",
+    "optional",
+    "stock",
+    "name",
+];
+
+/// Editable BOM values use the same row states as other file data. A default is a proposal,
+/// even when its provenance was recorded in a UDA.
+pub(crate) fn edit_rows(analysis: &Map<String, Value>) -> Vec<crate::feature_table::Row> {
+    use crate::feature_table::{Row, Scope, State};
+
+    let Some(bom) = analysis.get("bom").and_then(Value::as_object) else {
+        return Vec::new();
     };
+    let questions = questions(analysis);
+    let mut rows = Vec::with_capacity(KEYS.len());
+    for &key in KEYS {
+        let field = &bom[key];
+        let mut value = field["value"].clone();
+        let stated =
+            !value.is_null() && matches!(field["source"].as_str(), Some("file" | "answered"));
+        let id = format!("bom.{key}");
+        let suggestion = if stated {
+            None
+        } else if key == "stock" {
+            (!value.is_null()).then(|| value.clone())
+        } else {
+            questions
+                .iter()
+                .find(|question| question.id == id)
+                .and_then(|question| question.suggestions.first().cloned())
+        };
+        if key == "optional"
+            && let Some(optional) = value.as_bool()
+        {
+            value = json!(if optional { "yes" } else { "no" });
+        }
+        rows.push(Row {
+            kind: id.clone(),
+            id,
+            feature: "part".into(),
+            scope: Scope::Part,
+            faces: Vec::new(),
+            state: if stated { State::Stated } else { State::Gap },
+            value: stated.then_some(value),
+            requirements: Vec::new(),
+            suggestion,
+            missing: Vec::new(),
+            located: Vec::new(),
+            open: false,
+        });
+    }
+    rows
+}
+
+pub(crate) fn validate(key: &str, value: &Value) -> Result<(), String> {
+    let ok = KEYS.contains(&key)
+        && match key {
+            "make_buy" => value
+                .as_str()
+                .is_some_and(|s| ["made", "bought", "not known"].contains(&s)),
+            "optional" => value.as_str().is_some_and(|s| ["yes", "no"].contains(&s)),
+            "stock" => value
+                .as_str()
+                .is_some_and(|s| ["from stock", "to be made"].contains(&s)),
+            // The text keys: description, part number, revision, name.
+            _ => value.is_string(),
+        };
     if ok {
         Ok(())
     } else {
@@ -678,6 +955,84 @@ fn check_history(h: &History) -> Result<(), String> {
     Ok(())
 }
 
+/// The item number a row states, as a number or as numeric text.
+fn number(row: &Item) -> Option<u64> {
+    row.item_number
+        .value
+        .as_u64()
+        .or_else(|| row.item_number.value.as_str().and_then(|s| s.parse().ok()))
+}
+
+/// Whether `correspond` cannot read the fingerprint version stored in `e`.
+fn stale(e: &Entry) -> bool {
+    let version = e.geometry.fingerprint_version.as_str();
+    version != qc::FINGERPRINT_VERSION && !qc::READABLE_VERSIONS.contains(&version)
+}
+
+/// Leave the current version and those in `READABLE_VERSIONS` for `correspond` to match
+/// directly. Re-fingerprint only the [`stale`] entries (e.g. fingerprint/3). Each such
+/// entry first takes the fingerprints of the part of the history's own file (`rows`, `names`)
+/// that carries its item number; only then does an entry still unmatched take the one remaining
+/// part with its name, so a name never claims a part whose number belongs to another entry. An
+/// entry matching no part keeps its old fingerprints and so matches nothing; its number stays
+/// reserved by the high-water mark.
+fn refingerprint(
+    h: &mut History,
+    rows: &[Item],
+    names: &[String],
+    mut fingerprints: impl FnMut(usize) -> Fingerprints,
+) {
+    let unique = |found: Vec<usize>| (found.len() == 1).then(|| found[0]);
+    let mut taken = BTreeSet::new();
+    let mut parts: Vec<Option<usize>> = vec![None; h.entries.len()];
+    for (j, e) in h.entries.iter().enumerate().filter(|(_, e)| stale(e)) {
+        if let Some(i) = unique(
+            (0..rows.len())
+                .filter(|&i| number(&rows[i]) == Some(e.number))
+                .collect(),
+        ) && taken.insert(i)
+        {
+            parts[j] = Some(i);
+        }
+    }
+    for (j, e) in h.entries.iter().enumerate().filter(|(_, e)| stale(e)) {
+        if parts[j].is_none()
+            && let Some(i) = unique(
+                (0..names.len())
+                    .filter(|&i| !taken.contains(&i) && names[i] == e.name)
+                    .collect(),
+            )
+        {
+            taken.insert(i);
+            parts[j] = Some(i);
+        }
+    }
+    for (e, part) in h.entries.iter_mut().zip(parts) {
+        if let Some(i) = part {
+            e.geometry = fingerprints(i);
+        }
+    }
+}
+
+/// [`refingerprint`] `h`, read from `part`'s file, reading and recognising its parts only when an
+/// entry is [`stale`]. A file whose parts cannot be read leaves `h` unchanged: its stale entries
+/// match nothing, as they did before, and the caller's work is not refused for it.
+fn refingerprint_in(h: &mut History, part: &LoadedPart) {
+    if !h.entries.iter().any(stale) {
+        return;
+    }
+    let Ok(file) = File::of_shared(&part.path, std::sync::Arc::clone(&part.bytes)) else {
+        return;
+    };
+    let (Ok(parts), Ok(rows)) = (file.load_all(), read(&file)) else {
+        return;
+    };
+    let names: Vec<_> = parts.iter().map(|p| p.name.clone()).collect();
+    refingerprint(h, &rows, &names, |i| {
+        parts[i].recognition().fingerprints.clone()
+    });
+}
+
 fn uda(edit: &mut Edit, owner: u64, name: &str, values: &Map<String, Value>) {
     let s = |v: &str| A::String(v.into());
     // Keep string tokens below OpenCascade's STEP scanner limit. Geometry history
@@ -744,6 +1099,39 @@ fn uda(edit: &mut Edit, owner: u64, name: &str, values: &Map<String, Value>) {
     ));
 }
 
+/// The assembly's `PRODUCT_DEFINITION_SHAPE` a BOM is written under, or why a BOM cannot be
+/// written into `doc`: it needs a product definition that is not one of the parts
+/// (`definitions`), with a shape, and an assembly occurrence of every part. Questions about the
+/// BOM are asked only when this holds, so they are never asked of what cannot be written.
+pub(crate) fn assembly_shape(
+    doc: &Document,
+    definitions: &[haecceity::step::PartDefinition],
+) -> Result<u64, String> {
+    let leaf: BTreeSet<_> = definitions.iter().map(|d| d.product_definition).collect();
+    let owner = doc
+        .ids()
+        .find(|&id| attrs(doc, id, "PRODUCT_DEFINITION").is_some() && !leaf.contains(&id))
+        .ok_or_else(|| {
+            format!("{NO_ASSEMBLY}: BOM writing requires an assembly product definition")
+        })?;
+    let shape = doc
+        .referrers(owner)
+        .iter()
+        .copied()
+        .find(|&id| {
+            attrs(doc, id, "PRODUCT_DEFINITION_SHAPE")
+                .is_some_and(|a| reference(a.get(2)) == Some(owner))
+        })
+        .ok_or("BOM assembly has no definition shape for history")?;
+    if let Some(i) = definitions
+        .iter()
+        .position(|d| occurrences(doc, d.product_definition).is_empty())
+    {
+        return Err(format!("BOM part {i} has no assembly occurrence"));
+    }
+    Ok(shape)
+}
+
 /// Pure append after the PMI candidate, before its final readback/atomic publication.
 pub(crate) fn append(bytes: Vec<u8>, jobs: &[crate::writer::Job<'_>]) -> Result<Vec<u8>, String> {
     if !jobs
@@ -758,8 +1146,15 @@ pub(crate) fn append(bytes: Vec<u8>, jobs: &[crate::writer::Job<'_>]) -> Result<
     let file = File::of_bytes(Path::new("bom.step"), bytes.clone()).map_err(|e| e.to_string())?;
     let parts = file.load_all().map_err(|e| e.to_string())?;
     let rows = read(&file)?;
+    let geometry: Vec<_> = parts
+        .iter()
+        .map(|p| p.recognition().fingerprints.clone())
+        .collect();
+    let names: Vec<_> = parts.iter().map(|p| p.name.clone()).collect();
     let existing = history(&original)?;
-    let mut old = if let Some(h) = existing {
+    let mut old = if let Some(mut h) = existing {
+        // This file's own history: its entries are these parts.
+        refingerprint(&mut h, &rows, &names, |i| geometry[i].clone());
         h
     } else {
         let transported = jobs
@@ -782,10 +1177,6 @@ pub(crate) fn append(bytes: Vec<u8>, jobs: &[crate::writer::Job<'_>]) -> Result<
         })
     };
     check_history(&old)?;
-    let geometry: Vec<_> = parts
-        .iter()
-        .map(|p| qc::recognise(&p.part).fingerprints)
-        .collect();
     if old.high_water == 0 {
         for (i, row) in rows.iter().enumerate() {
             if row.item_number.source == "file"
@@ -809,29 +1200,14 @@ pub(crate) fn append(bytes: Vec<u8>, jobs: &[crate::writer::Job<'_>]) -> Result<
     }
     let numbers = allocate(
         &mut old,
-        &parts.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+        &names,
         &geometry,
         &rows
             .iter()
             .map(|r| r.item_number.value.as_u64())
             .collect::<Vec<_>>(),
     )?;
-    let leaf: BTreeSet<_> = file
-        .definitions()
-        .iter()
-        .map(|d| d.product_definition)
-        .collect();
-    let owner = doc
-        .ids()
-        .find(|&id| attrs(&doc, id, "PRODUCT_DEFINITION").is_some() && !leaf.contains(&id))
-        .ok_or("BOM writing requires an assembly product definition")?;
-    let owner = doc
-        .ids()
-        .find(|&id| {
-            attrs(&doc, id, "PRODUCT_DEFINITION_SHAPE")
-                .is_some_and(|a| reference(a.get(2)) == Some(owner))
-        })
-        .ok_or("BOM assembly has no definition shape for history")?;
+    let owner = assembly_shape(&doc, file.definitions())?;
     let mut edit = Edit::new();
     let mut expected = BTreeMap::new();
     for (i, p) in parts.iter().enumerate() {
@@ -926,7 +1302,7 @@ pub(crate) fn append(bytes: Vec<u8>, jobs: &[crate::writer::Job<'_>]) -> Result<
     }
     let written = doc.apply(&edit).map_err(|e| e.to_string())?.bytes;
     let after = Document::parse(written.clone()).map_err(|e| e.to_string())?;
-    let new_violations: Vec<_> = haecceity::express::validate_document(after.graph())
+    let new_violations: Vec<_> = haecceity::express::validate_document(&after)
         .into_iter()
         .filter(|v| v.id > doc.max_id())
         .collect();
@@ -953,7 +1329,10 @@ pub(crate) fn append(bytes: Vec<u8>, jobs: &[crate::writer::Job<'_>]) -> Result<
             {
                 continue;
             }
-            if value[key]["value"] != *expected {
+            let stock = (key == "stock" && values.get("default.stock") == Some(&json!(true)))
+                .then(|| stock_for(&value["make_buy"]["value"]))
+                .filter(|stock| !stock.is_null());
+            if value[key]["value"] != *stock.as_ref().unwrap_or(expected) {
                 return Err(format!("BOM part {i} {key} did not read back"));
             }
         }
@@ -1094,15 +1473,238 @@ fn allocate(
     Ok(numbers)
 }
 
-pub(crate) fn carry(old: &LoadedPart, answers: &mut Map<String, Value>) -> Result<(), String> {
-    let doc = Document::parse(old.bytes.as_ref().clone()).map_err(|e| e.to_string())?;
-    if let Some(h) = history(&doc)? {
-        answers.insert(
-            CARRY.into(),
-            serde_json::to_value(h).map_err(|e| e.to_string())?,
-        );
+/// One BOM value the new file states differently from the old: the new file's stands.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct KeptField {
+    pub old_part: String,
+    pub new_part: String,
+    /// `bom.description`, `part.material`, `bom.item_number` ...
+    pub key: String,
+    pub old: Value,
+    pub new: Value,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NotCarriedField {
+    pub new_part: String,
+    pub key: String,
+    pub old: Value,
+    pub reason: String,
+}
+
+/// `carry`'s BOM for an assembly (ADR P11, carry forward).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Carried {
+    /// The BOM written onto the new file's bytes, if anything is carried.
+    pub bytes: Option<Vec<u8>>,
+    /// Each new part's carried BOM fields, by its name.
+    pub fields: Vec<(String, Map<String, Value>)>,
+    /// Materials carried onto parts that stated none: (part name, material).
+    pub materials: Vec<(String, String)>,
+    /// The old history (and so its item numbers and retired numbers) went with them.
+    pub numbers: bool,
+    pub kept: Vec<KeptField>,
+    pub not_carried: Vec<NotCarriedField>,
+}
+
+/// Whether a BOM row's field is stated by the file (not a default or a guess).
+fn states(field: &Field) -> bool {
+    matches!(field.source.as_str(), "file" | "answered")
+        && !field.value.is_null()
+        && !field.value.as_str().is_some_and(|s| s.trim().is_empty())
+}
+
+/// The old assembly's BOM carried onto the new one's parts through geometric part
+/// correspondence, renamed and added parts included. A new part matched to an old one takes
+/// the old part's BOM answers and material where the new file states none; where it states one,
+/// the new file's stands and a difference is listed. The old history (its item numbers and the
+/// numbers it retired) carries unless the new file has item numbers of its own. Written by
+/// appending only: every entity of `new_bytes` keeps its bytes. Nothing when the old file has
+/// no BOM history.
+pub(crate) fn carry_assembly(
+    old: &[LoadedPart],
+    new: &[LoadedPart],
+    new_bytes: &[u8],
+) -> Result<Carried, String> {
+    let mut out = Carried::default();
+    let Some(first) = old.first() else {
+        return Ok(out);
+    };
+    let doc = Document::parse(first.bytes.as_ref().clone()).map_err(|e| e.to_string())?;
+    let Some(mut h) = history(&doc)? else {
+        return Ok(out);
+    };
+    refingerprint_in(&mut h, first);
+    let read_file = |p: &LoadedPart| {
+        File::of_shared(&p.path, std::sync::Arc::clone(&p.bytes))
+            .map_err(|e| e.to_string())
+            .and_then(|f| read(&f))
+    };
+    let old_rows = read_file(first)?;
+    let new_rows = match new.first() {
+        Some(p) => read_file(p)?,
+        None => return Ok(out),
+    };
+    let new_doc = Document::parse(new_bytes.to_vec()).map_err(|e| e.to_string())?;
+    // The new file's own item numbers stand: a history of its own, or native find numbers.
+    let own_numbers =
+        history(&new_doc)?.is_some() || new_rows.iter().any(|r| states(&r.item_number));
+    let old_numbers: BTreeSet<u64> = h.entries.iter().map(|e| e.number).collect();
+    // The transport: the old history's numbers and geometry. Its BOM answers are carried as
+    // fields below, only where the new file states none, so none are in it.
+    let mut transport = h.clone();
+    for e in &mut transport.entries {
+        e.fields = Map::new();
+        e.material = None;
     }
-    Ok(())
+    let mut matched = h.clone();
+    let geometry: Vec<_> = new
+        .iter()
+        .map(|p| p.recognition().fingerprints.clone())
+        .collect();
+    allocate(
+        &mut matched,
+        &new.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+        &geometry,
+        &vec![None; new.len()],
+    )?;
+    let new_stored = crate::resume::stored(new_bytes);
+    let mut materials: Vec<(usize, String)> = Vec::new();
+    for (i, e) in matched.entries.iter().enumerate() {
+        let new_name = new[i].name.clone();
+        let mut fields = Map::new();
+        if !old_numbers.contains(&e.number) {
+            // A part the old file did not have.
+            out.fields.push((new_name, fields));
+            continue;
+        }
+        let new_analysis = new_stored
+            .contains_key(&new[i].binding.part)
+            .then(|| crate::api::analyse(&new[i]).ok())
+            .flatten();
+        let blocked_reason = |target_id: &str| {
+            new_analysis
+                .as_ref()
+                .and_then(|a| crate::rules::unresolved_carry_reason(a, target_id))
+        };
+        let old_row = old_rows.iter().find(|r| number(r) == Some(e.number));
+        let old_name = old_row
+            .and_then(|r| r.name.value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| e.name.clone());
+        let row = serde_json::to_value(&new_rows[i]).map_err(|e| e.to_string())?;
+        let stated = |key: &str| -> Option<Value> {
+            let field: Field = serde_json::from_value(row.get(key)?.clone()).ok()?;
+            states(&field).then_some(field.value)
+        };
+        let mut keep = |key: String, old: Value, new: Value| {
+            if old != new {
+                out.kept.push(KeptField {
+                    old_part: old_name.clone(),
+                    new_part: new_name.clone(),
+                    key,
+                    old,
+                    new,
+                });
+            }
+        };
+        for (key, value) in &e.fields {
+            if key == "item_number" || key == "item_number_source" || key.starts_with("default.") {
+                continue;
+            }
+            match stated(key) {
+                Some(now) => keep(format!("bom.{key}"), value.clone(), now),
+                None => {
+                    let id = format!("bom.{key}");
+                    if let Some(reason) = blocked_reason(&id) {
+                        out.not_carried.push(NotCarriedField {
+                            new_part: new_name.clone(),
+                            key: id,
+                            old: value.clone(),
+                            reason,
+                        });
+                    } else {
+                        let value = if key == "optional" {
+                            json!(if value == true { "yes" } else { "no" })
+                        } else {
+                            value.clone()
+                        };
+                        fields.insert(key.clone(), value);
+                    }
+                }
+            }
+        }
+        let material = e
+            .material
+            .clone()
+            .or_else(|| old_row.and_then(|r| r.material.value.as_str().map(str::to_owned)));
+        if let Some(material) = material {
+            if let Some(now) = stated("material") {
+                keep("part.material".into(), json!(material), now);
+            } else if let Some(reason) = blocked_reason("part.material") {
+                out.not_carried.push(NotCarriedField {
+                    new_part: new_name.clone(),
+                    key: "part.material".into(),
+                    old: json!(material),
+                    reason,
+                });
+            } else {
+                // The BOM reads stated material only. A stored decision also closes the gap.
+                let decided = crate::resume::answers_for(&new[i])
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|answers| {
+                        crate::feature_table::storable(&answers).contains_key("part.material")
+                    });
+                if !decided {
+                    materials.push((i, material));
+                }
+            }
+        }
+        if own_numbers && let Some(now) = stated("item_number") {
+            keep("bom.item_number".into(), json!(e.number), now);
+        }
+        out.fields.push((new_name, fields));
+    }
+    // Materials first, through the PMI writer, every entity kept; then the BOM appended.
+    let bytes = crate::writer::apply::add_materials(new_bytes, &materials)?;
+    out.materials = materials
+        .iter()
+        .map(|(i, m)| (new[*i].name.clone(), m.clone()))
+        .collect();
+    let file = File::of_bytes(&new[0].path, bytes.clone()).map_err(|e| e.to_string())?;
+    let parts = file.load_all().map_err(|e| e.to_string())?;
+    let source = serde_json::to_value(&transport).map_err(|e| e.to_string())?;
+    let intents: Vec<crate::rules::Intent> = parts
+        .iter()
+        .zip(&out.fields)
+        .map(|(p, (_, fields))| {
+            let mut intent = crate::rules::Intent::new(
+                serde_json::to_value(&p.binding).map_err(|e| e.to_string())?,
+            );
+            intent
+                .part
+                .insert("bom".into(), Value::Object(fields.clone()));
+            Ok(intent)
+        })
+        .collect::<Result<_, String>>()?;
+    let answers: Vec<Map<String, Value>> = parts
+        .iter()
+        .map(|_| {
+            if own_numbers {
+                Map::new()
+            } else {
+                Map::from_iter([(CARRY.to_string(), source.clone())])
+            }
+        })
+        .collect();
+    let jobs: Vec<crate::writer::Job<'_>> = parts
+        .iter()
+        .zip(&intents)
+        .zip(&answers)
+        .map(|((p, i), a)| (p, i, Some(a)))
+        .collect();
+    out.bytes = Some(append(bytes, &jobs)?);
+    out.numbers = !own_numbers;
+    Ok(out)
 }
 
 /// The PMI reader deliberately reports assembly UDAs as out of scope. Only our own
@@ -1163,72 +1765,41 @@ fn shape_metadata(
     doc.apply(&edit).map(|w| w.bytes).map_err(|e| e.to_string())
 }
 
-/// Restore BOM answers through geometric assembly correspondence, including added/name-
-/// unpaired parts. Material remains an ordinary `part.material` answer for the existing writer.
-pub(crate) fn assembly_answers(
-    old: &[LoadedPart],
-    new: &[LoadedPart],
-) -> Result<Vec<Map<String, Value>>, String> {
-    let mut out = vec![Map::new(); new.len()];
-    let Some(first) = old.first() else {
-        return Ok(out);
-    };
-    let doc = Document::parse(first.bytes.as_ref().clone()).map_err(|e| e.to_string())?;
-    let Some(mut h) = history(&doc)? else {
-        return Ok(out);
-    };
-    let source = serde_json::to_value(&h).map_err(|e| e.to_string())?;
-    let geometry: Vec<_> = new
-        .iter()
-        .map(|p| qc::recognise(&p.part).fingerprints)
-        .collect();
-    allocate(
-        &mut h,
-        &new.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
-        &geometry,
-        &vec![None; new.len()],
-    )?;
-    let new_material = if let Some(first) = new.first() {
-        let file = File::of_shared(&first.path, std::sync::Arc::clone(&first.bytes))
-            .map_err(|e| e.to_string())?;
-        read(&file)?
-            .into_iter()
-            .map(|r| r.material.value)
-            .collect::<Vec<_>>()
-    } else {
-        vec![]
-    };
-    for (i, e) in h.entries.iter().enumerate() {
-        out[i].insert(CARRY.into(), source.clone());
-        for (key, value) in &e.fields {
-            if key == "item_number" || key == "item_number_source" {
-                continue;
-            }
-            let value = if key == "optional" {
-                json!(if value == true { "yes" } else { "no" })
-            } else {
-                value.clone()
-            };
-            out[i].insert(format!("bom.{key}"), value);
-        }
-        if new_material[i].is_null()
-            && let Some(material) = &e.material
-        {
-            out[i].insert("part.material".into(), json!(material));
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copies_share_part_and_bom_answers_but_not_answers_for_faces() {
+        let payload = |answers: Value| json!({ "answers": answers }).as_object().cloned();
+        let first = payload(json!({
+            "part.material": "steel",
+            "bom.make_buy": "buy",
+            "datum.A": [4],
+            "hole.function:holes:3": "clearance",
+        }));
+        let copy = payload(json!({
+            "part.material": "steel",
+            "bom.make_buy": "buy",
+            "datum.A": [2],
+        }));
+        assert_eq!(
+            shared_answers(first.as_ref()),
+            shared_answers(copy.as_ref())
+        );
+        let other = payload(json!({"part.material": "brass", "bom.make_buy": "buy"}));
+        assert_ne!(
+            shared_answers(first.as_ref()),
+            shared_answers(other.as_ref())
+        );
+        assert!(shared_answers(None).is_empty());
+    }
     fn pin() -> Fingerprints {
         let f = File::read(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/parts/pin.step"),
         )
         .unwrap();
-        qc::recognise(&f.load(None).unwrap().part).fingerprints
+        f.load(None).unwrap().recognition().fingerprints.clone()
     }
     fn initial(g: Fingerprints, names: &[&str]) -> History {
         History {
@@ -1246,6 +1817,47 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+    fn row(number: Option<u64>) -> Item {
+        let none = || field(Value::Null, "default");
+        Item {
+            part: 0,
+            item_number: number.map_or_else(none, |n| field(n, "file")),
+            part_number: none(),
+            name: none(),
+            description: none(),
+            revision: none(),
+            make_buy: none(),
+            material: none(),
+            quantity: none(),
+            optional: none(),
+            stock: none(),
+        }
+    }
+    #[test]
+    fn refingerprint_leaves_readable_fingerprints_unchanged() {
+        let mut old = pin();
+        old.fingerprint_version = "quiddity-rust/fingerprint/4".into();
+        let mut h = initial(old.clone(), &["pin"]);
+        refingerprint(&mut h, &[row(Some(1))], &["pin".into()], |_| {
+            panic!("requested new fingerprints for a readable entry")
+        });
+        assert_eq!(h.entries[0].geometry, old);
+    }
+    #[test]
+    fn an_old_entry_matches_by_number_before_any_matches_by_name() {
+        // Entry 7 lost its part outside Specify; the remaining plate carries entry 2's number.
+        let mut old = pin();
+        old.fingerprint_version = "quiddity-rust/fingerprint/3".into();
+        let mut h = initial(old, &["plate", "renamed plate"]);
+        h.entries[0].number = 7;
+        h.high_water = 7;
+        let fresh = pin();
+        refingerprint(&mut h, &[row(Some(2))], &["plate".into()], |_| {
+            fresh.clone()
+        });
+        assert!(stale(&h.entries[0]), "the name took a numbered part");
+        assert_eq!(h.entries[1].geometry, fresh);
     }
     #[test]
     fn perturbation_duplicates_and_small_parts_keep_numbers() {
@@ -1290,6 +1902,74 @@ mod tests {
             allocate(&mut h, &["renamed".into()], &[changed], &[None]).unwrap(),
             [1]
         );
+    }
+    #[test]
+    fn a_defaulted_stock_follows_make_buy_and_not_known_proposes_none() {
+        let f = File::read(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/parts/assembly.step"),
+        )
+        .unwrap();
+        let doc = Document::parse(f.bytes().as_ref().clone()).unwrap();
+        let mut edit = Edit::new();
+        // Part 0: a "to be made" suggestion accepted before stock followed make/buy.
+        let owner = occurrences(&doc, f.definitions()[0].product_definition)[0];
+        uda(
+            &mut edit,
+            owner,
+            PROPERTY,
+            &Map::from_iter([
+                ("make_buy".into(), json!("bought")),
+                ("stock".into(), json!("to be made")),
+                ("default.stock".into(), json!(true)),
+            ]),
+        );
+        // Part 1: make/buy not known in the file.
+        uda(
+            &mut edit,
+            f.definitions()[1].shape,
+            "Exporter",
+            &Map::from_iter([("Make-Buy".into(), json!("not known"))]),
+        );
+        let rows = read_bytes(doc.apply(&edit).unwrap().bytes).unwrap();
+        assert_eq!(rows[0].make_buy, field("bought", "answered"));
+        assert_eq!(rows[0].stock, field("from stock", "default"));
+        assert_eq!(rows[1].make_buy, field("not known", "file"));
+        assert_eq!(rows[1].stock, field(Value::Null, "default"));
+    }
+    #[test]
+    fn a_pocketed_screw_proposed_made_is_proposed_to_be_made() {
+        let analysis = json!({
+            "bom": {
+                "name": {"value": "Grub screw M4x5", "source": "file"},
+                "make_buy": {"value": "bought", "source": "default"},
+                "stock": {"value": "from stock", "source": "default"},
+            },
+            "features": [{"family": "pockets"}],
+        });
+        let qs = questions(analysis.as_object().unwrap());
+        let make_buy = qs.iter().find(|q| q.id == "bom.make_buy").unwrap();
+        assert_eq!(make_buy.suggestions, [json!("made")]);
+        // Stock is not asked; accepting the proposals makes it follow the made proposal.
+        assert!(qs.iter().all(|q| q.id != "bom.stock"));
+        let mut intent = crate::rules::Intent::new(json!({}));
+        accept_suggestions(&analysis, &Map::new(), &mut intent).unwrap();
+        assert_eq!(intent.part["bom"]["make_buy"], "made");
+        assert_eq!(intent.part["bom"]["stock"], "to be made");
+    }
+    #[test]
+    fn a_make_buy_answered_earlier_is_the_answer_not_the_file() {
+        let reason = |source: &str| {
+            let analysis = json!({"bom": {
+                "name": {"value": "plate", "source": "file"},
+                "make_buy": {"value": "bought", "source": source},
+            }});
+            let qs = questions(analysis.as_object().unwrap());
+            assert_eq!(qs[0].suggestions, [json!("bought")]);
+            assert_eq!(qs[0].attention, "routine");
+            qs[0].reason.clone()
+        };
+        assert_eq!(reason("answered"), "Your answer");
+        assert_eq!(reason("file"), "From the file");
     }
     #[test]
     fn foreign_keys_ignore_case_and_invalid_values() {
@@ -1338,7 +2018,8 @@ mod tests {
         assert_eq!(rows[0].stock, field("from stock", "file"));
         assert_eq!(rows[0].make_buy, field("bought", "file"));
         assert_eq!(rows[0].optional, field(true, "file"));
-        assert_eq!(rows[1].stock, field("to be made", "default"));
+        // Unusable stock text is ignored; the proposal follows the bought make/buy guess.
+        assert_eq!(rows[1].stock, field("from stock", "default"));
         assert_eq!(rows[1].make_buy, field("bought", "default"));
     }
     #[test]
@@ -1357,7 +2038,7 @@ mod tests {
             "leadscrew",
             "minute",
         ] {
-            assert_eq!(guessed(name).0, "made", "{name}");
+            assert_eq!(guessed(name).value(), "made", "{name}");
         }
         for name in [
             "ISO 4762 screw M2x6",
@@ -1374,7 +2055,7 @@ mod tests {
             "bearing",
             "dowel",
         ] {
-            assert_eq!(guessed(name).0, "bought", "{name}");
+            assert_eq!(guessed(name).value(), "bought", "{name}");
         }
         assert_eq!(normalised("stock", &json!("unusable text")), None);
         assert_eq!(

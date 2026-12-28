@@ -1,11 +1,11 @@
-//! Specify's corpus selection. File stems (all parts of an assembly are selected).
+//! Specify's corpus selection: file stems (all parts of a file are selected).
 //!
-//! Start with every corpus input named by a behavioural test (including CORPUS_SAMPLE,
-//! schema6's material-side regressions and the corpus-backed scenarios). Add 10092 for
-//! pads and the alpha.1 semicircular-blind-slot family; add 13975 for inventory refusal.
-//! Together the captures and feature ledger cover every recorded family, and each ledger
-//! area with corpus entries has a selected case. oracle_harness checks that coverage.
-//! Keep the complete oracle and ledgers: SPECIFY_CORPUS_ALL=1 opts into all inputs locally.
+//! Every corpus input a behavioural test names (schema6's material-side regressions, the
+//! corpus-backed scenarios), and parts that cover the recognised families: 10092 for pads
+//! and the semicircular-blind-slot family, 13975 for inventory refusal. oracle_harness checks
+//! that the selection covers every family the captured analyses record, and the corpus pass
+//! (`tests/corpus_pass.rs`) runs one test per selected file. SPECIFY_CORPUS_ALL=1 selects
+//! every captured corpus case locally.
 
 pub const SUBSET: &[&str] = &[
     "cadgenbench/flanged_spool_132",

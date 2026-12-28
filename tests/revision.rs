@@ -1,12 +1,14 @@
-//! Revisions: answers carried from one revision of a part to the next through quiddity's
-//! correspondence, and what changed.
+//! Revisions: what changed from one revision of a part to the next through quiddity's
+//! correspondence, the requirements each file's PMI states, and the new gaps.
+
+mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde_json::{Map, Value, json};
-use specify_core::part::{LoadedPart, load};
-use specify_core::revision::{Revised, diff, picture};
+use serde_json::{Value, json};
+use specify_pmi::part::{LoadedPart, load};
+use specify_pmi::revision::{Revised, diff, picture};
 
 fn pair(case: &str) -> (LoadedPart, LoadedPart) {
     let path = |which: &str| -> PathBuf {
@@ -19,85 +21,35 @@ fn pair(case: &str) -> (LoadedPart, LoadedPart) {
     )
 }
 
-fn answers(value: Value) -> Map<String, Value> {
-    value.as_object().unwrap().clone()
+/// *part* written with *given* and every default, as `write --accept-defaults` writes it.
+fn annotated(part: &LoadedPart, given: Value) -> LoadedPart {
+    let analysis = specify_pmi::api::analyse(part).unwrap();
+    let mut given = given.as_object().unwrap().clone();
+    given.remove("_specify");
+    let answers = specify_pmi::rules::with_all_defaults(&analysis, &given).unwrap();
+    let intent = specify_pmi::api::preview(&analysis, &answers).unwrap();
+    let bytes = specify_pmi::writer::write_bytes(part, &intent, Some(&answers))
+        .unwrap()
+        .0;
+    specify_pmi::part::load_bytes("annotated.step", bytes).unwrap()
 }
 
-fn revised(case: &str, given: Value) -> Revised {
+fn revised(case: &str) -> Revised {
     let (old, new) = pair(case);
-    diff(&old, &new, &answers(given)).unwrap()
+    diff(&old, &new).unwrap()
 }
 
 #[test]
-fn removing_a_hole_renames_the_answers_of_the_holes_after_it() {
-    // Old holes on faces 6 (Ø5), 7 (Ø7, removed), 8 (Ø8) and 9 (Ø6); the new part's faces
-    // after 7 renumber.
-    let r = revised(
-        "hole_removed",
-        json!({
-            "part.material": "6061-T6",
-            "hole.function:holes:6": "tapped:M6",
-            "hole.function:holes:7": "fit:H7",
-            "hole.function:holes:8": "clearance",
-            "hole.function:holes:9": "general",
-            "datum.A": [4],
-        }),
-    );
-    assert_eq!(r.verdict, "decide");
-    let unresolved: Vec<_> = r
-        .unresolved
-        .iter()
-        .map(|u| (u.id.as_str(), u.class.as_str()))
-        .collect();
-    assert_eq!(unresolved, [("hole.function:holes:7", "orphaned")]);
-    assert_eq!(r.answers["part.material"], "6061-T6");
-    assert_eq!(r.answers["hole.function:holes:6"], "tapped:M6");
-    assert_eq!(r.answers["datum.A"], json!([4]));
-    let (old, new) = pair("hole_removed");
-    let diameter = |p: &LoadedPart, id: &str| -> f64 {
-        let a = specify_core::api::analyse(p).unwrap();
-        a["features"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["id"] == id)
-            .unwrap()["record"]["diameter"]
-            .as_f64()
-            .unwrap()
-    };
-    // Each carried answer is on the hole of the same size as before.
-    for (before, after) in &r.migrated {
-        let (b, a) = (
-            before.split_once(':').unwrap().1,
-            after.split_once(':').unwrap().1,
-        );
-        assert_eq!(diameter(&old, b), diameter(&new, a), "{before} → {after}");
-    }
-    assert_eq!(r.migrated.len(), 2, "the Ø8 and Ø6 holes renumber");
-    assert!(
-        r.features
-            .iter()
-            .any(|f| f.class == "orphaned" && f.old.as_deref() == Some("holes:7"))
-    );
-}
-
-#[test]
-fn a_moved_hole_keeps_its_answer_for_checking() {
-    let r = revised(
-        "hole_moved",
-        json!({ "hole.function:holes:8": "clearance", "hole.function:holes:6": "general" }),
-    );
-    assert_eq!(r.verdict, "ok");
-    assert!(r.unresolved.is_empty() && r.migrated.is_empty());
-    let checked: Vec<_> = r.check.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(checked, ["hole.function:holes:8"]);
+fn a_moved_hole_s_requirements_are_flagged_for_checking() {
+    // Each revision written with its requirements: the Ø6 hole moved X −15.
+    let (old, new) = pair("hole_moved");
+    let given = json!({ "part.material": "6061-T6", "hole.function:holes:8": "clearance" });
+    let (old, new) = (written(&old, given.clone()), written(&new, given));
+    let r = diff(&old, &new).unwrap();
+    assert_eq!(r.verdict, "decide", "{}", r.summary);
+    assert_eq!(r.check.len(), 1, "{:?}", r.check);
     assert!(r.check[0].changes.contains_key("position"));
-    assert!(
-        r.summary
-            .contains("All 2 requirements still apply to the changed part."),
-        "{}",
-        r.summary
-    );
+    assert!(r.check[0].requirement.contains('⌀'), "{:?}", r.check);
     assert!(
         r.summary.contains("1 requirement needs checking:"),
         "{}",
@@ -109,7 +61,7 @@ fn a_moved_hole_keeps_its_answer_for_checking() {
         md.contains("Ø6 × 10 through hole moved X −15, so its"),
         "{md}"
     );
-    assert!(md.contains("requirement may no longer fit"), "{md}");
+    assert!(md.contains("may no longer fit"), "{md}");
     assert!(
         !r.summary.contains("answer") && !md.contains("answer"),
         "{md}"
@@ -118,88 +70,35 @@ fn a_moved_hole_keeps_its_answer_for_checking() {
         !r.gone.is_empty(),
         "the moved hole's old faces are drawn as a ghost"
     );
+    let json = serde_json::to_value(&r).unwrap();
+    assert!(json["check"][0]["requirement"].is_string());
+    assert!(json["check"][0].get("answer").is_none());
 }
 
 #[test]
-fn an_added_hole_asks_its_questions() {
-    let r = revised("hole_added", json!({ "part.material": "6061-T6" }));
-    assert_eq!(r.verdict, "decide");
-    assert!(
-        r.features
-            .iter()
-            .any(|f| f.class == "new" && f.family == "holes")
-    );
-    assert!(
-        r.questions
-            .iter()
-            .any(|q| q.id.starts_with("hole.function:")),
-        "{:?}",
-        r.questions
-    );
-}
-
-#[test]
-fn symmetric_holes_are_asked_not_guessed() {
-    let (old, _) = pair("plate_thickened");
-    let analysis = specify_core::api::analyse(&old).unwrap();
-    let holes: Vec<String> = analysis["features"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|f| f["family"] == "holes")
-        .map(|f| f["id"].as_str().unwrap().to_string())
-        .collect();
-    let given: Map<String, Value> = holes
-        .iter()
-        .map(|h| (format!("hole.function:{h}"), json!("clearance")))
-        .collect();
-    let r = revised("plate_thickened", Value::Object(given));
-    assert!(
-        r.unresolved
-            .iter()
-            .any(|u| u.class == "ambiguous" && u.candidates.len() > 1)
-    );
-    assert!(r.unresolved.iter().all(|u| u.class == "ambiguous"));
-    assert_eq!(r.verdict, "decide");
-}
-
-#[test]
-fn a_turned_part_carries_every_answer() {
-    let r = revised(
-        "whole_part_moved",
-        json!({ "hole.function:holes:8": "clearance", "datum.A": [4] }),
-    );
+fn a_turned_part_has_not_changed() {
+    // Each revision written with the same requirements.
+    let (old, new) = pair("whole_part_moved");
+    let given =
+        json!({ "part.material": "6061-T6", "hole.function:holes:8": "clearance", "datum.A": [4] });
+    let (old, new) = (written(&old, given.clone()), written(&new, given));
+    assert!(!specify_pmi::characteristics::read(&new).unwrap().is_empty());
+    let r = diff(&old, &new).unwrap();
+    assert!(edits(&r).is_empty(), "{:?}", r.pmi.items);
     assert_eq!(r.verdict, "ok", "{}", r.summary);
     assert!(r.features.is_empty());
-    assert_eq!(r.answers.len(), 2);
-    assert_eq!(
-        r.summary,
-        "No feature changed. All 2 requirements still apply to the changed part."
-    );
-}
-
-#[test]
-fn an_answer_the_old_part_never_had_is_stale() {
-    let r = revised(
-        "hole_moved",
-        json!({ "hole.function:holes:42": "clearance" }),
-    );
-    assert_eq!(r.unresolved[0].class, "stale");
-    assert!(
-        r.summary.contains("1 requirement could not be applied"),
-        "{}",
-        r.summary
-    );
-    assert!(
-        r.markdown("Plate", None)
-            .contains("**Requirements not applied**")
-    );
+    assert!(r.check.is_empty());
+    assert_eq!(r.summary, "No feature changed.");
+    let json = serde_json::to_value(&r).unwrap();
+    for gone in ["answers", "unresolved", "questions", "problems", "migrated"] {
+        assert!(json.get(gone).is_none(), "{gone}");
+    }
 }
 
 #[test]
 fn the_picture_is_a_png() {
     let (old, new) = pair("boss_resized");
-    let r = diff(&old, &new, &Map::new()).unwrap();
+    let r = diff(&old, &new).unwrap();
     let png = picture(&old, &new, &r, 300);
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
     let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
@@ -214,26 +113,19 @@ fn the_picture_is_a_png() {
 }
 
 #[test]
-fn the_command_line_writes_the_answers_report_and_picture() {
-    let dir = std::env::temp_dir().join(format!("specify-core-revision-{}", std::process::id()));
+fn the_command_line_writes_the_report_and_picture_and_no_answers() {
+    let dir = std::env::temp_dir().join(format!("specify-pmi-revision-{}", std::process::id()));
     let fixture = |which: &str| {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
             "tests/fixtures/revisions/hole_removed.{which}.step.gz"
         ))
     };
     std::fs::create_dir_all(&dir).unwrap();
-    let answers = dir.join("answers.in.json");
-    std::fs::write(
-        &answers,
-        json!({ "hole.function:holes:7": "fit:H7", "hole.function:holes:9": "general" })
-            .to_string(),
-    )
-    .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_specify-core"))
+    let _ = std::fs::remove_file(dir.join("answers.json"));
+    let cli = || Command::new(env!("CARGO_BIN_EXE_specify-pmi"));
+    let out = cli()
         .arg("diff")
         .args([fixture("old"), fixture("new")])
-        .arg("--answers")
-        .arg(&answers)
         .arg("-o")
         .arg(&dir)
         .args(["--title", "Plate"])
@@ -245,25 +137,16 @@ fn the_command_line_writes_the_answers_report_and_picture() {
         String::from_utf8_lossy(&out.stderr)
     );
     let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(printed["verdict"], "decide");
+    assert_eq!(printed["verdict"], "ok");
     let report: Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
     assert_eq!(printed["summary"], report["summary"]);
-    assert!(printed["summary"].as_str().unwrap().contains("requirement"));
     assert!(!printed["summary"].as_str().unwrap().contains("answer"));
-    assert!(report.get("answers").is_some() && report.get("check_lines").is_none());
-    let carried: Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.join("answers.json")).unwrap()).unwrap();
-    assert_eq!(carried, json!({ "hole.function:holes:8": "general" }));
+    assert!(report.get("answers").is_none() && report.get("check_lines").is_none());
+    // Diff reads the files' PMI only and writes no answers (ADR P11).
+    assert!(!dir.join("answers.json").exists());
     let md = std::fs::read_to_string(dir.join("report.md")).unwrap();
-    assert!(md.starts_with("### Plate: Specify\n\n⚠️"), "{md}");
-    assert!(
-        md.contains(
-            "- **fit:H7** (`hole.function:holes:7`): the Ø7 × 10 \
-             through hole was removed"
-        ),
-        "{md}"
-    );
+    assert!(md.starts_with("### Plate: Specify\n\n✅"), "{md}");
     assert!(
         md.contains(
             "- Ø7 × 10 through hole removed: on the −Z side, at X 30, Y 30 from the −X, −Y corner"
@@ -271,11 +154,24 @@ fn the_command_line_writes_the_answers_report_and_picture() {
         "{md}"
     );
     assert!(dir.join("model.png").is_file() && dir.join("report.json").is_file());
+    assert_eq!(
+        decode_png(&std::fs::read(dir.join("model.png")).unwrap()).0,
+        1824
+    );
+    // Old answers are not taken.
+    let refused = cli()
+        .arg("diff")
+        .args([fixture("old"), fixture("new")])
+        .args(["--answers", "old.answers.json", "-o"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(2));
 }
 
 #[test]
 fn the_report_says_what_changed_in_words() {
-    let md = |case: &str| revised(case, json!({})).markdown("Plate", None);
+    let md = |case: &str| revised(case).markdown("Plate", None);
     let thickened = md("plate_thickened");
     // Alike holes changed alike read as one line, with where they are.
     assert!(
@@ -285,10 +181,8 @@ fn the_report_says_what_changed_in_words() {
         ),
         "{thickened}"
     );
-    assert!(
-        thickened.contains("still there, but alike, so the old and new can't be paired one to one"),
-        "{thickened}"
-    );
+    // quiddity 0.7.1 (#427) aligns the revision from what survived, so every hole pairs.
+    assert!(thickened.contains("✅ 9 holes changed.\n"), "{thickened}");
     // The whole part, before and after.
     for row in [
         "| Volume | 58,494 mm³ | 70,193 mm³ | +11,699 mm³ (+20%) |",
@@ -298,10 +192,7 @@ fn the_report_says_what_changed_in_words() {
         assert!(thickened.contains(row), "{thickened}");
     }
     let moved = md("hole_moved");
-    assert!(
-        moved.contains("✅ 1 hole moved. There are no saved requirements to apply"),
-        "{moved}"
-    );
+    assert!(moved.contains("✅ 1 hole moved.\n"), "{moved}");
     assert!(
         moved.contains(
             "- Ø6 × 10 through hole, on the −Z side, at X 40, Y 45 from the −X, −Y corner: \
@@ -320,37 +211,17 @@ fn the_report_says_what_changed_in_words() {
 }
 
 #[test]
-fn a_datum_s_settings_stay_open_with_their_datum() {
-    // Face 7 is the removed hole's bore.
-    let r = revised(
-        "hole_removed",
-        json!({ "datum.A": [7], "datum.A.flatness": "0.01", "datum.B": [4] }),
-    );
-    let unresolved: Vec<_> = r
-        .unresolved
-        .iter()
-        .map(|u| (u.id.as_str(), u.class.as_str()))
-        .collect();
-    assert_eq!(
-        unresolved,
-        [("datum.A", "orphaned"), ("datum.A.flatness", "orphaned")]
-    );
-    assert_eq!(r.unresolved[1].reason, "its datum datum.A is unresolved");
-    assert_eq!(r.answers.keys().collect::<Vec<_>>(), ["datum.B"]);
-}
-
-#[test]
 fn a_part_the_old_file_lacks_is_named() {
     let fixture = |which: &str| {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
             "tests/fixtures/revisions/hole_moved.{which}.step.gz"
         ))
     };
-    let out = Command::new(env!("CARGO_BIN_EXE_specify-core"))
+    let out = Command::new(env!("CARGO_BIN_EXE_specify-pmi"))
         .arg("diff")
         .args([fixture("old"), fixture("new")])
         .args(["--part", "1", "-o"])
-        .arg(std::env::temp_dir().join("specify-core-revision-part"))
+        .arg(std::env::temp_dir().join("specify-pmi-revision-part"))
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -376,7 +247,7 @@ fn unpacked(fixture: &str, to: &Path, edit: impl Fn(String) -> String) -> PathBu
 
 #[test]
 fn a_changed_cad_tolerance_is_reported() {
-    let dir = std::env::temp_dir().join(format!("specify-core-diff-cad-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("specify-pmi-diff-cad-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let nist = "tests/fixtures/nist/nist_ctc_01_asme1_ap242.stp.gz";
     let old = unpacked(nist, &dir.join("old.stp"), |t| t);
@@ -390,30 +261,29 @@ fn a_changed_cad_tolerance_is_reported() {
         )
     });
     let (old, new) = (load(&old, None).unwrap(), load(&new, None).unwrap());
-    let same = diff(&old, &old, &Map::new()).unwrap();
-    assert!(same.pmi.existing.is_empty());
-    assert_eq!(same.pmi.existing_count, [21, 21]);
-    let r = diff(&old, &new, &Map::new()).unwrap();
-    assert_eq!(r.pmi.existing.len(), 1, "{:?}", r.pmi.existing);
-    let c = &r.pmi.existing[0];
+    let same = diff(&old, &old).unwrap();
+    assert!(same.pmi.items.is_empty(), "{:?}", same.pmi.items);
+    let r = diff(&old, &new).unwrap();
+    assert_eq!(r.pmi.items.len(), 1, "{:?}", r.pmi.items);
+    let c = &r.pmi.items[0];
     assert_eq!(c.class, "changed");
     assert_eq!(
         (c.old.as_deref(), c.new.as_deref()),
-        (Some("flatness 0.2"), Some("flatness 0.1"))
+        (Some("⏥ 0.2"), Some("⏥ 0.1"))
     );
     let md = r.markdown("CTC 01", None);
     assert!(md.contains("- ⏥ 0.2 → ⏥ 0.1 (50 thick plate)"), "{md}");
     assert!(
-        md.starts_with("### CTC 01: Specify\n\n✅ 1 change to the PMI."),
+        md.starts_with("### CTC 01: Specify\n\n⚠️ 1 change to the PMI."),
         "{md}"
     );
 }
 
 #[test]
 fn specify_pmi_in_the_files_is_read_and_compared() {
-    let dir = std::env::temp_dir().join(format!("specify-core-diff-pmi-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("specify-pmi-diff-pmi-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let cli = || Command::new(env!("CARGO_BIN_EXE_specify-core"));
+    let cli = || Command::new(env!("CARGO_BIN_EXE_specify-pmi"));
     let fixture = "tests/fixtures/revisions/hole_removed";
     // Each revision written with Specify's PMI: the Ø8 hole (face 8, face 7 on the new part)
     // general before, fit:H8 after.
@@ -423,29 +293,17 @@ fn specify_pmi_in_the_files_is_read_and_compared() {
             &dir.join(format!("{which}.step")),
             |t| t,
         );
-        let (analysis, given) = (
-            dir.join(format!("{which}.json")),
-            dir.join(format!("{which}.answers.json")),
-        );
-        std::fs::write(&given, answers.to_string()).unwrap();
-        assert!(
-            cli()
-                .arg("analyse")
-                .arg(&step)
-                .arg("-o")
-                .arg(&analysis)
-                .status()
-                .unwrap()
-                .success()
-        );
+        let analysis = specify_pmi::api::analyse_file(&step, None).unwrap();
+        let edits = common::approve_edits(&analysis, answers.as_object().unwrap());
+        let given = dir.join(format!("{which}-edits.json"));
+        std::fs::write(&given, edits.to_string()).unwrap();
         let out = dir.join(format!("{which}.pmi.step"));
         assert!(
             cli()
                 .arg("write")
-                .args([&step, &analysis, &given])
+                .args([&step, &given])
                 .arg("-o")
                 .arg(&out)
-                .arg("--accept-defaults")
                 .status()
                 .unwrap()
                 .success()
@@ -462,52 +320,43 @@ fn specify_pmi_in_the_files_is_read_and_compared() {
         None,
     )
     .unwrap();
-    // A new file without PMI: the old file's answers carry, to be written.
-    let r = diff(&old, &bare, &Map::new()).unwrap();
-    assert_eq!(r.pmi.answers_from, "stored");
-    assert!(!r.pmi.new_stored);
-    assert_eq!(r.answers["hole.function:holes:7"], "general");
-    let md = r.markdown("Plate", None);
+    // A new file without PMI states no requirement: every one of the old file's is removed.
+    let r = diff(&old, &bare).unwrap();
+    assert!(!r.pmi.items.is_empty());
     assert!(
-        md.contains("The comparison uses the requirements stored in the old file's Specify PMI."),
-        "{md}"
+        r.pmi.items.iter().all(|i| i.class == "removed"),
+        "{:?}",
+        r.pmi.items
     );
-    assert!(md.contains("The new file has no Specify PMI yet"), "{md}");
-    // A new file with its own: the difference from the answers carried.
+    // A new file with its own: the Ø8 hole's size changes, and nothing is read but the PMI.
     let new = written(
         "new",
         json!({ "part.material": "6061-T6", "hole.function:holes:7": "fit:H8" }),
     );
-    let r = diff(&old, &new, &Map::new()).unwrap();
-    assert!(r.pmi.new_stored);
+    let r = diff(&old, &new).unwrap();
+    // The two files are numbered independently, so pairs are found by faces and kind.
     let changed: Vec<_> = r
         .pmi
-        .stored
+        .items
         .iter()
-        .filter(|c| c.id == "hole.function:holes:7")
+        .filter(|c| c.class == "changed" && c.kind == "dimension" && c.on.contains("Ø8"))
+        .filter(|c| c.old.as_deref() == Some("⌀8"))
         .collect();
-    assert_eq!(changed.len(), 1, "{:?}", r.pmi.stored);
-    assert_eq!(changed[0].class, "changed");
-    assert_eq!(
-        (changed[0].old.as_deref(), changed[0].new.as_deref()),
-        (Some("general"), Some("fit:H8"))
-    );
-    // Answers given win over the old file's.
-    let given = answers(json!({ "part.material": "7075-T6" }));
-    assert_eq!(diff(&old, &bare, &given).unwrap().pmi.answers_from, "given");
+    assert_eq!(changed.len(), 1, "{:?}", r.pmi.items);
+    assert_eq!(changed[0].new.as_deref(), Some("⌀8 H8"), "{changed:?}");
 }
 
 #[test]
 fn a_real_part_s_report_names_what_a_person_changed() {
     // build123d's cast bearing unit: the flange 11 → 13 thick, the bolt holes Ø10 → Ø9.
-    let r = revised(
-        "bearing_flange",
-        json!({
-            "part.material": "EN AC-42100",
-            "hole.function:hole_patterns.set:31.32": "clearance:M8",
-            "datum.A": [17]
-        }),
-    );
+    // Each revision written with its requirements and every default.
+    let (old, new) = pair("bearing_flange");
+    let given = json!({
+        "part.material": "EN AC-42100",
+        "hole.function:hole_patterns.set:31.32": "clearance:M8",
+        "datum.A": [17]
+    });
+    let r = diff(&written(&old, given.clone()), &written(&new, given)).unwrap();
     // The holes first; the rounds and drafted surfaces that follow them counted after.
     assert!(
         r.summary
@@ -536,12 +385,18 @@ fn a_real_part_s_report_names_what_a_person_changed() {
     assert_eq!(rounds.len(), 1, "{md}");
     assert!(rounds[0].ends_with(": moved Z +2"), "{md}");
     assert!(!md.contains("support."), "{md}");
-    // The answer on the pair of holes is carried and listed to check, without the holes'
-    // middles moving as they deepen.
-    let check: Vec<&str> = r.check.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(check, ["hole.function:hole_patterns.set:31.32"]);
+    // The new file's requirements on the pair of holes are listed to check, without the
+    // holes' middles moving as they deepen.
+    let on_features: Vec<_> = r.check.iter().filter(|c| c.face.is_none()).collect();
+    assert_eq!(on_features.len(), 1, "{:?}", r.check);
+    // Datum A's face grew with the flange (#408: a datum face's boundary changed is always
+    // checked), so A and what is measured from or cites it are listed too.
     assert!(
-        md.contains("- pattern of 2 × Ø9 × 13 through holes depth 11 → 13; diameter 10 → 9, so its ⌀9 H11 requirement may no longer fit.\n"),
+        md.contains("face 17 (datum A) extended, area 3160.95 → 3190.8 mm², so #1 A (on it)"),
+        "{md}"
+    );
+    assert!(
+        md.contains("- pattern of 2 × Ø9 × 13 through holes: depth 11 → 13; diameter 10 → 9, so its 2× ⌀9 H11 requirement may no longer fit.\n"),
         "{md}"
     );
 }
@@ -550,7 +405,7 @@ fn a_real_part_s_report_names_what_a_person_changed() {
 /// 100 × 80 × 10 plate with 4 × Ø6 holes, a pocket, two chamfers and a boss, changed in ways a
 /// report must still put plainly.
 fn complex(case: &str) -> String {
-    revised(case, json!({})).markdown("Plate", None)
+    revised(case).markdown("Plate", None)
 }
 
 #[test]
@@ -567,7 +422,8 @@ fn a_pattern_laid_out_again_is_one_pattern_become_another() {
     for not in ["can't be paired", "are now", "moved X"] {
         assert!(!md.contains(not), "{not}: {md}");
     }
-    assert!(md.contains("⚠️ 1 hole pattern changed."), "{md}");
+    // No PMI in either file: nothing to check, so nothing to decide (ADR P11: no questions).
+    assert!(md.contains("✅ 1 hole pattern changed."), "{md}");
 }
 
 #[test]
@@ -594,7 +450,7 @@ fn many_changes_at_once_each_read_once() {
 fn what_a_feature_borders_is_not_a_change_to_it() {
     // Filleting the corners: the chamfers they meet are the same chamfers. (build123d carries a
     // chamfer round a tangent fillet, so six chamfer faces are new.)
-    let r = revised("complex_fillet_all", json!({}));
+    let r = revised("complex_fillet_all");
     let md = r.markdown("Plate", None);
     assert!(md.contains("- 4× R5 fillets added"), "{md}");
     // The six faces continue the two old chamfers; they are not six added features.
@@ -650,11 +506,8 @@ fn a_whole_part_moved_is_said_and_its_changes_found_where_it_is() {
         "{md}"
     );
     assert!(md.contains(": diameter 6 → 7"), "{md}");
-    assert_eq!(
-        md.matches("\n- ").count(),
-        2,
-        "the holes, and the question they ask: {md}"
-    );
+    // The holes alone: diff asks no questions (ADR P11).
+    assert_eq!(md.matches("\n- ").count(), 1, "the holes: {md}");
 }
 
 #[test]
@@ -672,17 +525,17 @@ fn an_end_chamfer_is_one_change_despite_trimmed_recognition_records() {
     let now = qc::recognise(&new.part);
     let before = serde_json::to_value(&was).unwrap();
     let after = serde_json::to_value(&now).unwrap();
-    assert_eq!(before["bosses"][0]["height"], 37.6);
+    common::assert_near(&before["bosses"][0]["height"], 37.6);
     // quiddity-rust#134 includes the end chamfer and retains the trimmed plate.
-    assert_eq!(after["bosses"][0]["height"], 37.6);
-    assert_eq!(before["flats"][1]["at"], json!([35.6, 0., -3.4]));
-    assert_eq!(after["flats"][1]["at"], json!([35.052, 0., -3.4]));
+    common::assert_near(&after["bosses"][0]["height"], 37.6);
+    common::assert_near(&before["flats"][1]["at"], [35.6, 0., -3.4]);
+    common::assert_near(&after["flats"][1]["at"], [35.052, 0., -3.4]);
     assert_eq!(before["plates"].as_array().unwrap().len(), 1);
     assert_eq!(after["plates"].as_array().unwrap().len(), 1);
-    assert_eq!(after["chamfers"][0]["leg1"], 1.5);
-    assert_eq!(after["chamfers"][0]["leg2"], 1.5);
-    assert_eq!(after["chamfers"][0]["angle"], 45.);
-    let r = diff(&old, &new, &Map::new()).unwrap();
+    common::assert_near(&after["chamfers"][0]["leg1"], 1.5);
+    common::assert_near(&after["chamfers"][0]["leg2"], 1.5);
+    common::assert_near(&after["chamfers"][0]["angle"], 45.);
+    let r = diff(&old, &new).unwrap();
     let corr = r.correspondence.as_ref().unwrap();
     assert!(
         corr.features
@@ -713,7 +566,7 @@ fn shaft_control(which: &str) -> Revised {
         None,
     )
     .unwrap();
-    diff(&old, &new, &Map::new()).unwrap()
+    diff(&old, &new).unwrap()
 }
 
 #[test]
@@ -730,11 +583,45 @@ fn a_real_boss_shortening_alongside_a_chamfer_still_reports() {
     assert!(r.markdown("Shaft", None).contains("height 37.6 → 35.6"));
     // The existing diameter-resize fixture is still a reported size change too.
     assert!(
-        revised("boss_resized", json!({}))
+        revised("boss_resized")
             .features
             .iter()
             .any(|f| f.family == "bosses" && f.changes.contains_key("sizes.diameter"))
     );
+}
+
+/// The shaft made 2 mm shorter at its far end: the cutter end (its Ø1.6 hole at x 1.5, the
+/// channel, the section recess) stays where it lies in both files. Read in the file's own
+/// placement, as 0.4.0 read it, nothing at the cutter end moved and the part as a whole did not.
+/// quiddity 0.7.1-rc.1 aligned by the far end's surviving faces instead (the whole part "moved
+/// X −2", the cutter end "moved X +2"); quiddity#514, fixed in rc.2, keeps the file's placement
+/// when it explains the change about as well as the best motion.
+#[test]
+fn a_shaft_shortened_at_its_far_end_is_read_in_its_files_placement() {
+    let r = shaft_control("shorter");
+    assert_eq!(r.motion(), None, "the part as a whole did not move");
+    for f in &r.features {
+        let cutter_end = matches!(f.family.as_str(), "channels" | "section_recesses")
+            || f.old.as_deref() == Some("holes/0");
+        assert!(
+            !(cutter_end && f.changes.contains_key("position")),
+            "the cutter end did not move: {f:?}"
+        );
+    }
+}
+
+#[test]
+fn a_top_filleted_boss_shortened_reports_its_real_height_change() {
+    // #181: both bosses include their R3 top fillet and cap, so 13 → 8, not 13 → 5.
+    let r = revised("boss_shortened");
+    let boss = r
+        .features
+        .iter()
+        .find(|f| f.family == "bosses")
+        .unwrap_or_else(|| panic!("{:?}", r.features));
+    assert!(boss.changes.contains_key("sizes.height"), "{boss:?}");
+    let md = r.markdown("Boss", None);
+    assert!(md.contains("height 13 → 8"), "{md}");
 }
 
 #[test]
@@ -749,7 +636,7 @@ fn real_flat_moves_alongside_a_chamfer_still_report() {
         r.features
     );
     // Move a finite flat WITHIN the same supporting plane. Plane equality alone is insufficient.
-    let r = revised("flat_translated", json!({}));
+    let r = revised("flat_translated");
     assert!(
         r.features
             .iter()
@@ -762,7 +649,7 @@ fn real_flat_moves_alongside_a_chamfer_still_report() {
 
 #[test]
 fn a_real_plate_removal_alongside_a_chamfer_still_reports() {
-    let r = revised("plate_removed", json!({}));
+    let r = revised("plate_removed");
     assert!(
         r.features
             .iter()
@@ -780,11 +667,869 @@ fn chamfer_trimming_is_compared_after_the_whole_part_moves() {
         .part
         .transformed(&[[0., -1., 0., 10.], [1., 0., 0., -8.], [0., 0., 1., 3.]])
         .unwrap();
-    let r = diff(&old, &new, &Map::new()).unwrap();
+    let r = diff(&old, &new).unwrap();
     assert!(r.motion().is_some());
     assert_eq!(r.features.len(), 1, "{:?}", r.features);
     assert_eq!(
         r.change_lines()[0].0,
         "1.5 × 45° chamfer added: on the end of the Ø8 boss"
     );
+}
+
+#[test]
+fn a_part_is_recognised_once_however_often_it_is_analysed_or_diffed() {
+    // #180: an editing loop analyses the baseline and diffs it against several candidates.
+    let (old, new) = pair("hole_moved");
+    assert!(
+        old.recognition.get().is_none(),
+        "nothing is recognised on load"
+    );
+    let first = specify_pmi::api::analyse(&old).unwrap();
+    let made = std::ptr::from_ref(old.recognition.get().expect("analyse recognised the part"));
+    let r1 = diff(&old, &new).unwrap();
+    let r2 = diff(&old, &new).unwrap();
+    assert_eq!(
+        std::ptr::from_ref(old.recognition()),
+        made,
+        "the recognition made by analyse is the one every diff reads"
+    );
+    assert!(new.recognition.get().is_some());
+    // Caching changes no output.
+    assert_eq!(specify_pmi::api::analyse(&old).unwrap(), first);
+    assert_eq!(
+        serde_json::to_value(&r1).unwrap(),
+        serde_json::to_value(&r2).unwrap()
+    );
+}
+
+#[test]
+fn a_face_pushed_5_mm_that_no_feature_holds_is_a_face_change_with_its_offset() {
+    // `block_face_pushed`: a 60 × 40 × 20 block whose top face is pushed to 25 high (see the
+    // fixtures' README); no hole, fillet or other feature is touched.
+    let r = revised("block_face_pushed");
+    assert!(r.features.is_empty(), "{:?}", r.features);
+    let pushed: Vec<_> = r
+        .other_faces
+        .iter()
+        .filter(|f| f.offset.is_some_and(|d| d.abs() > 1e-6))
+        .collect();
+    assert_eq!(pushed.len(), 1, "{:#?}", r.other_faces);
+    let top = pushed[0];
+    common::assert_near(
+        (top.class.as_str(), top.kind.as_str(), top.normal),
+        // quiddity 0.7.1 (#427) reports the pushed face as adapted, with its offset.
+        ("adapted", "plane", Some([0.0, 0.0, 1.0])),
+    );
+    common::assert_near_msg(top.offset, Some(5.0), format!("outward along +Z: {top:?}"));
+    // The four sides grow 20 → 25 high, in the same plane: the surface is unchanged, so
+    // quiddity reports no offset (an offset within its tolerance is absent, not 0).
+    let sides: Vec<_> = r
+        .other_faces
+        .iter()
+        .filter(|f| f.area.is_some() && f.offset.is_none())
+        .collect();
+    assert_eq!(sides.len(), 4, "{:#?}", r.other_faces);
+    assert!(sides.iter().all(|f| f.class == "adapted"));
+    // The bottom, still on z = 0, is the one unchanged face.
+    assert_eq!(r.unchanged_faces, 1);
+    assert_eq!(r.other_faces.len() + r.unchanged_faces + r.context_faces, 6);
+    // The picture shows it: the pushed face is changed, its old place a ghost.
+    assert_eq!(r.faces.get(&5), Some(&"changed"));
+    assert!(r.gone.contains(&5));
+    // The pushed face is listed first, then the faces only trimmed by it.
+    common::assert_near(r.other_faces[0].offset, Some(5.0));
+    let md = r.markdown("Block", None);
+    assert!(
+        md.contains("**Other faces** (no feature above explains them; 1 face unchanged)"),
+        "{md}"
+    );
+    assert!(
+        md.contains("- face 5 → 5 (plane, normal (0, 0, 1)): moved 5 mm outward"),
+        "{md}"
+    );
+    let json = serde_json::to_value(&r).unwrap();
+    assert_eq!(json["unchanged_faces"], 1);
+    common::assert_near(&json["other_faces"][0]["offset"], 5.0);
+}
+
+#[test]
+fn a_side_pushed_on_a_part_the_holes_anchor_is_found_after_the_alignment() {
+    // `plate_side_pushed`: four holes anchor the match (an alignment is found, so the faces are
+    // `adapted`, not `moved`); the +X side face is pushed 5 mm.
+    let (old, new) = pair("plate_side_pushed");
+    let r = diff(&old, &new).unwrap();
+    assert!(r.correspondence.as_ref().unwrap().alignment.found);
+    assert!(r.features.is_empty(), "{:?}", r.features);
+    assert!(r.other_faces.iter().all(|f| f.class == "adapted"));
+    let side = &r.other_faces[0];
+    common::assert_near(
+        (side.kind.as_str(), side.normal, side.offset),
+        ("plane", Some([1.0, 0.0, 0.0]), Some(5.0)),
+    );
+    // The other four planes only trimmed (top, bottom, front, back: 60 → 65 long); the holes and
+    // the −X side are unchanged.
+    assert_eq!(r.other_faces.len(), 5, "{:#?}", r.other_faces);
+    assert!(r.other_faces[1..].iter().all(|f| f.offset.is_none()));
+    assert_eq!(r.unchanged_faces, 5);
+    assert_eq!(r.context_faces, 0);
+    assert_eq!(r.faces.get(&5), Some(&"changed"));
+    // Pushed the other way, the sign flips: the side moves inward.
+    let back = diff(&new, &old).unwrap();
+    common::assert_near(back.other_faces[0].offset, Some(-5.0));
+    assert!(back.markdown("Back", None).contains("moved 5 mm inward"));
+}
+
+#[test]
+fn the_picture_of_a_bare_face_change_colours_it() {
+    let (old, new) = pair("block_face_pushed");
+    let r = diff(&old, &new).unwrap();
+    let png = picture(&old, &new, &r, 300);
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    // A zero or an enormous width is clamped, not a crash.
+    assert_eq!(&picture(&old, &new, &r, 0)[..4], b"\x89PNG");
+}
+
+#[test]
+fn faces_a_feature_explains_are_not_listed_again() {
+    for case in ["hole_moved", "hole_removed", "hole_added", "boss_resized"] {
+        let r = revised(case);
+        assert!(!r.features.is_empty(), "{case}");
+        // Everything these edits change is a feature's or its context: nothing is left over.
+        assert!(r.other_faces.is_empty(), "{case}: {:?}", r.other_faces);
+        assert!(r.context_faces > 0, "{case}");
+        assert!(
+            r.unchanged_faces + r.context_faces <= r.measures.new.faces,
+            "{case}"
+        );
+        for face in &r.other_faces {
+            for f in &r.features {
+                assert!(
+                    face.old.is_none_or(|o| !f.old_faces.contains(&o)),
+                    "{case}: old face {face:?} is held by {}",
+                    f.what
+                );
+                assert!(
+                    face.new.is_none_or(|n| !f.new_faces.contains(&n)),
+                    "{case}: new face {face:?} is held by {}",
+                    f.what
+                );
+            }
+        }
+    }
+}
+
+/// A fixture's own answer file (`tests/fixtures/revisions/{case}.answers.json`).
+fn answer_file(case: &str) -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("tests/fixtures/revisions/{case}.answers.json"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn a_symmetric_tie_is_matched_in_the_file_s_frame_and_said() {
+    // A plate symmetric about its centre: Ø6 holes at (30, 30), datum B and H7, and (70, 30),
+    // which moves to (75, 30). Turned 180° about Z, v1 fits v2 as well; the file frame wins.
+    let r = revised("symmetric_tie");
+    assert_eq!(r.verdict, "ok", "{}", r.summary);
+    let tie = r.frame_tie.as_ref().expect("the tie is reported");
+    assert_eq!(tie.motion, None);
+    assert_eq!(tie.alternative.as_deref(), Some("a 180° turn about Z"));
+    let md = r.markdown("Plate", None);
+    assert!(
+        md.contains("Matched in the file's frame; a 180° turn about Z fits equally."),
+        "{md}"
+    );
+    let json = serde_json::to_value(&r).unwrap();
+    assert_eq!(json["frame_tie"]["alternative"], "a 180° turn about Z");
+    // The hole at (30, 30) is face 6 of the new part, as of the old.
+    let (_, new) = pair("symmetric_tie");
+    let analysis = specify_pmi::api::analyse(&new).unwrap();
+    let hole = analysis["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "holes:6")
+        .unwrap();
+    common::assert_near(&hole["record"]["location"], [30.0, 30.0, 10.0]);
+}
+
+#[test]
+fn a_part_without_symmetry_has_no_tie() {
+    let r = revised("hole_moved");
+    assert!(r.frame_tie.is_none(), "{:?}", r.frame_tie);
+    assert!(serde_json::to_value(&r).unwrap().get("frame_tie").is_none());
+    assert!(!r.markdown("Plate", None).contains("file's frame"));
+}
+
+#[test]
+fn a_removed_hole_s_requirements_are_not_paired_with_the_hole_taking_its_faces() {
+    // The Ø8 hole (face 7) is removed; the Ø5 pair's faces 8, 9 become 7, 8. The removed
+    // hole's location 80 reused a face-numbered id the Ø5 hole now has.
+    // Each revision written with its requirements: the new file's are the old file's on the
+    // holes that remain, the Ø5 pair now on faces 7, 8.
+    let (old, new) = pair("pair_after_removal");
+    let given = answer_file("pair_after_removal");
+    let mut kept = given.as_object().unwrap().clone();
+    kept.retain(|id, _| !id.ends_with(":holes:7") && !id.contains("set:8.9"));
+    kept.insert(
+        "hole.function:hole_patterns.set:7.8".into(),
+        given["hole.function:hole_patterns.set:8.9"].clone(),
+    );
+    kept.insert(
+        "hole.position:hole_patterns.set:7.8".into(),
+        given["hole.position:hole_patterns.set:8.9"].clone(),
+    );
+    let r = diff(
+        &annotated(&old, given.clone()),
+        &annotated(&new, Value::Object(kept)),
+    )
+    .unwrap();
+    let items = &r.pmi.items;
+    let removed: Vec<_> = items.iter().filter(|i| i.class == "removed").collect();
+    let mut gone: Vec<_> = removed.iter().map(|i| i.old.as_deref().unwrap()).collect();
+    gone.sort_unstable();
+    // The 15 that located both the Ø6 and the Ø8 hole now locates the Ø6 alone: its support
+    // changed, so it is one removed and another added.
+    assert_eq!(gone, ["15", "80", "⌀8 H11", "⌖ ⌀0.5Ⓜ A B C"], "{items:?}");
+    assert!(
+        removed
+            .iter()
+            .all(|i| i.on.contains("Ø8") || i.old.as_deref() == Some("15")),
+        "{items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|i| i.class == "added" && i.new.as_deref() == Some("15") && i.on.contains("Ø6")),
+        "{items:?}"
+    );
+    // Nothing changes on the Ø5 holes, and no value changes anywhere.
+    assert!(!items.iter().any(|i| i.on.contains("Ø5")), "{items:?}");
+    assert!(!items.iter().any(|i| i.class == "changed"), "{items:?}");
+    // Fresh numbers retire nothing: the new file gives #15-#17 to other items, so the Ø8
+    // hole's items are removed with their old numbers, not retired.
+    assert_eq!(removed.len(), 4, "{items:?}");
+    assert!(
+        removed
+            .iter()
+            .all(|i| i.number.is_some() && i.reason.is_none()),
+        "{items:?}"
+    );
+    let md = r.markdown("Plate", None);
+    assert!(!md.contains("80 → 30") && !md.contains(" retired:"), "{md}");
+}
+
+#[test]
+fn a_cut_or_a_resize_is_not_a_move() {
+    // The four mounting holes Ø3 → Ø3.4 and a Ø8 entry cut into the +X wall. The body, its
+    // section recess and the holes' pattern keep their faces where they were.
+    let (old, new) = pair("enclosure_pmi");
+    let r = diff(&old, &new).unwrap();
+    let families: Vec<&str> = r.features.iter().map(|f| f.family.as_str()).collect();
+    for family in ["thin_wall_bodies", "section_recesses", "hole_patterns"] {
+        assert!(!families.contains(&family), "{family}: {:?}", r.features);
+    }
+    assert!(
+        r.features
+            .iter()
+            .all(|f| !f.changes.contains_key("position")),
+        "{:?}",
+        r.features
+    );
+    assert_eq!(
+        r.features.iter().filter(|f| f.class == "new").count(),
+        1,
+        "{:?}",
+        r.features
+    );
+    assert!(
+        !r.summary.contains("moved") && !r.summary.contains("bodie"),
+        "{}",
+        r.summary
+    );
+    // The pattern's two requirements to check read as one line, naming the position frame
+    // as the PMI list does, not its planned locations.
+    assert_eq!(r.check.len(), 2);
+    assert_eq!(
+        r.summary.matches("pattern of 4").count(),
+        1,
+        "{}",
+        r.summary
+    );
+    assert!(
+        r.summary.contains("⌖ ⌀0.2Ⓜ A B C requirements"),
+        "{}",
+        r.summary
+    );
+    assert!(!r.summary.contains("70; 50"), "{}", r.summary);
+    assert!(
+        r.summary.contains("blind holes: diameter 3 → 3.4, so its"),
+        "{}",
+        r.summary
+    );
+    assert!(
+        r.summary
+            .contains("2 characteristic numbers changed (requirements unchanged)"),
+        "{}",
+        r.summary
+    );
+    // The new file numbers its flatness and finish afresh: listed after the changes as
+    // unchanged, and not counted as changes.
+    let renumbered: Vec<_> = r
+        .pmi
+        .items
+        .iter()
+        .filter(|i| i.class == "renumbered")
+        .collect();
+    assert_eq!(renumbered.len(), 2, "{:?}", r.pmi.items);
+    assert!(renumbered.iter().all(|i| i.old == i.new));
+    let changes = r.pmi.items.len() - renumbered.len();
+    assert!(
+        r.summary.contains(&format!("{changes} changes to the PMI")),
+        "{}",
+        r.summary
+    );
+    let md = r.markdown("Enclosure", None);
+    assert!(
+        md.contains(": unchanged; characteristic number #22 → #25"),
+        "{md}"
+    );
+}
+
+#[test]
+fn a_new_feature_with_nothing_stated_is_listed_as_information() {
+    // The old revision written with its requirements, the new one with none: the added Ø7 hole
+    // has nothing stated, so it is listed, for information only. The verdict is the removed
+    // requirements' (#408), as without the list.
+    let (old, new) = pair("hole_added");
+    let old = annotated(&old, json!({ "part.material": "6061-T6" }));
+    let r = diff(&old, &new).unwrap();
+    let added: Vec<_> = r.features.iter().filter(|f| f.class == "new").collect();
+    assert_eq!(added.len(), 1, "{:?}", r.features);
+    assert_eq!(r.new_unstated.len(), 1, "{:?}", r.new_unstated);
+    let entry = &r.new_unstated[0];
+    assert_eq!(Some(&entry.feature), added[0].new.as_ref());
+    assert_eq!(entry.what, added[0].what);
+    assert!(
+        entry.what.starts_with("Ø7 ") && entry.what.contains("hole"),
+        "{entry:?}"
+    );
+    assert!(r.pmi.items.iter().all(|i| i.class == "removed"));
+    assert_eq!(r.verdict, "decide", "{}", r.summary);
+    assert!(r.check.is_empty(), "{:?}", r.check);
+    assert!(!r.summary.contains("nothing stated"), "{}", r.summary);
+    let json = serde_json::to_value(&r).unwrap();
+    assert_eq!(json["new_unstated"][0]["feature"], json!(entry.feature));
+    assert_eq!(json["new_unstated"][0]["what"], json!(entry.what));
+    let md = r.markdown("Plate", None);
+    assert!(
+        md.contains(&format!(
+            "New in this revision with nothing stated: {}.",
+            entry.what
+        )),
+        "{md}"
+    );
+
+    // A saved decision on the same new hole keeps it out of the gap list, without adding PMI.
+    let id = format!("hole.position:{}", entry.feature);
+    let decided = common::apply_edits(&new, json!({"none": [&id]}));
+    let decided = specify_pmi::part::load_bytes("decided.step", decided.bytes).unwrap();
+    let analysis = specify_pmi::api::analyse(&decided).unwrap();
+    assert!(
+        analysis["table"]["decided_none"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(id)),
+        "{}",
+        analysis["resume"]
+    );
+    let decided = diff(&old, &decided).unwrap();
+    assert!(
+        decided.new_unstated.is_empty(),
+        "the new hole was decided none: {:?}",
+        decided.new_unstated
+    );
+    assert_eq!(decided.verdict, r.verdict);
+    assert!(decided.check.is_empty());
+}
+
+#[test]
+fn a_new_feature_the_new_file_states_something_on_is_not_listed() {
+    // The enclosure's new Ø8 entry hole has ⌀8 and its two locations in the new file's PMI
+    // (added items #22-#24), so it is not listed; the verdict and the requirements to check are
+    // the resized holes', as without the list.
+    let (old, new) = pair("enclosure_pmi");
+    let r = diff(&old, &new).unwrap();
+    let added: Vec<_> = r.features.iter().filter(|f| f.class == "new").collect();
+    assert_eq!(added.len(), 1, "{:?}", r.features);
+    assert!(added[0].what.starts_with("Ø8 "), "{:?}", added[0]);
+    assert!(
+        r.pmi
+            .items
+            .iter()
+            .any(|i| i.class == "added" && i.new.as_deref() == Some("⌀8")),
+        "{:?}",
+        r.pmi.items
+    );
+    assert!(r.new_unstated.is_empty(), "{:?}", r.new_unstated);
+    assert_eq!(r.verdict, "decide", "{}", r.summary);
+    assert_eq!(r.check.len(), 2, "{:?}", r.check);
+    let json = serde_json::to_value(&r).unwrap();
+    assert!(json.get("new_unstated").is_none(), "{json}");
+    assert!(!r.markdown("Enclosure", None).contains("nothing stated"));
+}
+
+#[test]
+fn small_and_unaligned_moves_are_reported() {
+    // A 0.1 mm hole move is a move; a pocket or slot moved where no alignment is found is
+    // compared in the parts' own frames (tests/fixtures/revisions/small_moves.py).
+    for (case, family, words) in [
+        ("hole_nudged", "holes", "moved X +0.1"),
+        ("pocket_moved", "pockets", "moved X +3"),
+        ("slot_slid", "slots", "moved X +4"),
+    ] {
+        let r = revised(case);
+        assert!(
+            r.features.iter().any(|f| f.family == family
+                && f.class == "adapted"
+                && f.changes.contains_key("position")),
+            "{case}: {:?}",
+            r.features
+        );
+        assert!(
+            !r.summary.starts_with("No feature changed"),
+            "{case}: {}",
+            r.summary
+        );
+        let md = r.markdown(case, None);
+        assert!(md.contains(words), "{case}: {md}");
+    }
+}
+
+#[test]
+fn a_hole_cut_in_a_pocket_floor_does_not_move_the_pocket() {
+    // A Ø0.5 hole through the floor of an unmoved pocket (small_moves.py): the floor loses well
+    // under 0.1% of its area and its centroid shifts, but no face of the pocket moved.
+    let r = revised("pocket_pin");
+    assert!(
+        r.features
+            .iter()
+            .all(|f| !f.changes.contains_key("position")),
+        "{:?}",
+        r.features
+    );
+    assert!(
+        r.features
+            .iter()
+            .any(|f| f.class == "new" && f.family == "holes"),
+        "{:?}",
+        r.features
+    );
+    assert!(
+        r.change_lines()
+            .iter()
+            .all(|(line, _)| !line.contains(": moved") && !line.contains("; moved")),
+        "{:?}",
+        r.change_lines()
+    );
+    assert!(!r.summary.contains(" moved"), "{}", r.summary);
+}
+
+/// *part* written with *given* only (no defaults taken).
+fn written(part: &LoadedPart, given: Value) -> LoadedPart {
+    let analysis = specify_pmi::api::analyse(part).unwrap();
+    let given = given.as_object().unwrap().clone();
+    let intent = specify_pmi::api::preview(&analysis, &given).unwrap();
+    let bytes = specify_pmi::writer::write_bytes(part, &intent, Some(&given))
+        .unwrap()
+        .0;
+    specify_pmi::part::load_bytes("written.step", bytes).unwrap()
+}
+
+/// The PMI items of a report that are more than a renumbering.
+fn edits(r: &Revised) -> Vec<&specify_pmi::revision::PmiItemChange> {
+    r.pmi
+        .items
+        .iter()
+        .filter(|c| c.class != "renumbered")
+        .collect()
+}
+
+#[test]
+fn removing_a_hole_removes_its_requirements_and_the_holes_after_it_keep_theirs() {
+    // Old holes on faces 6 (Ø5), 7 (Ø7, removed), 8 (Ø8) and 9 (Ø6); the new part's faces
+    // after 7 renumber. Each file states its own requirements; the new one adds a flatness.
+    let (old, new) = pair("hole_removed");
+    let old = written(
+        &old,
+        json!({
+            "part.material": "6061-T6",
+            "hole.function:holes:6": "tapped:M6",
+            "hole.function:holes:7": "fit:H7",
+            "hole.function:holes:8": "fit:H8",
+            "hole.function:holes:9": "fit:H9",
+            "datum.A": [4],
+        }),
+    );
+    let new = written(
+        &new,
+        json!({
+            "part.material": "6061-T6",
+            "hole.function:holes:6": "tapped:M6",
+            "hole.function:holes:7": "fit:H8",
+            "hole.function:holes:8": "fit:H9",
+            "datum.A": [4],
+            "datum.A.flatness": "0.02",
+        }),
+    );
+    let r = diff(&old, &new).unwrap();
+    let edits = edits(&r);
+    // The removed Ø7 hole's requirements go, and only they.
+    let removed: Vec<_> = edits.iter().filter(|c| c.class == "removed").collect();
+    assert!(!removed.is_empty(), "{edits:?}");
+    assert!(removed.iter().all(|c| c.on.contains("Ø7")), "{edits:?}");
+    // The holes after it keep their requirements on the hole of the same size: nothing on
+    // them is changed, added or removed.
+    for size in ["Ø5", "Ø8", "Ø6"] {
+        assert!(
+            !edits.iter().any(|c| c.on.contains(size)),
+            "{size}: {edits:?}"
+        );
+    }
+    // The flatness the new file adds is added.
+    let added: Vec<_> = edits.iter().filter(|c| c.class == "added").collect();
+    assert_eq!(added.len(), 1, "{edits:?}");
+    assert_eq!(added[0].new.as_deref(), Some("⏥ 0.02"));
+    assert!(
+        r.features
+            .iter()
+            .any(|f| f.class == "orphaned" && f.old.as_deref() == Some("holes:7"))
+    );
+}
+
+#[test]
+fn an_added_hole_s_requirements_are_added_on_it() {
+    let (old, new) = pair("hole_added");
+    let given = json!({ "part.material": "6061-T6" });
+    let r = diff(&annotated(&old, given.clone()), &annotated(&new, given)).unwrap();
+    assert!(
+        r.features
+            .iter()
+            .any(|f| f.class == "new" && f.family == "holes" && f.what.contains("Ø7"))
+    );
+    let edits = edits(&r);
+    assert!(!edits.is_empty());
+    // Every requirement the new file states on the new hole is added; nothing else changes.
+    assert!(
+        edits
+            .iter()
+            .all(|c| c.class == "added" && c.on.contains("Ø7")),
+        "{edits:?}"
+    );
+    assert!(
+        edits.iter().any(|c| c.new.as_deref() == Some("⌀7 H11")),
+        "{edits:?}"
+    );
+}
+
+#[test]
+fn a_thickened_plates_symmetric_holes_are_paired_by_alignment_not_a_guess() {
+    // The plate 10 → 12 thick; its pattern holes are symmetric repeats. quiddity 0.7.1 (#427)
+    // aligns the revision from what survived (the holes' axis lines, the pattern's axis), so
+    // each hole pairs with itself rather than being ambiguous. Each file states its own
+    // requirements.
+    let (old, new) = pair("plate_thickened");
+    let given = json!({ "part.material": "6061-T6" });
+    let r = diff(&annotated(&old, given.clone()), &annotated(&new, given)).unwrap();
+    assert_eq!(r.features.len(), 9, "{:?}", r.features);
+    assert!(
+        r.features.iter().all(|f| f.class == "adapted"
+            && f.family == "holes"
+            && f.old == f.new
+            && f.changes.contains_key("sizes.depth")),
+        "{:?}",
+        r.features
+    );
+    let edits = edits(&r);
+    // The only requirement changed is the thickness; nothing is removed and added.
+    assert_eq!(edits.len(), 1, "{edits:?}");
+    assert_eq!(
+        (
+            edits[0].class.as_str(),
+            edits[0].old.as_deref(),
+            edits[0].new.as_deref()
+        ),
+        ("changed", Some("10"), Some("12"))
+    );
+}
+
+// For #125: a requirement follows its faces when another feature takes lower face numbers.
+// The new Ø7 hole takes face 7, so the old Ø8 hole (7) becomes 8, the Ø6 hole (8) 9, the boss
+// (9) 10 and its top (10) 11.
+#[test]
+fn an_added_requirement_follows_its_faces_when_a_feature_takes_lower_ids() {
+    let (old, new) = pair("hole_added");
+    let extras = |hole: usize, boss: usize, top: usize| {
+        json!({
+            "part.material": "6061-T6",
+            "extra.hole.size": {"faces": [hole], "kind": "size", "value": "±0.1"},
+            "extra.hole.place": {"faces": [hole], "reference": [0], "kind": "distance", "value": "±0.1"},
+            "extra.boss.size": {"faces": [boss], "kind": "size", "value": "±0.2"},
+            "extra.boss.height": {"faces": [top], "reference": [2], "kind": "distance", "value": "±0.1"},
+        })
+    };
+    let old = written(&old, extras(7, 9, 10));
+    // The same requirements on the same features, at their new face numbers: unchanged.
+    let r = diff(&old, &written(&new, extras(8, 10, 11))).unwrap();
+    assert!(edits(&r).is_empty(), "{:?}", edits(&r));
+    // Kept at the old numbers, they would name other features: never an unchanged report.
+    let hole_only = |hole: usize| json!({"part.material": "6061-T6", "extra.hole.size": {"faces": [hole], "kind": "size", "value": "±0.1"}});
+    let r = diff(
+        &written(&pair("hole_added").0, hole_only(7)),
+        &written(&new, hole_only(7)),
+    )
+    .unwrap();
+    assert!(
+        edits(&r).iter().any(|c| c.class == "removed"),
+        "{:?}",
+        edits(&r)
+    );
+}
+
+// Added requirements on unchanged geometry, including the symmetric repeats of
+// plate_thickened's patterns, which the matching must not confuse: nothing changes.
+#[test]
+fn an_added_requirement_on_unchanged_geometry_carries_unchanged() {
+    let (old, _) = pair("plate_thickened");
+    let old = written(
+        &old,
+        json!({
+            "part.material": "6061-T6",
+            "datum.A": [4],
+            "extra.end.size": {"faces": [7], "kind": "size", "value": "±0.1"},
+            "extra.other_end.place": {"faces": [10], "reference": [0], "kind": "distance", "value": "±0.1"},
+            "extra.row.size": {"faces": [12, 13, 14], "kind": "size", "value": "±0.05"},
+            "extra.top.flatness": {"faces": [2], "kind": "flatness", "value": "0.05"},
+        }),
+    );
+    let r = diff(&old, &old).unwrap();
+    assert!(r.pmi.items.is_empty(), "{:?}", r.pmi.items);
+    assert!(r.check.is_empty());
+    assert_eq!(r.verdict, "ok");
+}
+
+#[test]
+fn a_symmetric_plate_saved_turned_then_flipped_gives_the_same_note() {
+    // symmetric_tie's new plate (100 × 60 × 10, symmetric about its centre) saved turned 90°
+    // about Z, and that turned plate saved again flipped end for end in the space it fills: the
+    // same plate in the same place, so the same motion and the same other motion are named.
+    let (old, _) = pair("symmetric_tie");
+    let placed = |rows: [[f64; 4]; 3]| {
+        let (_, mut new) = pair("symmetric_tie");
+        new.part = new.part.transformed(&rows).unwrap();
+        new
+    };
+    // (x, y, z) → (−y, x, z): the plate fills X −60..0, Y 0..100.
+    let turned = [[0., -1., 0., 0.], [1., 0., 0., 0.], [0., 0., 1., 0.]];
+    // Then flipped 180° about the line along X through its centre (Y 50, Z 5).
+    let flipped = [[0., -1., 0., 0.], [-1., 0., 0., 100.], [0., 0., -1., 10.]];
+    let note = |new: &LoadedPart| {
+        let r = diff(&old, new).unwrap();
+        r.frame_tie.expect("the tie is reported")
+    };
+    let (a, b) = (note(&placed(turned)), note(&placed(flipped)));
+    assert_eq!(a.motion.as_deref(), Some("turned 90° about Z"));
+    assert_eq!(a.note, b.note);
+}
+
+fn decode_png(png: &[u8]) -> (usize, usize, Vec<[i32; 3]>) {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    let pixels = buf[..info.buffer_size()]
+        .chunks(3)
+        .map(|p| [p[0] as i32, p[1] as i32, p[2] as i32])
+        .collect();
+    (info.width as usize, info.height as usize, pixels)
+}
+
+#[test]
+fn the_picture_width_is_exact_at_1_2_3_300_and_1824() {
+    let (old, new) = pair("boss_resized");
+    let r = diff(&old, &new).unwrap();
+    assert_eq!(decode_png(&picture(&old, &new, &r, 0)).0, 1);
+    for expected in [1u32, 2, 3, 300, 1824] {
+        let (w, h, pixels) = decode_png(&picture(&old, &new, &r, expected));
+        assert_eq!(w, expected as usize, "exact width at {expected}");
+        assert!(h >= 1);
+        let gap = w / 76;
+        let panel = (w - gap) / 2;
+        if panel > 0 {
+            // The drawing is at most twice its width, with its label strip above.
+            let strip = if panel < 15 { 0 } else { panel / 15 + 2 };
+            assert!(h <= 2 * panel + 2 + strip, "w={w} panel={panel} h={h}");
+        }
+        if expected >= 300 {
+            for y in 0..h {
+                for x in panel..w - panel {
+                    assert_eq!(pixels[y * w + x], [255, 255, 255], "white gap at {x},{y}");
+                }
+            }
+            let strip = panel / 15 + 2;
+            let ink = |x0: usize| -> Vec<(usize, usize)> {
+                let mut out = Vec::new();
+                for y in 0..strip {
+                    for x in 0..panel {
+                        let p = pixels[y * w + x0 + x];
+                        if p[0] < 200 {
+                            assert_eq!(p[0], p[1]);
+                            assert_eq!(p[1], p[2]);
+                            out.push((x, y));
+                        }
+                    }
+                }
+                out
+            };
+            let (before_ink, after_ink) = (ink(0), ink(w - panel));
+            assert!(!before_ink.is_empty() && !after_ink.is_empty());
+            assert_ne!(before_ink, after_ink, "Before and After labels differ");
+        }
+    }
+    // A tall thin shaft stood along Z hits the per-panel height ceiling (no taller than 2 × panel).
+    let (mut tall_old, mut tall_new) = pair("gramil_shaft");
+    let upright = [[0., 0., -1., 0.], [0., 1., 0., 0.], [1., 0., 0., 0.]];
+    tall_old.part = tall_old.part.transformed(&upright).unwrap();
+    tall_new.part = tall_new.part.transformed(&upright).unwrap();
+    let tall_r = diff(&tall_old, &tall_new).unwrap();
+    let (w, h, _) = decode_png(&picture(&tall_old, &tall_new, &tall_r, 300));
+    let panel = (w - w / 76) / 2;
+    let drawn = h - (panel / 15 + 2);
+    assert!(
+        (2 * panel - 2..=2 * panel + 2).contains(&drawn),
+        "tall part capped at 2 * {panel}, drawn {drawn}"
+    );
+}
+
+#[test]
+fn a_removed_hole_is_red_in_before_and_its_place_is_in_the_picture() {
+    let (old, new) = pair("hole_removed");
+    let r = diff(&old, &new).unwrap();
+    assert!(!r.gone.is_empty());
+    let (w, h, pixels) = decode_png(&picture(&old, &new, &r, 600));
+    let panel = (w - w / 76) / 2;
+    let right_x = w - panel;
+    let strip = panel / 15 + 2;
+    let mut before_red = Vec::new();
+    for y in 0..h {
+        for x in 0..panel {
+            let p = pixels[y * w + x];
+            assert!(
+                !(p[0] > p[1] + 30 && p[1] > p[2] + 30),
+                "no orange in Before at {x},{y}: {p:?}"
+            );
+            assert!(p[1] <= p[0] + 30, "no green in Before at {x},{y}: {p:?}");
+            // Solid red (unblended R/G = 5.25, not a 45%-alpha ghost) on the removed hole's wall.
+            if p[0] > 3 * p[1] && p[0] > p[1] + 70 && (p[1] - p[2]).abs() < 10 {
+                assert!(
+                    x > 5 && x + 5 < panel && y >= strip && y + 5 < h,
+                    "removed hole clipped or in label strip at {x},{y}"
+                );
+                before_red.push((x, y));
+            }
+        }
+    }
+    assert!(
+        before_red.len() > 20,
+        "solid red pixels on the removed hole in Before: {}",
+        before_red.len()
+    );
+    // Same camera: Before's solid-red hole pixels project onto After's red ghost at the same
+    // panel-local coordinates, while After has no solid red.
+    let mut aligned_ghost = 0;
+    for &(x, y) in &before_red {
+        let ap = pixels[y * w + right_x + x];
+        if ap[0] > ap[1] + 20 {
+            aligned_ghost += 1;
+        }
+    }
+    assert!(
+        aligned_ghost * 10 >= before_red.len() * 8,
+        "aligned ghost overlap {aligned_ghost} of {}",
+        before_red.len()
+    );
+    for y in 0..h {
+        for x in right_x..w {
+            let p = pixels[y * w + x];
+            assert!(
+                !(p[0] > 3 * p[1] && p[0] > p[1] + 70),
+                "After has only translucent ghost red, not solid red, at {x},{y}: {p:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_whole_part_move_has_no_red_and_near_equal_panels() {
+    let (old, new) = pair("whole_part_moved");
+    let (_, mut turned_in_frame) = pair("whole_part_moved");
+    turned_in_frame.part = turned_in_frame
+        .part
+        .transformed(&[[0., -1., 0., 15.], [1., 0., 0., -8.], [0., 0., 1., 3.]])
+        .unwrap();
+    for (check_motion, after) in [(false, &new), (true, &turned_in_frame)] {
+        let r = diff(&old, after).unwrap();
+        if check_motion {
+            assert!(r.motion().is_some());
+        }
+        assert!(r.gone.is_empty() && r.faces.is_empty());
+        let (w, h, pixels) = decode_png(&picture(&old, after, &r, 600));
+        let panel = (w - w / 76) / 2;
+        let right_x = w - panel;
+        let strip = panel / 15 + 2;
+        for (i, p) in pixels.iter().enumerate() {
+            assert!(
+                (p[0] - p[1]).abs() <= 20 && (p[1] - p[2]).abs() <= 20,
+                "no red or other colour tint at pixel {i}: {p:?}"
+            );
+        }
+        let (mut before_ink, mut after_ink, mut close, mut total) =
+            (0usize, 0usize, 0usize, 0usize);
+        for y in strip..h {
+            for x in 0..panel {
+                let b = pixels[y * w + x];
+                let a = pixels[y * w + right_x + x];
+                before_ink += usize::from(b != [255, 255, 255]);
+                after_ink += usize::from(a != [255, 255, 255]);
+                if (0..3).all(|k| (b[k] - a[k]).abs() <= 20) {
+                    close += 1;
+                }
+                total += 1;
+            }
+        }
+        assert!(before_ink > total / 10 && after_ink > total / 10);
+        assert!(
+            close * 100 >= total * 98,
+            "panels near-equal after motion alignment: {close} of {total} within 20"
+        );
+    }
+}
+
+/// A hole only made smaller has no ghost in After, as nothing moved; Before still shows it red.
+#[test]
+fn a_feature_changed_in_place_is_red_in_before() {
+    let (old, new) = pair("boss_resized");
+    let mut r = diff(&old, &new).unwrap();
+    let changed = r.features.iter().filter(|f| f.class == "adapted");
+    assert!(changed.flat_map(|f| &f.old_faces).next().is_some());
+    // Without the ghosts, only the features' own old faces can colour Before.
+    r.gone.clear();
+    let (w, h, pixels) = decode_png(&picture(&old, &new, &r, 600));
+    let panel = (w - w / 76) / 2;
+    let red = (0..h)
+        .flat_map(|y| (0..panel).map(move |x| y * w + x))
+        .filter(|&i| pixels[i][0] > 3 * pixels[i][1])
+        .count();
+    assert!(red > 20, "{red} red pixels in Before");
 }

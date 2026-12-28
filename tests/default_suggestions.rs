@@ -2,7 +2,7 @@
 mod common;
 
 use serde_json::{Map, Value, json};
-use specify_core::{api, part, serve::Server, tolerancing};
+use specify_pmi::{api, part, serve::Server, tolerancing};
 
 fn answers(value: Value) -> Map<String, Value> {
     value.as_object().unwrap().clone()
@@ -25,7 +25,22 @@ fn check_suggestions(analysis: &Value, given: &Map<String, Value>) {
                 )
             })
     );
-    for id in ["datum.A", "datum.B", "datum.C", "part.general_tolerance"] {
+    // ADR P11: a gap whose suggestion is "none" is not open; datum.C's suggestion is none, and
+    // so is datum.B's on these turned parts, whose shoulder no tolerance cites (the norm).
+    for id in ["datum.B", "datum.C"] {
+        let q = review["questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|q| q["id"] == id)
+            .unwrap();
+        assert!(
+            specify_pmi::feature_table::is_none_value(&q["default"]),
+            "{q}"
+        );
+        assert!(!review["open"].as_array().unwrap().contains(&json!(id)));
+    }
+    for id in ["datum.A", "part.general_tolerance"] {
         assert!(
             review["open"].as_array().unwrap().contains(&json!(id)),
             "{id}"
@@ -92,12 +107,25 @@ fn grm03_tap_thread_and_knurl_do_not_add_datums_or_position() {
         "diameter.fit:turned_steps:3": "knurl:straight",
     }));
     check_suggestions(&analysis, &Map::new());
+    // D11 (#126): the issue's stale hole id names nothing the part has, so the whole list is
+    // refused, named with its reason, rather than the stale answer being ignored.
+    let stale_error = "Invalid answers: hole.function:holes:14: unknown feature holes:14";
+    assert_eq!(
+        api::review(&analysis, &given).unwrap_err().to_string(),
+        stale_error
+    );
+    assert_eq!(
+        api::preview(&analysis, &given).unwrap_err().to_string(),
+        stale_error
+    );
+    let mut given = given;
+    let stale = given.shift_remove("hole.function:holes:14").unwrap();
     check_suggestions(&analysis, &given);
     let verbatim = api::preview(&analysis, &given).unwrap();
     assert_eq!(
         verbatim.requirements.len(),
         2,
-        "the issue's stale hole id must not accept the tap suggestion"
+        "without the stale id, only the thread and knurl are answered"
     );
     let hole = api::questions(&analysis, &given)
         .unwrap()
@@ -107,8 +135,8 @@ fn grm03_tap_thread_and_knurl_do_not_add_datums_or_position() {
         })
         .unwrap();
     assert_eq!(
-        hole.id, "hole.function:holes:12",
-        "alpha.8 Ø1.6 hole identity"
+        hole.id, "hole.function:holes:12.13",
+        "quiddity #216 includes planar floor 13 in the Ø1.6 hole identity"
     );
     let mut given = given;
     given.insert(hole.id, json!("tapped:M2"));
@@ -123,35 +151,31 @@ fn grm03_tap_thread_and_knurl_do_not_add_datums_or_position() {
             .collect::<Vec<_>>(),
         ["thread", "knurl", "thread"]
     );
-    let (bytes, _) = specify_core::writer::write_bytes(&loaded, &intent, Some(&given)).unwrap();
+    // The writer refuses the stale id too, whatever intent it is given (D11).
+    let mut with_stale = given.clone();
+    with_stale.insert("hole.function:holes:14".into(), stale);
+    let refused = specify_pmi::writer::write_bytes(&loaded, &intent, Some(&with_stale))
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains(stale_error), "{refused}");
+    let (bytes, _) = specify_pmi::writer::write_bytes(&loaded, &intent, Some(&given)).unwrap();
     let reopened = part::load_bytes("grm03.step", bytes).unwrap();
     let reread = api::analyse(&reopened).unwrap();
-    // A deliberately stale key stays recoverable in the resume report, rather than being
-    // silently carried as if it still addressed a recognised feature.
-    let mut current = given.clone();
-    let stale = current.shift_remove("hole.function:holes:14").unwrap();
-    assert_eq!(reread["resume"]["answers"], json!(current));
-    assert_eq!(
-        reread["resume"]["unresolved"][0]["id"],
-        "hole.function:holes:14"
-    );
-    assert_eq!(reread["resume"]["unresolved"][0]["answer"], stale);
-    assert!(
-        reread["resume"]["unresolved"][0]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("no same-family")
-    );
+    // ADR P11 rule 2: every answer here writes PMI (two threads and a knurl), so none is
+    // stored: the file states them, and nothing is left to resume or report.
+    assert_eq!(reread["resume"]["answers"], json!({}));
+    assert!(reread["resume"].get("unresolved").is_none());
+    assert!(reread["resume"].get("dropped_answers").is_none());
     // Analyse intentionally hides stored PMI when it resumes answers. Read semantic PMI
     // directly as well, so these absence assertions cannot pass just because it resumed.
     assert!(
-        specify_core::existing::part_settings(&reopened)
+        specify_pmi::existing::part_settings(&reopened)
             .unwrap()
             .get("general_tolerance")
             .is_none()
     );
     assert!(
-        specify_core::existing::read_existing(&reopened)
+        specify_pmi::existing::read_existing(&reopened)
             .unwrap()
             .iter()
             .all(|p| { p.kind != "datum" && p.kind != "geometric_tolerance" })
@@ -172,7 +196,7 @@ fn grm03_answered_position_reports_its_pending_frame_then_is_written() {
     let qs = api::questions(&analysis, &Map::new()).unwrap();
     let position = qs
         .iter()
-        .find(|q| q.id == "hole.position:holes:12")
+        .find(|q| q.id == "hole.position:holes:12.13")
         .cloned()
         .unwrap();
     let mut given = answers(json!({position.id.clone(): "0.2"}));
@@ -219,10 +243,10 @@ fn grm03_answered_position_reports_its_pending_frame_then_is_written() {
             .iter()
             .any(|r| r["question"] == position.id && r["kind"] == "position")
     );
-    let (bytes, _) = specify_core::writer::write_bytes(&loaded, &intent, Some(&given)).unwrap();
+    let (bytes, _) = specify_pmi::writer::write_bytes(&loaded, &intent, Some(&given)).unwrap();
     let reopened = part::load_bytes("grm03-position.step", bytes).unwrap();
     assert!(
-        specify_core::existing::read_existing(&reopened)
+        specify_pmi::existing::read_existing(&reopened)
             .unwrap()
             .iter()
             .any(|p| p.kind == "geometric_tolerance" && p.r#type.starts_with("Position"))
@@ -232,9 +256,9 @@ fn grm03_answered_position_reports_its_pending_frame_then_is_written() {
 fn check_accepted_defaults(path: &std::path::Path, given: Map<String, Value>) {
     let loaded = part::load(path, None).unwrap();
     let analysis = api::analyse(&loaded).unwrap();
-    let accepted = specify_core::rules::with_all_defaults(&analysis, &given).unwrap();
+    let accepted = specify_pmi::rules::with_all_defaults(&analysis, &given).unwrap();
     assert_eq!(
-        specify_core::rules::with_all_defaults(&analysis, &accepted).unwrap(),
+        specify_pmi::rules::with_all_defaults(&analysis, &accepted).unwrap(),
         accepted
     );
     for (id, value) in &given {
@@ -268,21 +292,26 @@ fn check_accepted_defaults(path: &std::path::Path, given: Map<String, Value>) {
             .any(|r| r["kind"] == "position")
     );
     let (actual_bytes, _) =
-        specify_core::writer::write_bytes(&loaded, &preview, Some(&accepted)).unwrap();
+        specify_pmi::writer::write_bytes(&loaded, &preview, Some(&accepted)).unwrap();
     let (expected_bytes, _) =
-        specify_core::writer::write_bytes(&loaded, &expected, Some(&accepted)).unwrap();
+        specify_pmi::writer::write_bytes(&loaded, &expected, Some(&accepted)).unwrap();
     assert_eq!(actual_bytes, expected_bytes);
     let reopened = part::load_bytes("accepted.step", actual_bytes).unwrap();
+    let resumed = api::analyse(&reopened).unwrap()["resume"]["answers"].clone();
+    // Every approval writes its PMI, a ⌀ on a datum's own faces included (#339): none is
+    // stored as having written nothing.
+    assert!(resumed["_specify"].is_null(), "{resumed}");
     assert_eq!(
-        api::analyse(&reopened).unwrap()["resume"]["answers"],
-        json!(accepted)
+        resumed,
+        // ADR P11: stored are the answers that leave no PMI behind.
+        json!(specify_pmi::feature_table::storable(&accepted))
     );
     assert_eq!(
-        specify_core::existing::part_settings(&reopened).unwrap()["general_tolerance"],
+        specify_pmi::existing::part_settings(&reopened).unwrap()["general_tolerance"],
         "ISO 2768-m"
     );
     assert!(
-        specify_core::existing::read_existing(&reopened)
+        specify_pmi::existing::read_existing(&reopened)
             .unwrap()
             .iter()
             .any(|p| p.kind == "geometric_tolerance" && p.r#type == "Position")
@@ -306,7 +335,7 @@ fn grm03_explicit_bulk_acceptance_matches_apply_with_defaults() {
         &root.join("gramel/GRM-03_thumbwheel_drive_screw.step"),
         answers(json!({
             "part.material": "steel",
-            "hole.function:holes:12": "tapped:M2",
+            "hole.function:holes:12.13": "tapped:M2",
             "diameter.fit:turned_steps:6": "thread:M3",
             "diameter.fit:turned_steps:3": "knurl:straight",
         })),

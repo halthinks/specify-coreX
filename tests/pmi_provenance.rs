@@ -7,7 +7,7 @@ use haecceity::p21::{Attribute, Document, RawEntity};
 use haecceity::pmi::{self, AttributeValue};
 use haecceity::step::read_part_definitions;
 use serde_json::{Map, Value, json};
-use specify_core::{api, existing, part, rules, writer};
+use specify_pmi::{api, existing, part, rules, writer};
 
 const MARKER: &str = "specify-core:written:v1";
 
@@ -20,12 +20,16 @@ fn has(doc: &Document, ids: &[u64], entity: &str, slot: usize) -> bool {
 }
 
 fn described(doc: &Document, ids: &[u64], entity: &str) -> bool {
+    described_with(doc, ids, entity, MARKER)
+}
+
+fn described_with(doc: &Document, ids: &[u64], entity: &str, marker: &str) -> bool {
     ids.iter().any(|&id| {
         matches!(doc.get(id), Some(RawEntity::Simple { name, .. }) if name == entity)
             && doc.referrers(id).iter().any(|&r| {
                 matches!(doc.get(r),
             Some(RawEntity::Simple { name, attributes, .. }) if name == "DESCRIPTION_ATTRIBUTE"
-                && attributes == &[Attribute::String(MARKER.into()), Attribute::EntityRef(id)])
+                && attributes == &[Attribute::String(marker.into()), Attribute::EntityRef(id)])
             })
     })
 }
@@ -62,13 +66,25 @@ fn all_owned(bytes: &[u8]) -> pmi::PartPmi {
             );
         }
     }
-    for items in [&prov.general, &prov.surface_textures, &prov.attributes] {
+    for items in [&prov.general, &prov.surface_textures] {
         for ids in items {
             assert!(
                 described(&doc, ids, "PROPERTY_DEFINITION_REPRESENTATION"),
                 "{ids:?}"
             );
         }
+    }
+    assert_eq!(p.attributes.len(), prov.attributes.len());
+    for (attribute, ids) in p.attributes.iter().zip(&prov.attributes) {
+        let marker = if attribute.name == "editor metadata" {
+            "specify-pmi:caller-attribute:v1"
+        } else {
+            MARKER
+        };
+        assert!(
+            described_with(&doc, ids, "PROPERTY_DEFINITION_REPRESENTATION", marker),
+            "{attribute:?}: {ids:?}"
+        );
     }
     if p.material.is_some() {
         assert!(described(
@@ -85,7 +101,7 @@ fn all_owned(bytes: &[u8]) -> pmi::PartPmi {
             .all(|a| a.description.as_deref() == Some("user defined attribute"))
     );
     let mut unmark = haecceity::p21::Edit::new();
-    for (&id, e) in &doc.graph().entities {
+    for (id, e) in doc.iter() {
         if matches!(e, RawEntity::Simple { name, .. } if name == "DESCRIPTION_ATTRIBUTE") {
             unmark.remove(id);
         }
@@ -119,7 +135,7 @@ fn all_owned(bytes: &[u8]) -> pmi::PartPmi {
     let plain_read = pmi::read(&plain, &defs).unwrap();
     assert_eq!(p.attributes, plain_read.parts[0].attributes);
     assert_eq!(read.findings, plain_read.findings);
-    assert!(haecceity::express::validate_document(doc.graph()).is_empty());
+    assert!(haecceity::express::validate_document(&doc).is_empty());
     assert!(haecceity::express_rules::check_all(&doc).is_empty());
     p.clone()
 }
@@ -165,7 +181,9 @@ fn gramel_threads_knurls_and_every_other_written_requirement_have_step_provenanc
         if stem == "GRM-03_thumbwheel_drive_screw" {
             given.extend(
                 json!({
-                    "hole.function:holes:12": "tapped:M2",
+                    // The M2 bore's id since quiddity #216 (with its floor 13): a stale id
+                    // naming nothing the part has refuses the whole list (D11, #126).
+                    "hole.function:holes:12.13": "tapped:M2",
                     "diameter.fit:turned_steps:6": "thread:M3",
                     "diameter.fit:turned_steps:3": "knurl:straight"
                 })
@@ -205,7 +223,7 @@ fn gramel_threads_knurls_and_every_other_written_requirement_have_step_provenanc
                 "all authored inspection requirements have numbers"
             );
             assert_eq!(
-                specify_core::characteristics::read(&back).unwrap().len(),
+                specify_pmi::characteristics::read(&back).unwrap().len(),
                 pmi.datums.len()
                     + pmi.dimensions.len()
                     + pmi.tolerances.len()
@@ -300,7 +318,7 @@ fn imported_ap242_pmi_is_never_marked_even_when_new_pmi_uses_the_same_face() {
     );
     let old = Document::parse(loaded.bytes.to_vec()).unwrap();
     let new = Document::parse(bytes).unwrap();
-    for &id in old.graph().entities.keys() {
+    for id in old.ids() {
         let text = |doc: &Document| doc.bytes()[doc.span(id).unwrap()].to_vec();
         assert_eq!(text(&old), text(&new), "input #{id} changed");
     }
@@ -315,13 +333,9 @@ fn dimensions_tolerances_and_caller_attributes_are_marked() {
         .unwrap()
         .clone();
     let intent = rules::apply_with_defaults(&analysis, &given, true).unwrap();
-    let extra = pmi::AttributeSet {
-        name: "editor metadata".into(),
-        on: None,
-        items: vec![("literal".into(), AttributeValue::Text("unchanged".into()))],
-        description: None,
-        general_property: None,
-    };
+    let mut extra = pmi::AttributeSet::default();
+    extra.name = "editor metadata".into();
+    extra.items = vec![("literal".into(), AttributeValue::Text("unchanged".into()))];
     let (bytes, _) = writer::write_bytes_with(&loaded, &intent, None, &[extra]).unwrap();
     let pmi = all_owned(&bytes);
     assert!(!pmi.dimensions.is_empty());
@@ -332,7 +346,7 @@ fn dimensions_tolerances_and_caller_attributes_are_marked() {
 }
 
 #[test]
-fn an_unmarked_legacy_resumed_file_gains_markers_before_the_noop_shortcut() {
+fn an_explicit_edit_marks_a_legacy_note_and_a_noop_keeps_it() {
     let loaded = part::load(&common::fixtures().join("parts/plate.step"), None).unwrap();
     let mut intent = rules::Intent::new(serde_json::to_value(&loaded.binding).unwrap());
     intent.part.insert("notes".into(), json!(["Legacy note"]));
@@ -342,35 +356,61 @@ fn an_unmarked_legacy_resumed_file_gains_markers_before_the_noop_shortcut() {
         .clone();
     let (bytes, _) = writer::write_bytes(&loaded, &intent, Some(&answers)).unwrap();
     let doc = Document::parse(bytes).unwrap();
+    let read = pmi::read(&doc, &read_part_definitions(doc.bytes()).unwrap()).unwrap();
+    let notes = read.parts[0]
+        .attributes
+        .iter()
+        .position(|set| {
+            set.name == writer::SEMANTIC_TEXT
+                && set
+                    .items
+                    .iter()
+                    .any(|(_, value)| *value == AttributeValue::Text("Legacy note".into()))
+        })
+        .unwrap();
     let mut edit = haecceity::p21::Edit::new();
-    for (&id, entity) in &doc.graph().entities {
-        let RawEntity::Simple {
-            name, attributes, ..
-        } = entity
-        else {
-            continue;
-        };
-        if name == "DESCRIPTION_ATTRIBUTE"
-            && matches!(attributes.first(), Some(Attribute::String(s)) if s == MARKER)
-        {
-            edit.remove(id);
+    for &root in &read.provenance.parts[0].attributes[notes] {
+        for &id in doc.referrers(root) {
+            if matches!(doc.get(id), Some(RawEntity::Simple { name, attributes, .. })
+                if name == "DESCRIPTION_ATTRIBUTE" && attributes.first() == Some(&Attribute::String(MARKER.into())))
+            {
+                edit.remove(id);
+            }
         }
     }
     let legacy_bytes = doc.apply(&edit).unwrap().bytes;
     let legacy = part::load_bytes("legacy.step", legacy_bytes.clone()).unwrap();
-    assert!(
-        specify_core::resume::answers_for(&legacy)
-            .unwrap()
-            .is_some()
+    assert!(specify_pmi::resume::answers_for(&legacy).unwrap().is_some());
+    assert_eq!(
+        existing::part_settings(&legacy).unwrap()["notes"],
+        json!(["Legacy note"])
     );
-    intent.binding = serde_json::to_value(&legacy.binding).unwrap();
-    let (upgraded, _) = writer::write_bytes(&legacy, &intent, Some(&answers)).unwrap();
+    assert!(
+        existing::part_settings_provenance(&legacy)
+            .unwrap()
+            .get("notes")
+            .is_none()
+    );
+    assert_eq!(common::apply_edits(&legacy, json!({})).bytes, legacy_bytes);
+    let upgraded = common::apply_edits(
+        &legacy,
+        json!({"change": {
+            "part.notes": {"to": ["Revised legacy note"], "expect": "Legacy note"}
+        }}),
+    )
+    .bytes;
     assert_ne!(legacy_bytes, upgraded);
     all_owned(&upgraded);
     let reopened = part::load_bytes("upgraded.step", upgraded.clone()).unwrap();
-    intent.binding = serde_json::to_value(&reopened.binding).unwrap();
-    let (again, _) = writer::write_bytes(&reopened, &intent, Some(&answers)).unwrap();
-    assert_eq!(again, upgraded);
+    assert_eq!(
+        existing::part_settings(&reopened).unwrap()["notes"],
+        json!(["Revised legacy note"])
+    );
+    assert_eq!(
+        existing::part_settings_provenance(&reopened).unwrap()["notes"],
+        json!([MARKER])
+    );
+    assert_eq!(common::apply_edits(&reopened, json!({})).bytes, upgraded);
 }
 
 #[test]
@@ -378,14 +418,8 @@ fn writing_an_identical_imported_material_does_not_claim_its_authorship() {
     let loaded = part::load(&common::fixtures().join("parts/plate.step"), None).unwrap();
     let doc = Document::parse(loaded.bytes.to_vec()).unwrap();
     let defs = read_part_definitions(&loaded.bytes).unwrap();
-    let foreign = pmi::PartPmi {
-        material: Some(pmi::Material {
-            id: "brass".into(),
-            name: None,
-            density: None,
-        }),
-        ..Default::default()
-    };
+    let mut foreign = pmi::PartPmi::default();
+    foreign.material = Some(pmi::Material::new("brass".into()));
     let (edit, _) = pmi::write(
         &doc,
         &defs,
@@ -447,10 +481,8 @@ fn two_sizes_on_one_aspect_keep_provenance_separate_from_their_numeric_identifie
         (pmi::DimensionKind::Size { feature: a, .. }, pmi::DimensionKind::Size { feature: b, .. }) if a == b));
     let doc = Document::parse(bytes).unwrap();
     let roots: Vec<_> = doc
-        .graph()
-        .entities
         .iter()
-        .filter_map(|(&id, e)| {
+        .filter_map(|(id, e)| {
             matches!(e, RawEntity::Simple { name, .. } if name == "DIMENSIONAL_SIZE").then_some(id)
         })
         .collect();
@@ -459,7 +491,7 @@ fn two_sizes_on_one_aspect_keep_provenance_separate_from_their_numeric_identifie
     // descriptions, so two sizes on one aspect satisfy AP242 UR1/WR2.
     let numbers: Vec<_> = roots
         .into_iter()
-        .map(|id| specify_core::characteristics::number(&doc, id).unwrap())
+        .map(|id| specify_pmi::characteristics::number(&doc, id).unwrap())
         .collect();
     assert_ne!(numbers[0], numbers[1]);
 }
@@ -539,4 +571,163 @@ fn settings_provenance_tracks_selected_values_and_each_ordered_note() {
     assert!(!sources.contains_key("material"));
     assert_eq!(sources["notes"], json!([null, MARKER]));
     assert_eq!(sources["coating"], MARKER);
+}
+
+/// #339: a general size on a datum's own faces (GRM-03's ⌀5 datum A, once the ⌀3 step is an
+/// M3 thread) is written, read back on the datum's feature, reopens stated and resaves unchanged.
+#[test]
+fn a_datum_feature_of_size_keeps_its_size_through_save_reopen_and_resave() {
+    let loaded = part::load(
+        &common::fixtures().join("parts/GRM-03_thumbwheel_drive_screw.step"),
+        None,
+    )
+    .unwrap();
+    let analysis = api::analyse(&loaded).unwrap();
+    let given = json!({
+        "part.material": "steel",
+        "diameter.fit:turned_steps:6": "thread:M3",
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let answers = rules::with_all_defaults(&analysis, &given).unwrap();
+    let intent = rules::apply_with_defaults(&analysis, &answers, false).unwrap();
+    let datum_a = intent
+        .datums
+        .iter()
+        .find(|d| d.get("letter") == Some(&json!("A")))
+        .unwrap_or_else(|| panic!("{:?}", intent.datums));
+    let faces = datum_a["faces"].clone();
+    assert_eq!(faces, json!([2]), "datum A is the ⌀5 step");
+    let (bytes, report) = writer::write_bytes(&loaded, &intent, Some(&answers)).unwrap();
+    assert!(
+        !report
+            .not_written
+            .iter()
+            .any(|l| l.contains("turned_steps:2") || l.contains("datum feature of size")),
+        "{:?}",
+        report.not_written
+    );
+    // Read back: a size on the datum's faces, on the very feature that establishes datum A.
+    let p = all_owned(&bytes);
+    let datum = p
+        .datums
+        .iter()
+        .find(|d| d.label().as_str() == "A")
+        .expect("datum A written");
+    let feature = datum.feature().expect("datum A has a feature");
+    let size = p
+        .dimensions
+        .iter()
+        .find(|d| matches!(&d.kind, pmi::DimensionKind::Size { feature: f, .. } if *f == feature))
+        .expect("a size on datum A's feature");
+    let nominal = size.nominal.as_ref().expect("nominal").si();
+    assert!((nominal - 5.0).abs() < 1e-9, "{size:?}");
+    // all_owned checked its representation carries Specify's marker.
+    let back = part::load_bytes("written.step", bytes.clone()).unwrap();
+    // Reopened, the row is stated by the file, not stored as an approval that wrote nothing.
+    let after = api::analyse(&back).unwrap();
+    let row = after["table"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "diameter.fit:turned_steps:2")
+        .expect("the ⌀5 row");
+    assert_eq!(row["state"], "stated", "{row}");
+    let stored = specify_pmi::resume::stored(&back.bytes);
+    assert!(stored[&0].get("no_pmi").is_none(), "{:?}", stored[&0]);
+    // A second Save with the same answers keeps every byte.
+    let mut again = intent.clone();
+    again.binding = serde_json::to_value(&back.binding).unwrap();
+    let (twice, _) = writer::write_bytes(&back, &again, Some(&answers)).unwrap();
+    assert_eq!(bytes, twice, "unchanged resumed write retains bytes");
+}
+
+/// #413: another tool's UUID record on one of Specify's requirements, as real files carry them
+/// (`V5_UUID_ATTRIBUTE('…',UUID_SET_ITEM((#n)))`), goes with the requirement when it is removed.
+/// Before, the check knew only the abstract `UUID_ATTRIBUTE` with a plain reference, so the
+/// record was left behind and the removal refused ("v5_uuid_attribute references removed").
+#[test]
+fn a_uuid_record_on_a_removed_requirement_goes_with_it() {
+    let p = part::load(&common::fixtures().join("parts/plate.step"), None).unwrap();
+    let mut intent = rules::Intent::new(serde_json::to_value(&p.binding).unwrap());
+    intent.datums.push(
+        json!({"letter": "A", "faces": [4]})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    intent.requirements.push(
+        json!({"kind": "size", "faces": [9], "feature": "holes:9", "nominal": 10.,
+               "upper": 0.1, "lower": -0.1})
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let saved = writer::write_bytes(&p, &intent, None).unwrap().0;
+    let doc = Document::parse(saved).unwrap();
+    let size = doc
+        .ids()
+        .find(|id| matches!(doc.get(*id), Some(RawEntity::Simple { name, .. }) if name == "DIMENSIONAL_SIZE"))
+        .unwrap();
+    let mut edit = haecceity::p21::Edit::new();
+    edit.add(haecceity::p21::simple(
+        "V5_UUID_ATTRIBUTE",
+        vec![
+            Attribute::String("a3076b1a-df43-589e-b963-0739ecd4be59".into()),
+            Attribute::Typed {
+                type_name: "UUID_SET_ITEM".into(),
+                value: Box::new(Attribute::List(vec![Attribute::EntityRef(size)])),
+            },
+        ],
+    ));
+    let tagged = part::load_bytes("tagged.step", doc.apply(&edit).unwrap().bytes).unwrap();
+    let number = specify_pmi::characteristics::read(&tagged)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.kind == "dimension")
+        .unwrap()
+        .number;
+    let applied = common::apply_edits(
+        &tagged,
+        json!({"items": {"remove": [format!("#{number}")]}}),
+    );
+    let text = String::from_utf8_lossy(&applied.bytes);
+    assert!(!text.contains("DIMENSIONAL_SIZE("), "the size is removed");
+    assert!(
+        !text.contains("V5_UUID_ATTRIBUTE"),
+        "and its UUID record with it"
+    );
+}
+
+/// The CAx-IF trace sample (`caxif/pdi_0_e5-242.stp` in quiddity's corpus) carries 31 UUID
+/// records. Each is a concrete subtype naming a typed set: analysing the file and adding a
+/// requirement keeps every one of them. A corpus revision before the sample (before
+/// quiddity-corpus ee224ef9, which CI pins) skips it, saying so.
+#[test]
+fn the_caxif_sample_keeps_its_uuid_records_when_specify_adds_pmi() {
+    let Some(corpus) = common::corpus_dir() else {
+        return;
+    };
+    let path = corpus.join("caxif/pdi_0_e5-242.stp");
+    if !path.is_file() {
+        println!("skipped: {} is not in this corpus revision", path.display());
+        return;
+    }
+    let p = part::load(&path, None).unwrap();
+    let before = String::from_utf8_lossy(&p.bytes)
+        .matches("_UUID_ATTRIBUTE(")
+        .count();
+    assert_eq!(before, 31);
+    let analysis = api::analyse(&p).unwrap();
+    let mut answers = Map::new();
+    answers.insert("part.material".into(), json!("6061-T6"));
+    let intent = api::apply(&analysis, &answers, true).unwrap();
+    let written = writer::write_bytes(&p, &intent, Some(&answers)).unwrap().0;
+    assert_eq!(
+        String::from_utf8_lossy(&written)
+            .matches("_UUID_ATTRIBUTE(")
+            .count(),
+        31
+    );
 }

@@ -1,5 +1,5 @@
 use serde_json::{Map, Value, json};
-use specify_core::{
+use specify_pmi::{
     api, part,
     pmi_scene::{self, Scene},
     writer,
@@ -112,8 +112,10 @@ fn validate_graphic<'a>(graphic: &'a Value, planes: &BTreeSet<&str>, ids: &mut B
         }
     }
 }
+// ADR P11 (D3): a status is the feature table's state (planned items are gaps, the file's are
+// stated); neither the review's `auto` list nor the stored origin shows, and ids are neutral.
 #[test]
-fn requirement_ids_are_stable_and_statuses_use_review_and_stored_origin() {
+fn requirement_ids_are_stable_and_statuses_are_the_feature_table_state() {
     let loaded = plate();
     let analysis = api::analyse(&loaded).unwrap();
     let cache = Scene::new(&loaded).unwrap();
@@ -124,16 +126,19 @@ fn requirement_ids_are_stable_and_statuses_use_review_and_stored_origin() {
     validate(&first);
     let metadata = first["specify"].as_object().unwrap();
     assert_eq!(
-        metadata["planner:specified:dim:hole:9/bore.diameter"]["status"],
-        "answered"
+        metadata["planner:dim:hole:9/bore.diameter"]["status"],
+        "gap"
     );
     assert_eq!(
-        metadata["planner:specified:dim:hole:9/bore.diameter"]["question"],
+        metadata["planner:dim:hole:9/bore.diameter"]["question"],
         "hole.function:holes:9"
     );
-    assert!(metadata.values().any(|m| m["status"] == "general"));
-    let accepted_defaults = specify_core::rules::with_all_defaults(&analysis, &answers).unwrap();
-    let state = specify_core::tolerancing::State {
+    assert!(metadata.values().all(|m| m["status"] == "gap"));
+    // P9 / D1: the general tolerance writes only its note; its dimensions are planned once
+    // their questions are approved (below, with every suggestion accepted).
+    assert!(!metadata.values().any(|m| m["general"] == true));
+    let accepted_defaults = specify_pmi::rules::with_all_defaults(&analysis, &answers).unwrap();
+    let state = specify_pmi::tolerancing::State {
         auto: Some(
             accepted_defaults
                 .keys()
@@ -147,12 +152,19 @@ fn requirement_ids_are_stable_and_statuses_use_review_and_stored_origin() {
     let defaults = cache
         .scene_with_state(&loaded, Some(&analysis), &state)
         .unwrap();
+    assert_eq!(
+        defaults["specify"],
+        cache
+            .scene(&loaded, Some(&analysis), Some(&state.answers))
+            .unwrap()["specify"],
+        "an automatically accepted answer is a gap like any other"
+    );
     assert!(
         defaults["specify"]
             .as_object()
             .unwrap()
             .values()
-            .any(|m| m["status"] == "default")
+            .any(|m| m["general"] == true)
     );
     let mut changed = answers.clone();
     changed.insert("hole.function:holes:9".into(), json!("fit:H8"));
@@ -184,22 +196,35 @@ fn requirement_ids_are_stable_and_statuses_use_review_and_stored_origin() {
         .0;
     let stored = pmi_scene::pmi_scene(&bytes, None).unwrap();
     validate(&stored);
+    let bore = &stored["specify"]["planner:dim:hole:9/bore.diameter"];
     assert_eq!(
-        stored["specify"]["planner:specified:dim:hole:9/bore.diameter"]["number"],
-        metadata["planner:specified:dim:hole:9/bore.diameter"]["number"]
+        bore["number"],
+        metadata["planner:dim:hole:9/bore.diameter"]["number"]
     );
-    assert_eq!(
-        stored["specify"]["planner:specified:dim:hole:9/bore.diameter"]["origin"],
-        "requirement"
+    assert_eq!(bore["status"], "stated");
+    assert!(
+        stored["specify"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|m| m["status"] == "stated" && m.get("origin").is_none())
     );
+    // P9 / D1: the general tolerance writes only its note; the general dimensions are
+    // written, and read back flagged general, once their suggestions are approved.
+    let intent = api::preview(&analysis, &state.answers).unwrap();
+    let bytes = writer::write_bytes(&loaded, &intent, Some(&state.answers))
+        .unwrap()
+        .0;
+    let stored = pmi_scene::pmi_scene(&bytes, None).unwrap();
+    validate(&stored);
     let general: Vec<_> = stored["specify"]
         .as_object()
         .unwrap()
         .values()
-        .filter(|m| m["origin"] == "general_tolerance")
+        .filter(|m| m["general"] == true)
         .collect();
     assert!(!general.is_empty());
-    assert!(general.iter().all(|m| m["status"] == "general"));
+    assert!(general.iter().all(|m| m["status"] == "stated"));
 }
 #[test]
 fn scene_face_anchors_are_snapshot_mesh_indices_even_when_step_faces_have_names() {
@@ -214,7 +239,7 @@ fn scene_face_anchors_are_snapshot_mesh_indices_even_when_step_faces_have_names(
         .as_array()
         .unwrap()
         .iter()
-        .find(|v| v["id"] == "planner:specified:dim:hole:9/bore.diameter")
+        .find(|v| v["id"] == "planner:dim:hole:9/bore.diameter")
         .unwrap();
     let fid = &size["value"]["kind"]["size"]["feature"];
     let feature = features.iter().find(|f| f["id"] == *fid).unwrap();
@@ -241,7 +266,7 @@ fn foreign_nist_ctc01_is_view_only_and_keeps_as_drawn_graphics() {
             .as_object()
             .unwrap()
             .values()
-            .all(|m| m["status"] == "existing")
+            .all(|m| m["status"] == "stated")
     );
     let graphics: Vec<_> = scene["presentation"]["items"]
         .as_object()
@@ -257,6 +282,98 @@ fn foreign_nist_ctc01_is_view_only_and_keeps_as_drawn_graphics() {
             .iter()
             .any(|g| !g["polylines"].as_array().unwrap().is_empty())
     );
+    // Another tool's callouts are not the engine's layout: none is given its roles or text
+    // placements, so their balloons are placed as before (rc.7, by form).
+    assert!(
+        graphics
+            .iter()
+            .all(|g| g.get("polylineRoles").is_none() && g.get("polyline_roles").is_none()),
+        "a NIST callout took the engine's layout"
+    );
+}
+
+/// No NIST file has the saved view the engine's layout writes ("PMI callouts"), so none is laid out
+/// again on reading: they open at the speed they did (rc.7).
+#[test]
+fn no_nist_file_has_the_layouts_saved_view() {
+    use std::io::Read;
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nist");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("gz") {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(std::fs::File::open(&path).unwrap())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let Ok(scene) = pmi_scene::pmi_scene(&bytes, Some(0)) else {
+            continue;
+        };
+        seen += 1;
+        let views = scene["presentation"]["views"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            views
+                .iter()
+                .all(|v| !v["name"].as_str().unwrap_or("").starts_with("PMI callouts")),
+            "{}",
+            path.display()
+        );
+    }
+    assert!(seen >= 5, "{seen} NIST files read");
+}
+
+/// A file Specify saved, reopened: each callout is the engine's layout of what the file states,
+/// stroke for stroke, and carries that layout's roles and text placements, as it did before Save
+/// (rc.7: its balloon is placed as before Save).
+#[test]
+fn a_reopened_saved_file_carries_the_layouts_roles_where_its_strokes_match() {
+    let loaded = part::load(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/parts/GRM-03_thumbwheel_drive_screw.step"),
+        None,
+    )
+    .unwrap();
+    let analysis = api::analyse(&loaded).unwrap();
+    let given = json!({
+        "part.material": "Brass CZ121 (CW614N)", "part.locating": "position tolerances",
+        "diameter.fit:turned_steps:12": "h6", "diameter.fit:turned_steps:3": "knurl:straight"
+    });
+    let answers =
+        specify_pmi::rules::with_all_defaults(&analysis, given.as_object().unwrap()).unwrap();
+    let bytes = writer::write_bytes(
+        &loaded,
+        &api::preview(&analysis, &answers).unwrap(),
+        Some(&answers),
+    )
+    .unwrap()
+    .0;
+    let scene = pmi_scene::pmi_scene(&bytes, None).unwrap();
+    let numbered: Vec<(&String, &Value)> = scene["presentation"]["items"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(item, _)| scene["specify"][item.as_str()]["number"].is_number())
+        .collect();
+    assert!(numbered.len() >= 5, "{numbered:?}");
+    for (item, graphics) in numbered {
+        for g in graphics.as_array().unwrap() {
+            assert_eq!(g["source"], "file", "{item}");
+            let roles = g.get("polylineRoles").or_else(|| g.get("polyline_roles"));
+            assert!(roles.is_some_and(Value::is_array), "{item} has no roles");
+            let placements = g.get("textPlacements").or_else(|| g.get("text_placements"));
+            assert!(
+                placements
+                    .and_then(Value::as_array)
+                    .is_some_and(|p| !p.is_empty()),
+                "{item} has no text placements"
+            );
+        }
+    }
 }
 #[test]
 fn python_schemas_match_the_pinned_kernel() {
@@ -304,7 +421,7 @@ fn python_schemas_match_the_pinned_kernel() {
     for name in ["pmi", "presentation"] {
         let file = format!("haecceity.{name}-1.json");
         let packaged = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("crates/specify-core-py/python/specify_core/schema")
+            .join("crates/specify-pmi-py/python/specify_pmi/schema")
             .join(&file);
         assert_eq!(
             std::fs::read(packaged).unwrap(),
@@ -313,7 +430,7 @@ fn python_schemas_match_the_pinned_kernel() {
     }
 }
 #[test]
-fn patterned_requirements_put_the_count_in_notation_and_first_cell() {
+fn a_patterned_size_carries_its_count_once_and_its_frame_none() {
     let loaded = plate();
     let analysis = api::analyse(&loaded).unwrap();
     let mut answers = given();
@@ -323,6 +440,8 @@ fn patterned_requirements_put_the_count_in_notation_and_first_cell() {
         .find(|q| q.id.starts_with("hole.function:hole_patterns"))
         .unwrap();
     answers.insert(q.id.clone(), json!("fit:H7"));
+    // With the defaults, so the pattern has its position frame too.
+    let answers = specify_pmi::rules::with_all_defaults(&analysis, &answers).unwrap();
     let scene = Scene::new(&loaded)
         .unwrap()
         .scene(&loaded, Some(&analysis), Some(&answers))
@@ -338,14 +457,52 @@ fn patterned_requirements_put_the_count_in_notation_and_first_cell() {
         .collect();
     assert!(!ids.is_empty());
     for id in ids {
-        for graphic in scene["presentation"]["items"][id].as_array().unwrap() {
-            assert!(
-                graphic["name"].as_str().unwrap().starts_with("6×"),
+        if scene["specify"][id].get("notation").is_some() {
+            assert_eq!(
+                scene["specify"][id]["notation"]
+                    .as_str()
+                    .unwrap()
+                    .matches('×')
+                    .count(),
+                1,
                 "{}",
-                graphic["name"]
+                scene["specify"][id]["notation"]
             );
-            assert!(graphic["text"][0].as_str().unwrap().starts_with("6×"));
         }
+        for graphic in scene["presentation"]["items"][id].as_array().unwrap() {
+            // haecceity draws and names the size with its count, once ("6× ⌀6.6 H7"); Specify
+            // does not prefix it again (rc.7: "6× 6×").
+            let name = graphic["name"].as_str().unwrap();
+            assert!(
+                name.starts_with("6× ") && name.matches('×').count() == 1,
+                "{name}"
+            );
+            let text = graphic["text"][0].as_str().unwrap();
+            assert!(
+                text.starts_with("6× ") && text.matches('×').count() == 1,
+                "{text}"
+            );
+        }
+    }
+    // The count is on the size only: the pattern's position frame draws none, in any cell, and
+    // is not named with it (its size shows it).
+    let frame = &scene["presentation"]["items"]
+        [format!("position:{}", q.id.strip_prefix("hole.function:").unwrap())];
+    for graphic in frame.as_array().unwrap() {
+        assert!(
+            !graphic["name"].as_str().unwrap().contains('×'),
+            "{}",
+            graphic["name"]
+        );
+        assert!(
+            graphic["text"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|cell| !cell.as_str().unwrap().contains('×')),
+            "{}",
+            graphic["text"]
+        );
     }
 }
 
@@ -353,7 +510,7 @@ fn patterned_requirements_put_the_count_in_notation_and_first_cell() {
 fn generated_graphics_expose_model_space_placement_and_plane_ids() {
     let loaded = plate();
     let analysis = api::analyse(&loaded).unwrap();
-    let answers = specify_core::rules::with_all_defaults(&analysis, &given()).unwrap();
+    let answers = specify_pmi::rules::with_all_defaults(&analysis, &given()).unwrap();
     let scene = Scene::new(&loaded)
         .unwrap()
         .scene(&loaded, Some(&analysis), Some(&answers))
@@ -457,7 +614,8 @@ fn new_foreign_control_preserves_saved_views_planes_and_datum_callouts() {
         .scene(&loaded, Some(&analysis), Some(&answers))
         .unwrap();
     validate(&review);
-    assert_eq!(review["specify"]["flatness:extra.1"]["status"], "answered");
+    // ADR P11 (D3): the new control is planned for a gap; the file's datums are stated.
+    assert_eq!(review["specify"]["flatness:extra.1"]["status"], "gap");
     assert_eq!(file["pmi"]["pmi"]["datums"], review["pmi"]["pmi"]["datums"]);
     // v0.4.1 adds a plane view for the new control alongside unchanged file views.
     let views = review["presentation"]["views"].as_array().unwrap();
@@ -487,7 +645,7 @@ fn new_foreign_control_preserves_saved_views_planes_and_datum_callouts() {
             file["presentation"]["items"][id],
             review["presentation"]["items"][id]
         );
-        assert_eq!(review["specify"][id]["status"], "existing");
+        assert_eq!(review["specify"][id]["status"], "stated");
     }
 }
 
@@ -507,7 +665,8 @@ fn part_finish_keeps_its_characteristic_number_live_and_from_the_file() {
         .expect("part finish is an inspection characteristic");
     assert!(number > 0);
     assert_eq!(live["specify"]["part.edges"]["question"], "part.edges");
-    assert_eq!(live["specify"]["part.edges"]["status"], "answered");
+    // ADR P11 (D3): a planned part setting is a gap until the file states it.
+    assert_eq!(live["specify"]["part.edges"]["status"], "gap");
     let intent = api::preview(&analysis, &answers).unwrap();
     let written = writer::write_bytes(&loaded, &intent, Some(&answers))
         .unwrap()
@@ -519,6 +678,7 @@ fn part_finish_keeps_its_characteristic_number_live_and_from_the_file() {
         file["specify"]["part.surface_finish"]["question"],
         "part.surface_finish"
     );
+    assert_eq!(file["specify"]["part.surface_finish"]["status"], "stated");
 }
 
 #[test]
@@ -534,7 +694,7 @@ fn every_part_setting_uses_the_rules_question_before_and_after_review_and_write(
     .unwrap()
     .clone();
     let cache = Scene::new(&loaded).unwrap();
-    let state = specify_core::tolerancing::State {
+    let state = specify_pmi::tolerancing::State {
         answers: answers.clone(),
         auto: Some(answers.keys().cloned().collect()),
         gdt: None,
@@ -554,11 +714,8 @@ fn every_part_setting_uses_the_rules_question_before_and_after_review_and_write(
     .0;
     let file = pmi_scene::pmi_scene(&written, None).unwrap();
     let questions = api::questions(&analysis, &Map::new()).unwrap();
-    for (scene, status) in [
-        (&unreviewed, "default"),
-        (&answered, "answered"),
-        (&file, "answered"),
-    ] {
+    // ADR P11 (D3): planned settings are gaps, reviewed or not; the written file states them.
+    for (scene, status) in [(&unreviewed, "gap"), (&answered, "gap"), (&file, "stated")] {
         validate(scene);
         for question in answers.keys() {
             assert!(questions.iter().any(|q| &q.id == question));
@@ -617,7 +774,7 @@ fn supporting_rows_have_no_interview_status_live_or_from_the_file() {
 }
 
 #[test]
-fn patterned_datums_have_no_count_but_sizes_and_tolerances_do() {
+fn patterned_datums_and_frames_have_no_count_and_sizes_carry_it_once() {
     let loaded = plate();
     let analysis = api::analyse(&loaded).unwrap();
     let pattern = analysis["features"]
@@ -635,7 +792,7 @@ fn patterned_datums_have_no_count_but_sizes_and_tolerances_do() {
         format!("hole.position:{}", pattern["id"].as_str().unwrap()),
         json!("0.05"),
     );
-    let defaults = specify_core::rules::with_all_defaults(&analysis, &answers).unwrap();
+    let defaults = specify_pmi::rules::with_all_defaults(&analysis, &answers).unwrap();
     for (id, value) in defaults {
         if id.starts_with("datum.") || id.starts_with("hole.frame:") {
             answers.entry(id).or_insert(value);
@@ -664,7 +821,8 @@ fn patterned_datums_have_no_count_but_sizes_and_tolerances_do() {
                 .all(|cell| !cell.as_str().unwrap().contains("×"))
         );
     }
-    // The selected datum member leaves the group; both size and FCF cover five holes (#75).
+    // The selected datum member leaves the group; both size and FCF cover five holes (#75), and
+    // the size says so.
     for collection in ["dimensions", "tolerances"] {
         let expected_question = if collection == "dimensions" {
             question.clone()
@@ -686,12 +844,25 @@ fn patterned_datums_have_no_count_but_sizes_and_tolerances_do() {
             .collect();
         assert!(!graphics.is_empty(), "{collection}");
         for graphic in graphics {
-            assert!(
-                graphic["name"].as_str().unwrap().starts_with("5×"),
-                "{}",
-                graphic["name"]
+            let (name, text) = (
+                graphic["name"].as_str().unwrap(),
+                graphic["text"][0].as_str().unwrap(),
             );
-            assert!(graphic["text"][0].as_str().unwrap().starts_with("5×"));
+            if collection == "dimensions" {
+                // The size is drawn and named with its count, once (haecceity, rc.7).
+                assert!(
+                    name.starts_with("5× ") && name.matches('×').count() == 1,
+                    "{name}"
+                );
+                assert!(
+                    text.starts_with("5× ") && text.matches('×').count() == 1,
+                    "{text}"
+                );
+            } else {
+                // The count belongs on the size, not in or on the frame.
+                assert!(!name.contains('×'), "{name}");
+                assert!(!text.contains('×'), "{text}");
+            }
         }
     }
 }
@@ -714,26 +885,31 @@ fn foreign_numeric_ids_are_not_characteristic_numbers_without_specify_history() 
         .unwrap()
         .0;
     let numbered = pmi_scene::pmi_scene(&bytes, None).unwrap();
+    // ADR P11 (D3): the history names each numbered requirement by its plan, as the live scene
+    // does, so the scene id is no longer the number itself; every row still has its number.
+    let mut numbers = std::collections::BTreeMap::new();
     for collection in ["datums", "dimensions"] {
         let rows = numbered["pmi"]["pmi"][collection].as_array().unwrap();
         assert!(!rows.is_empty());
         for row in rows {
             let id = row["id"].as_str().unwrap();
-            assert_eq!(
-                numbered["specify"][id]["number"],
-                id.parse::<u64>().unwrap()
-            );
+            let number = numbered["specify"][id]["number"].as_u64().unwrap();
+            assert_eq!(numbered["specify"][id]["status"], "stated");
+            numbers
+                .entry(collection)
+                .or_insert_with(BTreeSet::new)
+                .insert(number.to_string());
         }
     }
     // Model a foreign producer's numeric ids with no Specify history or origin.
     let foreign = String::from_utf8(bytes)
         .unwrap()
         .replace(
-            specify_core::characteristics::PROPERTY,
+            specify_pmi::characteristics::PROPERTY,
             "producer identity records",
         )
         .replace(
-            specify_core::pmi_origin::PROPERTY,
+            specify_pmi::pmi_origin::PROPERTY,
             "producer dimension records",
         )
         .into_bytes();
@@ -748,18 +924,19 @@ fn foreign_numeric_ids_are_not_characteristic_numbers_without_specify_history() 
         .scene(&loaded, Some(&analysis), Some(&added))
         .unwrap();
     let file = pmi_scene::pmi_scene(&foreign, None).unwrap();
+    // The producer's numeric ids stay the items' ids, and are no characteristic numbers.
     for collection in ["datums", "dimensions"] {
-        for row in numbered["pmi"]["pmi"][collection].as_array().unwrap() {
-            let id = row["id"].as_str().unwrap();
+        for id in &numbers[collection] {
             for scene in [&file, &live] {
                 assert!(
                     scene["pmi"]["pmi"][collection]
                         .as_array()
                         .unwrap()
                         .iter()
-                        .any(|r| r["id"] == id)
+                        .any(|r| r["id"] == id.as_str()),
+                    "{id}"
                 );
-                assert_eq!(scene["specify"][id]["status"], "existing");
+                assert_eq!(scene["specify"][id]["status"], "stated");
                 assert!(scene["specify"][id].get("number").is_none(), "{id}");
             }
         }
@@ -807,13 +984,10 @@ fn feature_owned_manufacturing_attributes_inherit_the_thread_or_knurl_question()
             .iter()
             .position(|row| row["id"] == *owner)
             .unwrap();
-        let extra = AttributeSet {
-            name: name.into(),
-            description: None,
-            general_property: None,
-            on: Some(NoteOwner::Feature(FeatureId(feature))),
-            items: vec![("process".into(), AttributeValue::Text("Controlled".into()))],
-        };
+        let mut extra = AttributeSet::default();
+        extra.name = name.into();
+        extra.on = Some(NoteOwner::Feature(FeatureId(feature)));
+        extra.items = vec![("process".into(), AttributeValue::Text("Controlled".into()))];
         let bytes = writer::write_bytes_with(
             &loaded,
             &api::preview(&analysis, &answers).unwrap(),
@@ -827,18 +1001,16 @@ fn feature_owned_manufacturing_attributes_inherit_the_thread_or_knurl_question()
             .scene_with_state(
                 &loaded,
                 Some(&analysis),
-                &specify_core::tolerancing::State {
+                &specify_pmi::tolerancing::State {
                     answers: answers.clone(),
                     auto: Some(vec![question.id.clone()]),
                     gdt: None,
                 },
             )
             .unwrap();
-        for (scene, status) in [
-            (&live, "answered"),
-            (&default, "default"),
-            (&file, "answered"),
-        ] {
+        // ADR P11 (D3): planned attributes are gaps, accepted automatically or not; the written
+        // file states them.
+        for (scene, status) in [(&live, "gap"), (&default, "gap"), (&file, "stated")] {
             let attributes: Vec<_> = scene["pmi"]["pmi"]["attributes"]
                 .as_array()
                 .unwrap()
@@ -885,7 +1057,7 @@ fn a_pattern_and_its_datum_member_keep_distinct_location_ids_and_numbers() {
     .as_object()
     .unwrap()
     .clone();
-    let answers = specify_core::rules::with_all_defaults(&analysis, &supplied).unwrap();
+    let answers = specify_pmi::rules::with_all_defaults(&analysis, &supplied).unwrap();
     let cache = Scene::new(&loaded).unwrap();
     let live = cache
         .scene(&loaded, Some(&analysis), Some(&answers))
@@ -916,7 +1088,7 @@ fn a_pattern_and_its_datum_member_keep_distinct_location_ids_and_numbers() {
     .unwrap()
     .0;
     let written = part::load_bytes("pattern.step", bytes.clone()).unwrap();
-    let characteristics = specify_core::characteristics::read(&written).unwrap();
+    let characteristics = specify_pmi::characteristics::read(&written).unwrap();
     let file = pmi_scene::pmi_scene(&bytes, None).unwrap();
     validate(&file);
     assert_eq!(ids(&live), ids(&file));
@@ -1030,7 +1202,8 @@ fn xcaf_plate_combines_imported_and_accepted_notes_without_another_edge_requirem
             .iter()
             .any(|q| q.id == "part.edges")
     );
-    let answers = specify_core::rules::with_all_defaults(&analysis, &Map::new()).unwrap();
+    let mut answers = specify_pmi::rules::with_all_defaults(&analysis, &Map::new()).unwrap();
+    answers.insert("part.notes".into(), json!(["Inspect machined surfaces"]));
     assert!(!answers.contains_key("part.edges"));
     let cache = Scene::new(&loaded).unwrap();
     let file = cache.scene(&loaded, Some(&analysis), None).unwrap();
@@ -1052,12 +1225,12 @@ fn xcaf_plate_combines_imported_and_accepted_notes_without_another_edge_requirem
             .any(|g| g["id"] == "step:726")
     );
     for state in [
-        specify_core::tolerancing::State {
+        specify_pmi::tolerancing::State {
             answers: answers.clone(),
             auto: Some(answers.keys().cloned().collect()),
             gdt: None,
         },
-        specify_core::tolerancing::State {
+        specify_pmi::tolerancing::State {
             answers: answers.clone(),
             auto: Some(vec![]),
             gdt: None,
@@ -1070,6 +1243,9 @@ fn xcaf_plate_combines_imported_and_accepted_notes_without_another_edge_requirem
         let blocks = notes_blocks(&scene);
         assert_eq!(blocks.len(), 1, "{blocks:?}");
         let block = blocks.values().next().unwrap();
+        // The generated block's id is stable: `generated:general-notes` (quiddity 0.7.0-rc.8), the
+        // id @draftwright/specify-ui exports as NOTES_BLOCK for hosts.
+        assert_eq!(block["source"], "generated");
         assert_eq!(block["id"], "generated:general-notes");
         let text = block["text"]
             .as_array()
@@ -1093,7 +1269,8 @@ fn xcaf_plate_combines_imported_and_accepted_notes_without_another_edge_requirem
         let notes = scene["pmi"]["pmi"]["notes"].as_array().unwrap();
         let edge_row = notes.iter().find(|r| r["value"]["text"] == edge).unwrap();
         let edge_id = edge_row["id"].as_str().unwrap();
-        assert_eq!(scene["specify"][edge_id]["status"], "existing");
+        // ADR P11 (D3): the file's edge note is stated.
+        assert_eq!(scene["specify"][edge_id]["status"], "stated");
         assert_eq!(
             scene["presentation"]["items"][edge_id][0]["id"],
             block["id"]
@@ -1126,19 +1303,32 @@ fn xcaf_plate_combines_imported_and_accepted_notes_without_another_edge_requirem
     );
     assert_eq!(file, pmi_scene::pmi_scene(&loaded.bytes, None).unwrap());
     // Scene projection must not mutate the source bytes or change a subsequent write.
-    let intent = api::preview(&analysis, &answers).unwrap();
-    let first = writer::write_bytes(&loaded, &intent, Some(&answers))
-        .unwrap()
-        .0;
+    let list = json!({"fill": {
+        "part.general_tolerance": answers["part.general_tolerance"],
+        "part.surface_finish": answers["part.surface_finish"],
+        "part.notes": answers["part.notes"]
+    }});
+    let applied = common::apply_edits(&loaded, list.clone());
+    let (first, report) = (applied.bytes, applied.report);
+    let retained: Vec<_> = report
+        .preserved_normalizations
+        .iter()
+        .filter(|r| r.normalization == "legacy-endpoint-retirement")
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(
+        retained,
+        [490, 508, 515],
+        "the kernel reports each retained legacy wrapper"
+    );
+    assert_eq!(
+        report.to_dict()["preserved_normalizations"],
+        serde_json::to_value(&report.preserved_normalizations).unwrap()
+    );
     cache
         .scene(&loaded, Some(&analysis), Some(&answers))
         .unwrap();
-    assert_eq!(
-        first,
-        writer::write_bytes(&loaded, &intent, Some(&answers))
-            .unwrap()
-            .0
-    );
+    assert_eq!(first, common::apply_edits(&loaded, list).bytes);
     let before = haecceity::p21::Document::parse(loaded.bytes.to_vec()).unwrap();
     let after = haecceity::p21::Document::parse(first).unwrap();
     for id in before.ids() {
@@ -1161,7 +1351,44 @@ fn xcaf_plate_combines_imported_and_accepted_notes_without_another_edge_requirem
     assert!(text.contains(edge));
     assert!(text.contains("MATERIAL: Alu_G6061_T6"));
     assert!(!text.contains("Break sharp edges 0.2 max"));
-    assert_eq!(reopened["specify"]["part.material"]["status"], "existing");
+    assert_eq!(reopened["specify"]["part.material"]["status"], "stated");
+
+    // Retain the real file's legacy DIMENSION wrappers through a resumed edit too.
+    let saved = part::load_bytes("xcaf-added.step", after.bytes().to_vec()).unwrap();
+    let state = api::analyse(&saved).unwrap();
+    for id in [
+        "part.general_tolerance",
+        "part.surface_finish",
+        "part.notes",
+    ] {
+        assert!(state["resume"]["answers"][id].is_null(), "{id}");
+    }
+    let second = common::apply_edits(
+        &saved,
+        json!({
+            "change": {"part.notes": {"to":["Inspect machined surfaces after coating"],
+                                      "expect":"Inspect machined surfaces"}}
+        }),
+    )
+    .bytes;
+    let second = haecceity::p21::Document::parse(second).unwrap();
+    for id in before.ids() {
+        assert_eq!(
+            before.bytes()[before.span(id).unwrap()],
+            second.bytes()[second.span(id).unwrap()],
+            "original entity #{id} changed on edited write"
+        );
+    }
+    let edited = part::load_bytes("xcaf-edited.step", second.bytes().to_vec()).unwrap();
+    assert_eq!(
+        specify_pmi::existing::part_settings(&edited).unwrap()["material"],
+        "Alu_G6061_T6"
+    );
+    assert_eq!(
+        specify_pmi::existing::part_settings(&edited).unwrap()["notes"],
+        json!(["Inspect machined surfaces after coating"])
+    );
+    assert!(api::analyse(&edited).unwrap()["resume"]["answers"]["part.notes"].is_null());
 }
 
 #[test]
@@ -1174,13 +1401,13 @@ fn spindle_ctc_and_both_plates_have_one_live_notes_block() {
     ] {
         let loaded = part::load(&common::fixtures().join(name), None).unwrap();
         let analysis = api::analyse(&loaded).unwrap();
-        let answers = specify_core::rules::with_all_defaults(&analysis, &Map::new()).unwrap();
-        let scene = Scene::new(&loaded)
-            .unwrap()
+        let answers = specify_pmi::rules::with_all_defaults(&analysis, &Map::new()).unwrap();
+        let cache = Scene::new(&loaded).unwrap();
+        let scene = cache
             .scene_with_state(
                 &loaded,
                 Some(&analysis),
-                &specify_core::tolerancing::State {
+                &specify_pmi::tolerancing::State {
                     auto: Some(answers.keys().cloned().collect()),
                     answers,
                     gdt: None,
@@ -1188,12 +1415,48 @@ fn spindle_ctc_and_both_plates_have_one_live_notes_block() {
             )
             .unwrap();
         validate(&scene);
+        if name == "revisions/spindle-q137.step.gz" {
+            // quiddity plans two rows the file does not state (the curved end's locations, as
+            // on the v024 shaft; the 2.6-8 step is conveyed by the file's stored 3 from plane 10
+            // to 8 since decision 3, and since 8979d52a's D8 fix 12 is located once, by the
+            // file's 4.75 from 4): they are gaps, so the scene is live, and its one notes block
+            // is keyed by the file's own (renamed) ids.
+            let mut gaps: Vec<_> = scene["specify"]
+                .as_object()
+                .unwrap()
+                .values()
+                .filter(|m| m["status"] != "stated")
+                .map(|m| m["question"].as_str().unwrap())
+                .collect();
+            gaps.sort_unstable();
+            gaps.dedup();
+            assert_eq!(gaps, ["length:planes:0.1-2.6", "length:planes:0.1-4"]);
+            assert_eq!(notes_blocks(&scene).len(), 1, "{name}");
+            continue;
+        }
+        if name == "revisions/presentation_plate.step.gz" {
+            // ADR P11 (D3): this file states every requirement, so the suggestions plan no gap:
+            // the live scene is the file's own, which draws its notes without a block, and
+            // nothing adds a second one.
+            assert!(
+                scene["specify"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .all(|m| m["status"] == "stated")
+            );
+            assert_eq!(scene, cache.scene(&loaded, Some(&analysis), None).unwrap());
+            assert!(notes_blocks(&scene).len() <= 1, "{name}");
+            continue;
+        }
         assert_eq!(notes_blocks(&scene).len(), 1, "{name}");
     }
 }
 
 // #171's ink-box check projects into the callout plane, rather than model Z.
-fn assert_notes_clear(scene: &Value) -> f64 {
+// quiddity 0.7.0-rc.8 places a feature note's callout at its feature, in its own plane; then
+// there is nothing for it to overlap in the block's plane, and the check returns `None`.
+fn assert_notes_clear(scene: &Value) -> Option<f64> {
     use haecceity::geom;
     let blocks = notes_blocks(scene);
     assert_eq!(blocks.len(), 1);
@@ -1219,7 +1482,10 @@ fn assert_notes_clear(scene: &Value) -> f64 {
     let up = geom::cross(normal, along);
     // The regression deliberately uses a Y-normal notes plane, not a Z-normal one.
     assert!(geom::dot(normal, [0., 0., 1.]).abs() < 1e-9);
-    assert!(geom::dot(normal, vector(&plane(feature)["normal"])).abs() > 1. - 1e-8);
+    if geom::dot(normal, vector(&plane(feature)["normal"])).abs() <= 1. - 1e-8 {
+        println!("notes plane {normal:?}: the feature note is in its own plane");
+        return None;
+    }
     let bounds = |g: &Value| {
         let mut b = geom::Bounds::empty();
         for point in g["polylines"]
@@ -1243,13 +1509,11 @@ fn assert_notes_clear(scene: &Value) -> f64 {
         "#171: notes ink overlaps in its plane: {a:?} / {b:?}"
     );
     let required = 2. * feature["text_placements"][0]["height"].as_f64().unwrap();
-    let vertical_gap = a.min[1] - b.max[1];
-    assert!(
-        vertical_gap >= required - 2e-6,
-        "notes gap {vertical_gap} < {required}"
-    );
-    println!("notes plane {normal:?}: clearance={vertical_gap:.6} mm, required={required:.6} mm");
-    vertical_gap / required
+    // quiddity 0.7.0-rc.8 places the feature note beside its feature, not under the block: it
+    // is clear of the block by two capital heights in some direction, not necessarily below.
+    assert!(gap >= required - 2e-6, "notes gap {gap} < {required}");
+    println!("notes plane {normal:?}: clearance={gap:.6} mm, required={required:.6} mm");
+    Some(gap / required)
 }
 
 #[test]
@@ -1277,13 +1541,13 @@ fn rotated_xcaf_plate_notes_are_placed_together_in_their_plane() {
     let mut margins = vec![];
     for loaded in [&original, &rotated] {
         let analysis = api::analyse(loaded).unwrap();
-        let answers = specify_core::rules::with_all_defaults(&analysis, &Map::new()).unwrap();
+        let answers = specify_pmi::rules::with_all_defaults(&analysis, &Map::new()).unwrap();
         let scene = Scene::new(loaded)
             .unwrap()
             .scene_with_state(
                 loaded,
                 Some(&analysis),
-                &specify_core::tolerancing::State {
+                &specify_pmi::tolerancing::State {
                     auto: Some(answers.keys().cloned().collect()),
                     answers,
                     gdt: None,
@@ -1293,10 +1557,9 @@ fn rotated_xcaf_plate_notes_are_placed_together_in_their_plane() {
         validate(&scene);
         margins.push(assert_notes_clear(&scene));
     }
-    assert!(
-        margins[1] >= margins[0] - 1e-6,
-        "rotated margin {margins:?}"
-    );
+    if let [Some(original), Some(rotated)] = margins[..] {
+        assert!(rotated >= original - 1e-6, "rotated margin {margins:?}");
+    }
 }
 
 #[test]
@@ -1307,7 +1570,7 @@ fn an_exact_tap_drill_default_writes_thread_semantics_instead_of_a_clearance_fit
     )
     .unwrap();
     let analysis = api::analyse(&loaded).unwrap();
-    let defaults = specify_core::rules::with_all_defaults(&analysis, &Map::new()).unwrap();
+    let defaults = specify_pmi::rules::with_all_defaults(&analysis, &Map::new()).unwrap();
     assert_eq!(defaults["hole.function:holes:7"], "tapped:M3");
     let scene = Scene::new(&loaded)
         .unwrap()
@@ -1410,62 +1673,72 @@ fn answered_material_keeps_semantic_ids_to_the_pmi_ids() {
 
 #[test]
 fn diff_scenes_keep_editor_ids_and_old_ghost_links() {
-    use specify_core::{revision, rules};
+    use specify_pmi::{revision, rules};
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/revisions");
     for case in ["spindle_pmi", "hole_removed"] {
         let old = part::load(&fixtures.join(format!("{case}.old.step.gz")), None).unwrap();
         let new = part::load(&fixtures.join(format!("{case}.new.step.gz")), None).unwrap();
-        let answers = rules::with_all_defaults(
-            &api::analyse(&old).unwrap(),
-            &json!({"part.material":"steel"})
-                .as_object()
-                .unwrap()
-                .clone(),
-        )
-        .unwrap();
-        // Exercise both the rebuilt answer scene and the file-only scene.
-        for given in [&answers, &Map::new()] {
-            let report = revision::diff_with_options(
-                &old,
-                &new,
-                given,
-                revision::DiffOptions { scenes: true },
+        // Diff reads only the files' PMI (ADR P11): the bare hole_removed revision is written
+        // with its requirements first, so its old file has callouts to ghost.
+        let old = if case == "hole_removed" {
+            let analysis = api::analyse(&old).unwrap();
+            let answers = rules::with_all_defaults(
+                &analysis,
+                &json!({"part.material":"steel"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
             )
             .unwrap();
-            let scenes = report.pmi.scenes.as_ref().unwrap();
-            for scene in [&scenes.old, &scenes.new] {
-                validate(scene);
-                let listed = scene["presentation"]["semantic_ids"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|id| id.as_str().unwrap().to_owned())
-                    .collect();
-                assert_eq!(editor_ids(scene), listed, "{case}");
+            let intent = api::preview(&analysis, &answers).unwrap();
+            let bytes = writer::write_bytes(&old, &intent, Some(&answers))
+                .unwrap()
+                .0;
+            part::load_bytes("hole_removed.old.step", bytes).unwrap()
+        } else {
+            old
+        };
+        let report =
+            revision::diff_with_options(&old, &new, revision::DiffOptions { scenes: true })
+                .unwrap();
+        let scenes = report.pmi.scenes.as_ref().unwrap();
+        for scene in [&scenes.old, &scenes.new] {
+            validate(scene);
+            let listed = scene["presentation"]["semantic_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| id.as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(editor_ids(scene), listed, "{case}");
+        }
+        let mut ghosts = 0;
+        for change in &report.pmi.items {
+            if change.old.is_none() {
+                continue;
             }
-            let mut ghosts = 0;
-            for change in &report.pmi.items {
-                if change.old.is_none() {
-                    continue;
-                }
-                let id = change.old_id.as_deref().unwrap_or(&change.id);
+            let id = change.old_id.as_deref().unwrap_or(&change.id);
+            // The material is no row of the PMI (as in the editor's scene), and has its callout.
+            if id == "part.material" {
+                assert!(
+                    scenes.old["presentation"]["items"][id].is_array(),
+                    "{case}: {id}"
+                );
+            } else {
                 assert!(editor_ids(&scenes.old).contains(id), "{case}: {id}");
-                assert!(scenes.old["specify"][id].is_object(), "{case}: {id}");
-                // Semantic-only requirements need no ink. Every drawn old
-                // requirement must keep its callout and links to old mesh faces.
-                if let Some(items) = scenes.old["presentation"]["items"][id].as_array() {
-                    assert!(!items.is_empty(), "{case}: {id}");
-                    for face in &change.faces.old {
-                        assert!(face.face < old.definition.faces.len(), "{case}: {id}");
-                    }
-                    ghosts += 1;
-                }
             }
-            // Bare hole_removed has no file PMI when no answers are supplied.
-            if case == "spindle_pmi" || !given.is_empty() {
-                assert!(ghosts > 0, "{case}: no old callouts checked");
+            assert!(scenes.old["specify"][id].is_object(), "{case}: {id}");
+            // Semantic-only requirements need no ink. Every drawn old
+            // requirement must keep its callout and links to old mesh faces.
+            if let Some(items) = scenes.old["presentation"]["items"][id].as_array() {
+                assert!(!items.is_empty(), "{case}: {id}");
+                for face in &change.faces.old {
+                    assert!(face.face < old.definition.faces.len(), "{case}: {id}");
+                }
+                ghosts += 1;
             }
         }
+        assert!(ghosts > 0, "{case}: no old callouts checked");
     }
 }
 
@@ -1517,5 +1790,342 @@ fn mixed_resume_preview_keeps_foreign_control_and_replaces_owned_control() {
         scene["specify"]["flatness:extra.1"]["number"],
         before["specify"]["flatness:extra.1"]["number"]
     );
-    assert_eq!(scene["specify"]["flatness:extra.1"]["status"], "answered");
+    // ADR P11 (D3): the replanned control is a gap until it is written.
+    assert_eq!(scene["specify"]["flatness:extra.1"]["status"], "gap");
+}
+
+/// Frozen schema-2 output written before floor ownership (#216). Reopening must
+/// retain editor identities even when recognition grows the hole's defining support.
+#[test]
+fn schema_two_before_floor_ownership_keeps_editor_ids_and_no_false_removal() {
+    use specify_pmi::{resume, revision};
+    let fixtures = common::fixtures().join("revisions");
+    let old = part::load(&fixtures.join("spindle_pmi.old.step.gz"), None).unwrap();
+    let payload = resume::stored(&old.bytes).remove(&0).unwrap();
+    assert_eq!(payload["schema"], 2);
+    assert_eq!(payload["answers"]["hole.function:holes:15"], "tapped:M2");
+    assert_eq!(payload["answers"]["hole.position:holes:15"], "0.2");
+    let analysis = api::analyse(&old).unwrap();
+    let hole = analysis["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["family"] == "holes" && f["faces"].as_array().unwrap().contains(&json!(15)))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let resumed = resume::answers_for(&old).unwrap().unwrap();
+    assert_eq!(resumed[&format!("hole.function:{hole}")], "tapped:M2");
+    assert_eq!(resumed[&format!("hole.position:{hole}")], "0.2");
+    let scene = pmi_scene::pmi_scene(&old.bytes, None).unwrap();
+    let ids = editor_ids(&scene);
+    for prefix in ["thread", "position"] {
+        assert!(ids.contains(&format!("{prefix}:{hole}")), "{ids:?}");
+    }
+    let report =
+        revision::diff_with_options(&old, &old, revision::DiffOptions { scenes: true }).unwrap();
+    assert!(report.pmi.items.is_empty(), "{:?}", report.pmi.items);
+    let scenes = report.pmi.scenes.unwrap();
+    assert_eq!(editor_ids(&scenes.old), ids);
+    assert_eq!(editor_ids(&scenes.new), ids);
+}
+
+/// A plate Specify wrote with `fill`: its scene cache, and the analysis of it.
+fn written_plate(fill: Value) -> (part::LoadedPart, Value, Scene) {
+    let bytes = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/parts/plate.step"),
+    )
+    .unwrap();
+    let list = json!({"fill": fill}).to_string();
+    let saved = writer::apply::apply_bytes("plate.step", bytes, None, &list)
+        .unwrap()
+        .bytes;
+    let loaded = part::File::of_bytes(Path::new("stated.step"), saved)
+        .unwrap()
+        .load(None)
+        .unwrap();
+    let analysis = api::analyse(&loaded).unwrap();
+    let scene = Scene::new(&loaded).unwrap();
+    (loaded, analysis, scene)
+}
+
+/// Each `collection` row of `scene` whose question is `question`: its id, status, number and value.
+fn rows_of(scene: &Value, collection: &str, question: &str) -> Vec<(String, Value, Value, Value)> {
+    scene["pmi"]["pmi"][collection]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| {
+            let id = row["id"].as_str()?;
+            let meta = &scene["specify"][id];
+            (meta["question"] == question).then(|| {
+                (
+                    id.to_string(),
+                    meta["status"].clone(),
+                    meta["number"].clone(),
+                    row["value"].clone(),
+                )
+            })
+        })
+        .collect()
+}
+
+// Paul, 2026-11-29: a held change of what the file states is drawn as its new value, unsaved
+// (planned, `gap`), not the file's; what it replaces is not drawn, and what it keeps stays stated.
+#[test]
+fn a_change_of_a_stated_row_draws_its_new_value_unsaved_and_not_the_files() {
+    let position = "hole.position:holes:12";
+    let (loaded, analysis, scene) = written_plate(json!({
+        "datum.A": [2], "datum.B": [1], "datum.C": [0],
+        "hole.function:holes:12": "tapped:M5", position: "0.2",
+    }));
+    let draw = |answers: Value| {
+        let answers = answers.as_object().unwrap().clone();
+        let drawn = scene
+            .scene(&loaded, Some(&analysis), Some(&answers))
+            .unwrap();
+        validate(&drawn);
+        drawn
+    };
+    let magnitude = |value: &Value| value["magnitude"]["quantity"]["length"]["value"].clone();
+    // Saved: the file's ⌀0.2, stated, as before.
+    let file = draw(json!({}));
+    let stated = rows_of(&file, "tolerances", position);
+    assert_eq!(stated.len(), 1);
+    assert_eq!(stated[0].1, "stated");
+    assert_eq!(magnitude(&stated[0].3), "0.2");
+    // Changed to ⌀0.17: that one position, planned, with the number Save keeps for it.
+    let changed = draw(json!({ position: "0.17" }));
+    let tolerances = rows_of(&changed, "tolerances", position);
+    assert_eq!(tolerances.len(), 1, "{tolerances:?}");
+    assert_eq!(magnitude(&tolerances[0].3), "0.17");
+    assert_eq!(tolerances[0].1, "gap");
+    assert_eq!(
+        tolerances[0].2, stated[0].2,
+        "a change of limits keeps its number"
+    );
+    assert!(
+        changed["presentation"]["items"][&tolerances[0].0]
+            .as_array()
+            .is_some_and(|g| !g.is_empty()),
+        "the new value is drawn"
+    );
+    // Its basic dimensions stand: stated, as the file has them.
+    let basic = rows_of(&changed, "dimensions", position);
+    assert_eq!(basic.len(), 2);
+    assert!(basic.iter().all(|row| row.1 == "stated"));
+    assert_eq!(basic, rows_of(&file, "dimensions", position));
+    // The rest of the file is as it was.
+    assert_eq!(
+        rows_of(&changed, "threads", "hole.function:holes:12"),
+        rows_of(&file, "threads", "hole.function:holes:12")
+    );
+    // After Save it is the file's ⌀0.17, stated.
+    let saved = writer::apply::apply(
+        &loaded,
+        &specify_pmi::edits::read(
+            &json!({"change": {position: {"to": "0.17", "expect": "0.2"}}}).to_string(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let reopened = pmi_scene::pmi_scene(&saved.bytes, None).unwrap();
+    let after = rows_of(&reopened, "tolerances", position);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].1, "stated");
+    assert_eq!(after[0].0, tolerances[0].0);
+    assert_eq!(magnitude(&after[0].3), "0.17");
+    // Changed to none: the position goes with its basic dimensions, as Save takes them out.
+    let none = draw(json!({ position: "none" }));
+    assert!(rows_of(&none, "tolerances", position).is_empty());
+    assert!(rows_of(&none, "dimensions", position).is_empty());
+    // The file's own value is no change.
+    assert_eq!(draw(json!({ position: "0.2" }))["specify"], file["specify"]);
+}
+
+#[test]
+fn a_change_of_a_stated_fit_draws_the_new_fit_unsaved() {
+    let function = "hole.function:holes:9";
+    let (loaded, analysis, scene) = written_plate(json!({
+        "datum.A": [2], "datum.B": [1], "datum.C": [0], function: "fit:H7",
+    }));
+    let answers = json!({ function: "fit:H8" }).as_object().unwrap().clone();
+    let changed = scene
+        .scene(&loaded, Some(&analysis), Some(&answers))
+        .unwrap();
+    validate(&changed);
+    // The fit is drawn once. Its bookkeeping attributes (`specify pmi origin`, `specify
+    // dimension plan`) carry its question too, as in a file that stores answers (#310), but
+    // they are no fit.
+    let fits: Vec<_> = changed["pmi"]["pmi"]["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &changed["specify"][row["id"].as_str().unwrap()])
+        .filter(|m| m["question"] == function)
+        .collect();
+    assert_eq!(fits.len(), 1, "{fits:?}");
+    assert_eq!(fits[0]["notation"], "⌀8 H8");
+    assert_eq!(fits[0]["status"], "gap");
+    assert!(
+        !changed["specify"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|m| m["notation"] == "⌀8 H7"),
+        "the file's H7 is not drawn beside it"
+    );
+}
+
+/// #395: NIST CTC-02's datum target symbols are shown as their datums are, each on the faces
+/// haecceity reports its target on (A1 to A3 on 411, B1 to B4 on 4, 19, 6 and 13, C1 on 18, K1
+/// on 635): placed on points, A's, B's and C's targets name no face of their own.
+#[test]
+fn ctc02_datum_targets_show_with_their_datum_on_their_faces() {
+    let loaded = part::load(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/nist/nist_ctc_02_asme1_ap242.stp.gz"),
+        None,
+    )
+    .unwrap();
+    let analysis = api::analyse(&loaded).unwrap();
+    let answers = json!({"part.material":"6061-T6"})
+        .as_object()
+        .unwrap()
+        .clone();
+    for answers in [None, Some(&answers)] {
+        let scene = Scene::new(&loaded)
+            .unwrap()
+            .scene(&loaded, Some(&analysis), answers)
+            .unwrap();
+        let mut seen = Vec::new();
+        for d in scene["pmi"]["pmi"]["datums"].as_array().unwrap() {
+            let datum = &scene["specify"][d["id"].as_str().unwrap()];
+            for t in d["value"]["targets"].as_array().unwrap() {
+                let t = t.as_str().unwrap();
+                let meta = &scene["specify"][t];
+                assert_eq!(meta["datum"], d["id"], "{t}");
+                assert_eq!(meta["status"], datum["status"], "{t}");
+                assert_eq!(meta["question"], datum["question"], "{t}");
+                assert!(meta.get("number").is_none(), "{t}");
+                let target = scene["pmi"]["pmi"]["datum_targets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|x| x["id"] == t)
+                    .unwrap();
+                seen.push(format!(
+                    "{}{} {}",
+                    d["value"]["label"].as_str().unwrap(),
+                    target["value"]["number"],
+                    meta["faces"]
+                ));
+            }
+        }
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                "A1 [411]", "A2 [411]", "A3 [411]", "B1 [4]", "B2 [19]", "B3 [6]", "B4 [13]",
+                "C1 [18]", "K1 [635]"
+            ]
+        );
+    }
+}
+
+/// Every item of a Specify-written file's scene that has an interview status names its question
+/// (#310), from the file and live: the fit's bore diameter, the positions and the part's process
+/// with every suggestion accepted (answers stored), and part notes, the general tolerance and
+/// added tolerances written by `fill` alone (no answer stored that writes PMI, ADR P11), so a
+/// host can link each back to its row or `file_pmi` entry.
+#[test]
+fn every_item_with_a_status_names_its_question_in_a_written_files_scene() {
+    use specify_pmi::{edits, writer::apply::apply};
+    let bare = plate();
+    let analysis = api::analyse(&bare).unwrap();
+    let pattern = analysis["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["family"] == "hole_patterns")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let position = format!("hole.position:{pattern}");
+    let filled = ["hole.function:holes:9", position.as_str(), "part.locating"];
+    let suggested: Vec<&str> = analysis["table"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["state"] == "gap" && !r["suggestion"].is_null())
+        .map(|r| r["id"].as_str().unwrap())
+        .filter(|id| !id.starts_with("location:") && !filled.contains(id))
+        .collect();
+    let lists = [
+        json!({
+            "fill": {
+                "part.material": "6061-T6",
+                "part.locating": "position tolerances",
+                "hole.function:holes:9": "fit:H7",
+                position.clone(): "0.05",
+            },
+            "accept_suggestions": suggested,
+        }),
+        json!({"fill": {"part.notes": ["DEBURR ALL EDGES"]}}),
+        json!({"fill": {
+            "part.material": "6061-T6",
+            "part.general_tolerance": "ISO 2768-m",
+            "part.notes": ["DEBURR ALL EDGES"],
+        }}),
+        json!({"fill": {"extra.1": {"kind": "flatness", "faces": [1], "value": "0.02"}}}),
+        json!({"fill": {
+            "part.material": "6061-T6",
+            "part.general_tolerance": "ISO 2768-m",
+            "datum.A": [0],
+            "extra.3": {"kind": "parallelism", "faces": [1], "datums": ["A"], "value": "0.05"},
+            "hole.function:holes:9": "fit:H7",
+        }}),
+    ];
+    for list in lists {
+        let written = apply(&bare, &edits::parse_value(list.clone()).unwrap())
+            .unwrap_or_else(|f| panic!("{list}: {f:#?}"));
+        let saved = part::load_bytes("saved.step", written.bytes).unwrap();
+        let reopened = api::analyse(&saved).unwrap();
+        let scene = Scene::new(&saved).unwrap();
+        let resumed = api::with_stored(&reopened, &Map::new());
+        for (name, shown) in [
+            ("file", scene.scene(&saved, Some(&reopened), None).unwrap()),
+            (
+                "live",
+                scene
+                    .scene(&saved, Some(&reopened), Some(&resumed))
+                    .unwrap(),
+            ),
+        ] {
+            let mut statused = 0;
+            for rows in shown["pmi"]["pmi"].as_object().unwrap().values() {
+                for row in rows.as_array().into_iter().flatten() {
+                    let id = row["id"].as_str().unwrap();
+                    let meta = &shown["specify"][id];
+                    if meta.get("status").is_some() {
+                        statused += 1;
+                        assert!(
+                            meta["question"].is_string(),
+                            "{list}\n{name}: {id} has a status but no question: {meta}"
+                        );
+                    }
+                }
+            }
+            let least = if list.get("accept_suggestions").is_some() {
+                10
+            } else {
+                0
+            };
+            assert!(
+                statused > least,
+                "{list}\n{name}: {statused} items with a status"
+            );
+        }
+    }
 }

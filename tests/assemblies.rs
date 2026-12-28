@@ -1,4 +1,4 @@
-//! Assemblies on haecceity's part API (specify-core-rust #2, slice 2 of the assemblies design;
+//! Assemblies on haecceity's part API (specify-pmi #2, slice 2 of the assemblies design;
 //! decisions D1, D3 and D4 of 2026-10-15), on `parts/assembly.step` (a plate, and a pin placed
 //! twice; byte-identical to the editor's `scripts/fixtures/assembly.step`):
 //!
@@ -19,10 +19,10 @@ use haecceity::p21::Document;
 use haecceity::pmi;
 use haecceity::step::read_part_definitions;
 use serde_json::{Map, Value, json};
-use specify_core::api;
-use specify_core::part::{self, File, LoadError};
-use specify_core::resume::{answers_for, stored};
-use specify_core::writer::WriteError;
+use specify_pmi::api;
+use specify_pmi::part::{self, File, LoadError};
+use specify_pmi::resume::{answers_for, stored};
+use specify_pmi::writer::WriteError;
 
 const PLATE: usize = 0;
 const PIN: usize = 1;
@@ -33,7 +33,7 @@ fn assembly() -> PathBuf {
 
 fn temp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir()
-        .join("specify-core-assemblies-tests")
+        .join("specify-pmi-assemblies-tests")
         .join(format!("{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -99,14 +99,19 @@ fn parts_are_listed_by_index_with_name_and_product_id() {
                 "faces",
                 "instances",
                 "placements",
-                "written"
+                "written",
+                "same_as",
+                "faces_of_first"
             ]
         );
+        // The plate and the pin are different parts (#150).
+        assert_eq!(value["same_as"], json!(null));
+        assert_eq!(value["faces_of_first"], json!(null));
         assert_eq!(value["product_id"], json!(summary.product_id));
         assert_eq!(value["written"], json!(false));
     }
 
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_specify-core"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_specify-pmi"))
         .arg("parts")
         .arg(assembly())
         .output()
@@ -116,13 +121,15 @@ fn parts_are_listed_by_index_with_name_and_product_id() {
     assert_eq!(cli, Value::Array(api));
 }
 
-/// `got` equals `want` field for field, numbers within 1e-12 mm: the base was captured on
-/// macOS, and other platforms' libm can move a frame origin by a few 1e-17.
+/// `got` equals `want` field for field, numbers within 1e-12 (relative above 1): the base was
+/// captured on macOS, and other platforms' libm or boundary summation can move a number by a
+/// few ULPs.
 fn assert_same(got: &Value, want: &Value, at: &str) {
     match (got, want) {
         (Value::Number(a), Value::Number(b)) => {
             let (a, b) = (a.as_f64().unwrap(), b.as_f64().unwrap());
-            assert!((a - b).abs() <= 1e-12, "{at}: {a} != {b}");
+            let tol = 1e-12 * a.abs().max(b.abs()).max(1.0);
+            assert!((a - b).abs() <= tol, "{at}: {a} != {b}");
         }
         (Value::Array(a), Value::Array(b)) => {
             assert_eq!(a.len(), b.len(), "{at}: length");
@@ -154,6 +161,16 @@ fn a_part_is_analysed_as_before_from_one_read() {
     // quiddity #123 adds the pin's whole turned-body classification. The captured
     // base includes that one record; every face, feature and PMI field stays checked.
     // #75 adds the complete typed shared-planner input to both frozen analyses.
+    // #216 adds the pin hole's floor: holes:3.5 owns [3,5]; raw planner evidence also grows; written carriers stay bore-only.
+    // quiddity 0.7.0 adds the planner input's curved `ends`, each depth's `start` faces and the
+    // pin's step-level shoulder (plane 2).
+    // Row 2.5 adds quiddity's datum candidates (`datum_candidates`) to both.
+    // Row 1.10 adds each hole record's `bore_faces`; quiddity stage23's planner input adds
+    // sizes, contracts, positioned, inclined, step floors, hole carriers/ends/stage and end
+    // tangents, and defers the pin's envelope per dimension.
+    // quiddity 8f87ce25 adds the planner input's `inclined_levels` (empty for both parts).
+    // quiddity 0.7.1-rc.2 (#545): each plane shoulder of the pin's turned profile runs from low to
+    // high radius; the base's four shoulder segments are swapped by hand, nothing else differs.
     let base: Value = serde_json::from_str(
         &std::fs::read_to_string(
             common::fixtures()
@@ -175,23 +192,28 @@ fn a_part_is_analysed_as_before_from_one_read() {
     .unwrap();
     for k in [PLATE, PIN] {
         let want = &base[k.to_string()];
-        let bom = serde_json::to_value(&specify_core::bom::read(&file).unwrap()[k]).unwrap();
+        let bom = serde_json::to_value(&specify_pmi::bom::read(&file).unwrap()[k]).unwrap();
         let legacy = |mut analysis: Value, at: &str| {
-            // For #79 the only additive analysis field is the sourced BOM row.
-            // Keep comparing every pre-existing key, value and ordering to the old capture.
-            let difference = common::Difference {
-                case: format!("parts/assembly#{k}"),
-                path: "bom".into(),
-                python: None,
-                rust: analysis.get("bom").cloned(),
-            };
-            assert!(
-                common::explained(&["analysis"], &[difference]).is_empty(),
-                "unrecorded BOM addition"
+            // Compare the per-part geometry unit and the BOM separately from the old capture.
+            assert_eq!(
+                analysis
+                    .as_object_mut()
+                    .unwrap()
+                    .shift_remove("declared_length_unit"),
+                Some(json!("millimetre"))
             );
+            // Keep comparing every pre-existing key, value and ordering to the old capture.
             assert_eq!(
                 analysis.as_object_mut().unwrap().shift_remove("bom"),
                 Some(bom.clone())
+            );
+            // ADR P11: analyses carry the feature table, an additive key.
+            assert!(
+                analysis
+                    .as_object_mut()
+                    .unwrap()
+                    .shift_remove("table")
+                    .is_some()
             );
             assert_same(&analysis, want, at);
         };
@@ -259,8 +281,12 @@ fn parts_written_alone_in_memory_keep_each_others_answers() {
         let intent = api::apply(&analysis, &answers(k), true).unwrap();
         let datums = json!(intent.datums.len());
         let (out, report) =
-            api::write_bytes(bytes.to_vec(), &[(intent, Some(answers(k)))]).unwrap();
-        assert_eq!(report.output, PathBuf::from(api::IN_MEMORY));
+            common::whole_intent::write_bytes(bytes.to_vec(), &[(intent, Some(answers(k)))])
+                .unwrap();
+        assert_eq!(
+            report.output,
+            PathBuf::from(common::whole_intent::IN_MEMORY)
+        );
         assert!(!report.written.is_empty());
         (out, datums)
     };
@@ -296,7 +322,8 @@ fn parts_written_alone_in_memory_keep_each_others_answers() {
     for k in [PLATE, PIN] {
         assert_eq!(
             answers_for(&file.load(Some(k)).unwrap()).unwrap(),
-            Some(answers(k)),
+            // ADR P11: stored are the answers that leave no PMI behind.
+            Some(specify_pmi::feature_table::storable(&answers(k))),
             "part {k}"
         );
     }
@@ -314,7 +341,7 @@ fn parts_written_alone_in_memory_keep_each_others_answers() {
     let analysis = api::analyse_file(&start, Some(PLATE)).unwrap();
     let intent = api::apply(&analysis, &answers(PLATE), true).unwrap();
     let out = dir.join("out.step");
-    api::write_parts(&start, &[(intent, Some(answers(PLATE)))], &out).unwrap();
+    common::whole_intent::write_parts(&start, &[(intent, Some(answers(PLATE)))], &out).unwrap();
     assert_eq!(std::fs::read(&out).unwrap(), after_plate);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -339,9 +366,12 @@ fn an_assembly_with_no_part_chosen_is_refused_naming_its_parts() {
     let analysis = api::analyse(&file.load(Some(PIN)).unwrap()).unwrap();
     let mut intent = api::apply(&analysis, &answers(PIN), true).unwrap();
     intent.binding["part"] = json!(5);
-    match api::write_bytes(bytes, &[(intent, Some(answers(PIN)))]) {
+    match common::whole_intent::write_bytes(bytes, &[(intent, Some(answers(PIN)))]) {
         Err(api::Error::Write(WriteError::Invalid(m))) => {
-            assert_eq!(m, format!("{} has no part 5", api::IN_MEMORY))
+            assert_eq!(
+                m,
+                format!("{} has no part 5", common::whole_intent::IN_MEMORY)
+            )
         }
         other => panic!("not refused: {other:?}"),
     }

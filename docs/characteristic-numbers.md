@@ -41,11 +41,14 @@ It uses the existing CAx-IF UDA `AttributeSet` route, on that part's product def
 one text item named **`history`**. Its compact JSON is:
 
 ```json
-{"schema":2,"faces":"<resume schema-2 face fingerprint>","high_water":7,"entries":[{"key":{"role":"size","kind":"dimension","type":"Size_Diameter","faces":[9],"reference":[]},"number":3}]}
+{"schema":2,"faces":"<resume schema-2 face fingerprint>","high_water":7,"entries":[{"key":{"role":"size","kind":"dimension","type":"Size_Diameter","faces":[9],"reference":[]},"number":3}],"retired":[1,2,4,5,6,7]}
 ```
 
 `high_water` is the greatest number ever allocated, including retired requirements. Entries
-are the current requirements, not a list of reusable numbers. The key describes requirement
+are the current requirements, not a list of reusable numbers. `retired` lists the numbers
+allocated once and no longer any requirement's (written from 0.3.0; a history without it counts
+every number below `high_water` that no entry holds as retired), so `carry` can keep an older
+revision's number that is free here and was never retired. The key describes requirement
 kind/type, target role and face support; readers use `ID_ATTRIBUTE` instead of interpreting it. Values, modifiers, zones and notation are not
 identity. A replace carries the history even when all requirements are removed.
 An additive write retains earlier snapshots; the last snapshot is current and its counter
@@ -88,11 +91,11 @@ the read API; changing an upstream variant's Rust spelling cannot change a key.
 
 A planned dimension appends `|planner:` to its base role, followed by
 `measure=<stated measurement role>` for a size (e.g. `measure=bore.depth`), or
-`axis=x`, `axis=y`, `axis=z` for a location. Measurement roles are literal planner
+`axis=x`, `axis=y`, `axis=z` for a location along a principal axis, or `axis=normal` for one
+along an inclined plane's normal. Measurement roles are literal planner
 measurement names, not its generated requirement IDs. An optional suffix describes
 the structural pattern role: `;pattern=first`, `;pattern=centre`, `;pattern=pitch`.
-Neither pattern counts nor pitch interval counts enter identity. An out-of-domain
-axis is spelled `unknown`; valid planner locations use axes 0–2.
+Neither pattern counts nor pitch interval counts enter identity.
 
 For example, an H7 hole fit and an h6 shaft fit both use `Size_Diameter`; `6H`/`6g`
 thread classes, `ISO 2768-m`, `qualifier=max`, `pattern=6x`, nominal/tolerance values,
@@ -103,14 +106,30 @@ an old `specification:"0.200000000|[MaximumMaterialRequirement]|..."` becomes
 `role:"feature"`. A unique requirement keeps its number across either edit.
 Temporary matching hints compare typed values and are never serialized.
 
+A Specify-authored `Size_CurveLength` with planner measure `*.depth` retains its
+number when rewritten as `Location_LinearDistance`. Migration matches the exact
+measurement role and the original hole support, with the same unique two-way
+matching rule; the location's new entry/bottom aspects do not retire that depth.
+The new history records the real location type and endpoints. Unmarked foreign
+PMI and genuine curve-length measures do not receive this exception.
+
+The authored curve-length depth is matched before ordinary location/support
+fallback. If a legacy General plane span also states that depth (CTC-04), its
+number retires with a conveyed-by-depth reason; the depth keeps its own number.
+An unresolved depth is omitted with a `not_written` reason. On resume its number
+therefore retires and is never reused. We do not fall back to `curve length`:
+that would again describe the straight depth as a length along a curve. Resolving
+the geometry later creates a new characteristic above the high-water mark.
+
 ## Allocation and carry
 
 The **first allocation is in inspection order**, consecutively 1…N without gaps on a
 part with no reserved numeric ids. Later allocations append above `high_water`, even if
 an added characteristic would sort first geometrically. Existing numbers always win,
 including files numbered in category order by the 0.1.3-era writer. Reordering, adding or
-removing another requirement does not compact the numbers. A removed number is retired
-permanently; reintroducing that requirement later receives a new number.
+removing another requirement does not compact the numbers. An explicit `items.remove`
+permanently retires the number, including when the same edit list fills the resulting
+gap. A `change` to a value on the same measurement retains its number.
 
 The first-allocation rule is:
 
@@ -156,6 +175,10 @@ The first-allocation rule is:
    This includes a part default finish and whole-part controls. Face textures, threads
    and knurls participate by position; they are not collected at the end by category.
 
+Planned hole depths retain their underlying cylindrical quantity's bounds, view
+and size tie rank for this sort. Changing their STEP form to a linear location
+between endpoint aspects does not renumber unrelated requirements.
+
 Only a first allocation with `high_water == 0` uses this sort. Subsequent writes match all
 existing requirements first, then append unmatched ones in the existing semantic model
 order above the counter. Read APIs retain their semantic array order for compatibility;
@@ -173,15 +196,19 @@ answer resume: this accommodates quiddity adding defining faces after an upgrade
 or missing correspondence is not guessed; those numbers are retired, while the high-water
 mark survives.
 
-`revision::diff` uses its existing quiddity fingerprints/face correspondence to map the old
-numbered supports to the revised part. Its returned `answers` (including CLI `answers.json`
-and WASM `diff.report.answers`) contains an opaque `_specify_characteristic_numbers` member
-when the old file has number history. **Keep that member with the returned answers** when
-applying/writing the revision. The ordinary writer verifies its target geometry fingerprint,
-uses the carried history and consumes the member; it does not store it among user answers.
-The next resume reads the freshly written entity numbers and current high-water mark.
-Once the destination has its own history, that history takes precedence over stale revision
-transport, so reusing external answers cannot reset its counter or resurrect retired numbers.
+`revision::diff` reads each file's numbers from its own PMI. It uses its quiddity
+fingerprints/face correspondence to map the old numbered supports to the revised part, and
+pairs requirements by number only where the new file's history continues that mapped
+snapshot (docs/diff.md). It returns no answers, so no `_specify_characteristic_numbers`
+transport (ADR P11). `carry OLD NEW -o OUT` ([carry.md](carry.md)) carries the history with
+the same mapping: a requirement it carries keeps OLD's number, and the history's high-water
+mark keeps OLD's retired numbers (and those of requirements not carried) from being reused.
+The ordinary writer still accepts that member: it verifies its target
+geometry fingerprint, uses the carried history and consumes the member; it does not store it
+among user answers. Once the destination has its own history, that history takes precedence:
+its numbers stand, a carried number is used only where it is free there and neither history
+retired it, and the high-water mark becomes the larger of the two, so transport cannot reset
+the counter or resurrect a number either history retired.
 No separate number-matching operation is needed in a drawing or CSV consumer.
 
 An Add-mode write preserves imported PMI byte for byte. Existing numeric characteristic ids
@@ -203,8 +230,8 @@ text notes and caller metadata are settings rather than individual inspection ch
   JSON omits `number` when absent. Numbered thread/knurl/finish rows are kept distinct instead
   of aggregating different requirements of the same kind. A default part texture is in the
   authoritative `characteristics` list even though it has no face-note row.
-- WASM `IntentEngine.snapshot().analysis` exposes the same list, and `writePmi` and `diff`
-  use the same writer and carry path. JavaScript signatures are unchanged.
+- WASM `IntentEngine.snapshot().analysis` exposes the same list, `edit` applies an edit list
+  with the same writer, and `diff` reads the same numbers from each file.
 
 For #95, history schema 2 replaces the value-sensitive `specification` field with a
 structural `role` (size/location, feature/dimension/relation/whole part, or datum). Schema 1
@@ -302,3 +329,21 @@ Scene labels for a characteristic that appears in GENERAL NOTES use
 can be shared across requirements: their titles, text cells and graphic ids identify
 the complete render-once block, not an individual characteristic. Number allocation
 and characteristic identities continue to use semantic roots and supports.
+
+## Numbers in the 3D view
+
+The editor's 3D PMI view draws each callout's number as a balloon. It reads the number from
+`pmiScene`'s `specify[item].number`, never from its own allocation: for the file's own PMI that is the
+`ID_ATTRIBUTE`, and for a callout not yet saved it is the number the writer will assign to it on Save
+(the same history walk), so the balloon does not change when the file is saved.
+A suggestion shown but not kept is not written by Save, so it has no number: the review state's
+`suggested` lists those questions, and the scene numbers the other requirements as the writer numbers
+the answers without them.
+Every layout keeps a clear space of 3.4 × 2 text heights beside each callout's text start, with the
+label standing at the space's end, and asks for the same space when it writes and reads a file back
+(quiddity#435). The balloon stands in the centre of that space, at the space's text size, so it is in
+the same place and the same size before Save and after Save and reopen. A callout with no space (one
+the engine did not lay out) has its balloon placed beside it by the view's own search.
+The characteristics table uses the same planned numbers before Save. A saved requirement that carries
+the provenance marker also has `specify[item].written: true`, which the layout reads so the callout is
+drawn as it was before it was saved.

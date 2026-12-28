@@ -1,5 +1,131 @@
 # Questions for the maintainer
 
+## Superseded in 0.3.0 (ADR P11): the file is the only copy
+
+The two decisions below this note (2026-11-18, conflicts on reopening; and how the answers that
+write no PMI resume) describe 0.2.x. In 0.3.0 the file's PMI is the state, whoever wrote it:
+there are no conflicts, no `keep`, no `resume.present` and no `resume.foreign`; `existing` is the
+file's whole PMI, Specify's included, and `analyse` adds the feature table (`table`). Only
+answers that leave no PMI behind are stored: decided none, choices that are not requirements,
+and hole locations left general (listed as `no_pmi`; files saved before #339 also listed
+general sizes omitted on datum faces there, which now reopen open). See
+[answers](answers.md#reopening-a-file-the-file-is-the-only-copy).
+
+## Decision (2026-11-18): reopening a file Specify wrote, the PMI is the truth (ADR P9 §3)
+
+Stored answers resume only where the file's PMI agrees; the file's additions are `existing`,
+and a stored answer the file changed or removed is `resume.conflicts: [{id, stored, file}]`
+(`file: null` when removed), with an analysis warning each. Built as described in
+answers.md in 0.2.x. Decisions made in
+building it:
+
+- **Shape of the question.** `review` (and WASM `review`, MCP `open`/`questions`) adds
+  `conflicts`, only when there are undecided ones: each `{id, kind: "conflict", text, stored,
+  file, choices: [{choice: "keep", label}, {choice: "restore", label, answer}]}`. They are not
+  in `questions` or `open`, so they never block a write; the question they stand for is not
+  asked until decided.
+- **How a decision is recorded.** Restore = answer the question (with `stored`); keep = list
+  the id in the answers' `_specify.keep`. Either decides it. A kept requirement is written
+  without Specify's provenance marker, so it stays the file's own on every reopening; a kept
+  removal (no requirement to unmark) is stored in the payload's `kept` list instead.
+- **What is compared.** The stored answers' preview and, when that disagrees, their plan with
+  every default taken (files written with defaults merge requirements, e.g. one location
+  dimension to a hole and a pattern): an answer resumes when either plan states its
+  requirements as the file does.
+- **Defaults written but not stored** (every file written with accepted defaults before P9's
+  approved defaults) read back as present, not open questions and not conflicts, but in
+  `resume.present: {id: value}` (the rules take each as the question's answer unless the
+  answers give one) rather than in `existing` as the brief proposed. Tried first as
+  `existing`: a defaulted requirement then became foreign PMI whose question is no longer
+  asked, so it could not be changed (`a_resumed_files_thread_can_be_answered_away`), and
+  every rewrite of a defaulted file had to keep it beside the rewritten PMI, which restated
+  datums and planner dimensions (characteristic numbering and datum-letter refusals) and lost
+  the byte-identical unchanged rewrite. A default the file states differently is `existing`.
+- **Answers that write no PMI** (maintainer, 2026-11-19). After comparison succeeds, a
+  stored face answer can resume when every file item on its target faces has the same kind,
+  faces, value and tolerance as an item in the stored answers' plan or in the available
+  plan with remaining defaults accepted. Datum questions check both sets of faces for the
+  same datum letter. Part settings check each file entry against the stored answer,
+  regardless of authorship. Ordinary #204 rules handle withheld answers and ask questions
+  left open. Withholding creates no conflict. If comparison fails, Specify withholds the
+  saved answers and protects the readable file PMI. Saves carry withheld answers for
+  reevaluation. A CLI edit list stores a decision that leaves no PMI when its ID is explicitly filled or named in `accept_suggestions`.
+
+
+## Decision (2026-11-02): limit dimensions and combined ISO 2768 classes
+
+Size and distance answers (`extra.<id>` with `kind: "size"` or `"distance"`) accept
+absolute lower/upper limits: `"9.8/10.2"`. Bounds must be finite and strictly increasing.
+Unsigned slash pairs are limits; signed bounds use `"limits:-10.2/-9.8"` (the prefix
+also accepts positive bounds). Existing `±0.05`, `+-0.05`, `+/-0.05`, `0.05`, and signed
+deviation pairs such as `+0.1/-0`, `-0.05/-0.1` keep their meanings. Hyphen and en-dash
+ranges are refused to avoid ambiguity with signed deviations and negative bounds.
+Limits stay `DimTolerance::Limits` in STEP. Write reports use `9.8/10.2`; scene
+`specify[id].notation`, editor labels and diff/Markdown text use haecceity's drawn form
+`9.8 - 10.2` (diameters `⌀9.8 - ⌀10.2`). ± answers stay deviations.
+
+A distance runs from `reference` to `faces`. The reference is flat, coplanar faces, or one hole's,
+boss's or bore's axis (#421); the faces are a parallel flat level, or one hole's axis. Between
+two axes it is their centre distance, written as an AP242 location between the two features:
+`{"kind": "distance", "reference": [6], "faces": [7], "value": "±0.01"}`. The nominal is always
+the model's; the value gives only its tolerance or limits.
+
+`part.general_tolerance` offers the four plain `ISO 2768-f/m/c/v` classes and all twelve
+combinations of f/m/c/v with H/K/L, for example `"ISO 2768-mK"`. The default remains
+`"ISO 2768-m"`. Typed `mK` is accepted as `ISO 2768-mK`. STEP stores the combined class
+text and haecceity recognises its geometric class. Linear defaults still use the existing
+ISO 2768-1 table for the first letter. Specify has no ISO 2768-2 tables, so H/K/L adds
+no numeric geometric defaults; explicitly answered geometric tolerances keep their values.
+
+**A general tolerance given as a block** (#228; proposal specify-0.3.0, Paul's decisions of
+2026-11-21). A drawing that names no ISO class, such as an inch shop drawing, states its general
+tolerance by decimal places, often with fractions and angles. `part.general_tolerance` takes that
+block as one line of text, lines separated by `,`, `;` or `·`, and shows it back in one spelling
+(`choices::interpret`; an answers file may hold it as typed):
+
+| Typed | Read as |
+| --- | --- |
+| `.XX ±.01, .XXX ±.005, fractions ±1/64, angles ±1°` | `.XX ±.01 · .XXX ±.005 · ±1/64 · angles ±1°` |
+| `.XXX ±.005 in, angular ±1°` | `.XXX ±.005 · angles ±1°` |
+| `X ±0.5, X.X ±0.2, X.XX ±0.05, angles ±0°30'` | `X ±0.5 · X.X ±0.2 · X.XX ±0.05 · angles ±0°30′` |
+
+A valid block keeps free-text lines, such as `Break all sharp edges`, in its note. If a
+line resembles a tolerance and the table cannot represent it, the write report warns.
+A block with no readable tolerance, duplicate numeric entries, or contradictory units
+is refused with a reason. Units are stored as stated
+and never converted: a unit written on a line (`in`, `"`, `mm`) is the block's; else inch notation
+(`.XX`) or a fraction means inches; else the block is in the file's length unit. The notation
+decides, not how the tolerance is spelled: `X.XX ±.01` in a millimetre file is ±0.01 mm. No
+decimal places is `X` in both systems (`X ±.5`, `X ±0.5`); it is inches when the block also has an
+inch-notation line or a fraction, or says `in`, and otherwise the file's unit. The block is
+shown back, and its row read, naming the unit whenever the notation alone does not imply it
+(`X ±.5 in` in a millimetre file, `X ±0.5 mm` in an inch file).
+
+In the file the decimal-place lines are AP242's `default_tolerance_table`, one
+`default_tolerance_table_cell` per line: its `significant number of digits`, its `plus minus
+tolerance value` in the block's unit, and a `cell description` with the line as stated. A cell
+needs a number of digits or a range (WR3), so fractions and angles go, as stated, in the general
+tolerance note beside the table (the part's `semantic text` with a `general tolerance` item, lines
+separated by `; `, minutes as `'`, as PMI fonts draw them). Nothing else is written: no ISO class,
+and no dimension. Nothing is worked out from the block either. (The 'default tolerances'
+representation the table relates to carries an empty `tolerance class` item: haecceity writes it,
+as the PMI practice's §4.1 Figure 3 does when only a table applies, and a representation needs at
+least one item. It states no class, and reads as none.)
+
+On reopening, the General tolerance row joins the table cells and note lines with a
+canonical ` · `. STEP stores the cells and note separately and carries no record of
+the separators the author typed. The note retains each free-text line's wording.
+Replaying the typed block leaves the file unchanged. A range cell reads `0.5 to 6 ±0.1`
+and an asymmetric cell reads `X.X +0.3/-0.1`. A stated tolerance refuses `none` and
+fills with a different value. Use an edit list's `change` of `part.general_tolerance` to replace
+a stated class, table and accompanying note. The writer preserves the other entities
+byte for byte. The same
+one again is not written twice. ISO 2768 classes work as
+before. Left out: inch threads and inch clearance sizes.
+Imported foreign PMI uses Add mode, retaining original limit entities; the answers are stored
+beside it and resume on reopening, with the foreign limits still in `existing`. Bare or
+previously authored parts store and resume the exact limit answer strings in STEP as usual.
+
 ## Decision (2026-10-15): gzipped STEP
 
 - **Gzipped STEP input:** accepted everywhere a STEP file or its bytes are read, told by gzip's
@@ -55,7 +181,7 @@ engines (analyse with one, write with the other), or should the Rust engine mark
 
 **Q2. Moving to `prototype/rust-port`.** Once it contains a16d7af, the dependency moves there,
 where recognition is framed (`recognise_placed`: records found in the part's own frame and
-reported in the file's coordinates). Should specify-core-rust use the framed recognition (as
+reported in the file's coordinates). Should specify-pmi use the framed recognition (as
 quiddity-rust's own default now is) or the caller-space `correspondence::recognise` it uses on
 `ap242`? *Meanwhile:* caller-space, the only one on `ap242`. *Status (2026-10-09): done.* Both
 dependencies follow branch `prototype/rust-port`, Cargo.lock pinning 5798c59 (5d39eee for
@@ -109,7 +235,7 @@ to `not_written`. Should a standard helix angle (e.g. 30°) be assumed and state
 *Status (2026-10-09): done; see Q15.*
 
 **Q5. CI and the corpus.** *Decision (2026-10-20):* Ubuntu and macOS CI check out
-pzfreo/quiddity's `tests/corpus` at `6d544e060cd0eeb4442d2196e5df757b5a15ea55`, matching
+pzfreo/quiddity-python's `tests/corpus` at `6d544e060cd0eeb4442d2196e5df757b5a15ea55`, matching
 quiddity-rust's suite, and run the full workspace tests. Both `QUIDDITY_CORPUS` and
 `SPECIFY_CORPUS` point to that checkout; `QUIDDITY_CORPUS_REQUIRED=1` makes a missing corpus
 directory or required input fatal. Local runs without the switch may omit the corpus.

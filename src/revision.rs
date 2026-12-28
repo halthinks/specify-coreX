@@ -1,26 +1,17 @@
-//! Revisions: a part's answers carried from one revision of its STEP file to the next, and what
-//! changed.
+//! Revisions: what changed from one revision of a part's STEP file to the next, and how the
+//! requirements each file's PMI states changed with it.
 //!
-//! Answers bind exact authored STEP names where present, sharing resume's name matcher.
-//! Unnamed faces use quiddity's correspondence (`quiddity::correspondence::correspond`),
-//! which aligns the two parts and classifies each recognised feature and face as carried,
-//! adapted, ambiguous, orphaned or new. Existing CAD PMI keeps its geometric comparison.
+//! quiddity's correspondence (`quiddity::correspondence::correspond`) aligns the two parts and
+//! classifies each recognised feature and face as carried, adapted, ambiguous, orphaned or new.
 //!
-//! An answer names its feature by family and defining faces (`hole.function:holes:12.13`) or,
-//! for a datum, lists faces (`datum.A: [4]`). Each face is mapped by name or unnamed correspondence;
-//! the answer is then carried to the new part's feature of that family holding the mapped faces.
-//! An answer is never guessed: when a face is gone (*orphaned*), matches several faces
-//! (*ambiguous*), or no single feature holds the mapped faces, it is left unresolved with its
-//! value and the reason, as resuming does. An answer carried to a feature that quiddity reports
-//! changed (a resized hole keeping its fit) is carried and listed for a person to check.
+//! The requirements are read only from the PMI in the two files (ADR P11: the file's PMI is the
+//! only copy), whoever wrote it. Stored decisions only inform the list of new gaps. Each old requirement is paired
+//! with a new one through the face matching and its kind, by characteristic number where the new
+//! file continues the old file's number history: a change of limits keeps its number and reads
+//! `changed`; a different measurement is one removed and another added. A requirement the new
+//! file states on a feature that moved or changed size is listed for a person to check.
 //!
-//! The answers are those given or, when none are, the ones Specify wrote as PMI in the old
-//! file. The PMI is compared too: Specify's in the new file against the answers carried, and the
-//! files' own (from CAD), each item read on the new part through the face matching.
-//!
-//! The report also lists the questions the new part opens that the old one did not (a new hole
-//! needs its function), the problems review finds that it did not before, and the features that
-//! changed; [`picture`] draws the new part coloured by what changed.
+//! [`picture`] draws Before and After panels coloured by what changed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,6 +26,8 @@ use haecceity::Part;
 
 pub mod assembly;
 mod pmi;
+pub(crate) use pmi::FaceChanged;
+
 mod pmi_picture;
 mod treatments;
 
@@ -44,32 +37,43 @@ enum Bind {
     To(usize),
     Orphaned,
     Ambiguous(Vec<usize>),
-    NamedRefusal { reason: String, ambiguous: bool },
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Revised {
-    /// `ok`: every answer carried and no new question or problem; `decide`: an answer is
-    /// unresolved or the new part asks something new (a feature matched ambiguously decides
-    /// nothing by itself: an answer on it is unresolved); `problems`: review finds problems it
-    /// did not on the old part.
+    /// `ok`: no requirement needs checking and none was changed or removed (one added, or only
+    /// numbered differently, is `ok`); `decide`: a requirement the new file states is on a feature
+    /// that moved or changed size, rests on a face that moved, changed, is gone or can't be told
+    /// (or a datum's face only trimmed), or a requirement of the old file is changed or removed.
     pub verdict: String,
     pub summary: String,
-    /// The answers on the new part: carried, renamed where the feature's ID changed.
-    pub answers: Map<String, Value>,
-    /// Each answer whose ID changed, `[old, new]`.
-    pub migrated: Vec<(String, String)>,
-    pub unresolved: Vec<Unresolved>,
-    /// Answers carried to a feature quiddity reports changed: still applied, to be checked.
+    /// The new file's requirements on a feature that moved or changed size, or resting on a face
+    /// that changed (see [`Check::face`]), to be checked.
     pub check: Vec<Check>,
     pub features: Vec<FeatureChange>,
+    /// Face-level changes no entry of `features` explains: each changed, removed, new or
+    /// ambiguous face that none of the features' faces covers, with the geometry to see it by.
+    pub other_faces: Vec<FaceChange>,
+    /// How many faces the correspondence found unchanged (carried), whether or not a feature
+    /// holds them.
+    pub unchanged_faces: usize,
+    /// Faces left out of `other_faces` as the context of a feature's change: a face that only
+    /// changed area beside a face a feature holds, or a new or removed face all of whose
+    /// neighbours a feature holds. Faces a feature holds are counted nowhere here: they are in
+    /// `features`.
+    pub context_faces: usize,
     /// The whole part's volume, area, box and face count, before and after.
     pub measures: Measures,
     /// Requirement changes on pmiScene identities, plus deprecated legacy comparisons.
     pub pmi: Pmi,
-    /// Questions open on the new part that were not open on the old one.
-    pub questions: Vec<OpenQuestion>,
-    pub problems: Problems,
+    /// Another rigid motion fits the old part onto the new one as well as the one taken (a
+    /// symmetric part): the tie is broken by the file's frame, and the report says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_tie: Option<FrameTie>,
+    /// Information only: the features new in this revision (no counterpart in the old part) that
+    /// have neither PMI nor a stored decision. It never changes the verdict or `check`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub new_unstated: Vec<Unstated>,
     /// Each new face's class (`changed` or `new`; faces carried unchanged are left out), and the
     /// old faces that are gone or moved, for [`picture`].
     #[serde(skip)]
@@ -78,43 +82,127 @@ pub struct Revised {
     pub gone: Vec<usize>,
     #[serde(skip)]
     pub correspondence: Option<Correspondence>,
+    /// Each old face that changed (#408), for `carry` to apply the same rules.
+    #[serde(skip)]
+    pub(crate) face_changes: BTreeMap<usize, FaceChanged>,
     /// The part did not move in its own frame: no move was found, or it is rounding, or the old
     /// part lies on itself after it (a screw turned about its axis).
     #[serde(skip)]
     pub still: bool,
+    #[serde(skip)]
+    pmi_before: Vec<pmi_picture::Graphic>,
     #[serde(skip)]
     pmi_graphics: Vec<pmi_picture::Graphic>,
     #[serde(skip)]
     check_lines: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct Unresolved {
-    pub id: String,
-    pub answer: Value,
-    /// `orphaned`, `ambiguous`, `unmatched` (the faces carried, but no single feature of the
-    /// family holds them) or `stale` (the old part had no such feature either).
-    pub class: String,
-    pub reason: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub candidates: Vec<String>,
-    /// The question it answers, in words, where the old part asks it.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub question: String,
+/// A symmetric part's tie, broken by the file's frame: the motion nearest the identity is taken
+/// (none, when the part fits as it stands), though another fits as well.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FrameTie {
+    /// The motion taken, in words; `None` when the parts were matched in the file's frame.
+    pub motion: Option<String>,
+    /// The other motion that fits as well, relative to the one taken (`a 180° turn about Z`),
+    /// when it can be named.
+    pub alternative: Option<String>,
+    /// The report's sentence.
+    pub note: String,
 }
 
+/// A feature new in this revision that the new file's PMI states nothing on (see
+/// [`Revised::new_unstated`]).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Unstated {
+    /// Its id on the new part, as in `features`.
+    pub feature: String,
+    /// The feature in words, as a drawing names it (`Ø8 × 4 through hole`).
+    pub what: String,
+}
+
+/// One face's change that no feature of the report explains (see [`Revised::other_faces`]).
+/// Positions are in the new part's frame: where an alignment of the parts was found, the old face
+/// is moved by it first, so a part that moved as a whole does not read as every face offset.
+/// Where none was found (a part with too few features to anchor it) the faces are compared in the
+/// parts' own frames, class `moved`, and an offset then includes any rigid motion of the part.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FaceChange {
+    /// `adapted` (the face is still there, changed), `moved` (the same face, found elsewhere:
+    /// only where no alignment of the parts was found, so each is compared in its own frame),
+    /// `orphaned` (gone), `ambiguous` (several new faces fit it equally) or `new`.
+    pub class: String,
+    /// The face's index on the old part, none for a new face.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old: Option<usize>,
+    /// The face's index on the new part, none for a removed or ambiguous face.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new: Option<usize>,
+    /// For an ambiguous face, the new faces that fit it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<usize>,
+    /// `plane`, `cylinder`, `cone`, `torus` or `other`: the new face's, the old face's when it is
+    /// gone.
+    pub kind: String,
+    /// The old kind, where the face became another kind of surface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub was_kind: Option<String>,
+    /// The area before and after, mm², where the face is on both parts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area: Option<[f64; 2]>,
+    /// The area of a new or removed face.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub only_area: Option<f64>,
+    /// A plane's outward normal on the new part (the old part's for a removed one).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normal: Option<[f64; 3]>,
+    /// A plane's signed move along its normal, mm: positive outward, away from the material.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<f64>,
+    /// How far the plane's normal turned, degrees, when it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tilt: Option<f64>,
+    /// A cylinder's or torus's radius before and after, mm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius: Option<[f64; 2]>,
+    /// The radius of a new or removed cylinder or torus, mm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub only_radius: Option<f64>,
+    /// A surface of revolution's axis direction on the new part.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis: Option<[f64; 3]>,
+    /// How far its axis moved sideways, mm, as the vector from the old axis to the new one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis_move: Option<[f64; 3]>,
+    /// The face's area centroid (the new one's; the old one's for a removed face).
+    pub at: [f64; 3],
+    /// The same surface in the same place, only its boundary changed (quiddity's
+    /// `Entry::trimmed`).
+    #[serde(skip)]
+    trimmed: bool,
+}
+
+/// A requirement the new file states on a feature that moved or changed size, or on, measured
+/// from or citing a datum on a face that changed: it still applies, but what was chosen for the
+/// old geometry may not suit the new.
 #[derive(Clone, Debug, Serialize)]
 pub struct Check {
+    /// The requirement's characteristic number in the new file, if it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<u64>,
+    /// Its id, as in `pmi.items` and the new file's `pmiScene`.
     pub id: String,
-    pub answer: Value,
+    /// The requirement as the PMI list names it (`⌀6.6 H7`).
+    pub requirement: String,
+    /// The changed feature on the new part; empty where the requirement is listed for a face.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub feature: String,
     pub changes: BTreeMap<String, qc::Change>,
-    /// The question it answers, in words.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub question: String,
     /// The part's axis its feature lies along, as for [`FeatureChange::axis`].
     #[serde(skip)]
     pub axis: Option<usize>,
+    /// The face that changed, where the requirement is listed for one rather than a feature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub face: Option<pmi::FaceCheck>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -177,21 +265,6 @@ pub struct Place {
 /// The PMI in the two files.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Pmi {
-    /// Where the old part's answers came from: `given` (passed in), `stored` (the PMI Specify
-    /// wrote in the old file) or `none`.
-    pub answers_from: String,
-    /// Whether the new file holds PMI Specify wrote.
-    pub new_stored: bool,
-    /// The new file's Specify PMI against the answers carried to it, where it has some: an
-    /// answer `added`, `removed` or `changed` there.
-    /// Deprecated for one release: use `items` for semantic requirements.
-    pub stored: Vec<PmiChange>,
-    /// The files' own PMI (dimensions, tolerances, datums and notes from CAD), matched by the
-    /// faces it is on: `added`, `removed` or `changed`.
-    /// Deprecated for one release: use `items` for complete notation and semantics.
-    pub existing: Vec<PmiChange>,
-    /// How many items of their own PMI the old and new files state.
-    pub existing_count: [usize; 2],
     /// Requirement changes, using pmiScene identities, numbers and review statuses.
     pub items: Vec<PmiItemChange>,
     /// Exact comparison documents, included only with `DiffOptions::scenes`.
@@ -243,85 +316,10 @@ pub struct PmiItemChange {
     pub new: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct PmiChange {
-    pub class: String,
-    /// What it is on, in words: a feature (`Ø7 × 10 through hole`), an answer's question, or
-    /// faces.
-    pub on: String,
+    /// Beside a `retired` reason (a code), why the item comes from the plans' comparison:
+    /// `carried requirement differs from the new file`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub old: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub new: Option<String>,
-    /// The answer's ID, for Specify's PMI.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub id: String,
-}
-
-/// An item of a file's own PMI in words: `Ø7 +0.1/0`, `position 0.1 to A|B|C`, `datum A`.
-fn pmi_words(p: &Value) -> String {
-    let n = |k: &str| p.get(k).and_then(Value::as_f64);
-    let kind = p["kind"].as_str().unwrap_or_default();
-    let ty = p["type"].as_str().unwrap_or_default();
-    let words = ty.replace('_', " ").to_lowercase();
-    let limits = match (n("upper"), n("lower")) {
-        (Some(u), Some(l)) if (u + l).abs() < 1e-9 => format!(" ±{}", num(u)),
-        (Some(u), Some(l)) => format!(
-            " {}/{}",
-            signed(u).replace('−', "-"),
-            signed(l).replace('−', "-")
-        ),
-        _ => String::new(),
-    };
-    match kind {
-        "dimension" => {
-            let value = n("value").map(num).unwrap_or_default();
-            let size = match ty {
-                "Size_Diameter" => format!("Ø{value}"),
-                "Size_Radius" => format!("R{value}"),
-                "Size_SphericalRadius" => format!("SR{value}"),
-                _ => format!("{words} {value}"),
-            };
-            format!("{size}{limits}")
-        }
-        "geometric_tolerance" => {
-            let datums: Vec<&str> = p["datums"]
-                .as_array()
-                .map(|d| d.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            let value = n("value")
-                .map(|v| format!(" {}", num(v)))
-                .unwrap_or_default();
-            if datums.is_empty() {
-                format!("{words}{value}")
-            } else {
-                format!("{words}{value} to {}", datums.join("|"))
-            }
-        }
-        "datum" => format!("datum {ty}"),
-        _ => {
-            if words.is_empty() {
-                kind.replace('_', " ")
-            } else {
-                format!("{} ({words})", kind.replace('_', " "))
-            }
-        }
-    }
-}
-
-/// The faces of a PMI item.
-fn pmi_faces(p: &Value, key: &str) -> Vec<usize> {
-    p[key]
-        .as_array()
-        .map(|f| {
-            f.iter()
-                .filter_map(Value::as_u64)
-                .map(|i| i as usize)
-                .collect()
-        })
-        .unwrap_or_default()
+    pub detail: Option<String>,
 }
 
 /// What a PMI item is on, in words: the smallest feature holding its faces, else its faces.
@@ -344,87 +342,6 @@ fn pmi_on(faces: &[usize], features: &[Feature]) -> String {
                 list.join(", ")
             )
         })
-}
-
-/// The files' own PMI compared: each old item read on the new part through the face matching
-/// (*faces*), matched to a new item of the same kind and type on the same faces.
-fn compare_existing(
-    old: &[Value],
-    new: &[Value],
-    faces: &BTreeMap<usize, Bind>,
-    old_features: &[Feature],
-    new_features: &[Feature],
-) -> Vec<PmiChange> {
-    let key = |p: &Value, faces: Vec<usize>, faces2: Vec<usize>| {
-        (
-            p["kind"].as_str().unwrap_or_default().to_string(),
-            p["type"].as_str().unwrap_or_default().to_string(),
-            faces,
-            faces2,
-        )
-    };
-    let carry = |list: Vec<usize>| -> Option<Vec<usize>> {
-        let mut out: Vec<usize> = list
-            .iter()
-            .map(|i| match faces.get(i) {
-                Some(Bind::To(n)) => Some(*n),
-                _ => None,
-            })
-            .collect::<Option<_>>()?;
-        out.sort_unstable();
-        Some(out)
-    };
-    let mut unused: Vec<bool> = vec![true; new.len()];
-    let mut out = Vec::new();
-    for p in old {
-        let (f, f2) = (pmi_faces(p, "faces"), pmi_faces(p, "faces2"));
-        let found = match (carry(f.clone()), carry(f2)) {
-            (Some(now), Some(now2)) => {
-                let want = key(p, now, now2);
-                (0..new.len()).find(|&j| {
-                    unused[j]
-                        && key(
-                            &new[j],
-                            pmi_faces(&new[j], "faces"),
-                            pmi_faces(&new[j], "faces2"),
-                        ) == want
-                })
-            }
-            _ => None,
-        };
-        match found {
-            Some(j) => {
-                unused[j] = false;
-                let (was, now) = (pmi_words(p), pmi_words(&new[j]));
-                if was != now {
-                    out.push(PmiChange {
-                        class: "changed".into(),
-                        on: pmi_on(&pmi_faces(&new[j], "faces"), new_features),
-                        old: Some(was),
-                        new: Some(now),
-                        id: String::new(),
-                    });
-                }
-            }
-            None => out.push(PmiChange {
-                class: "removed".into(),
-                on: pmi_on(&f, old_features),
-                old: Some(pmi_words(p)),
-                new: None,
-                id: String::new(),
-            }),
-        }
-    }
-    for (_, p) in new.iter().enumerate().filter(|(j, _)| unused[*j]) {
-        out.push(PmiChange {
-            class: "added".into(),
-            on: pmi_on(&pmi_faces(p, "faces"), new_features),
-            old: None,
-            new: Some(pmi_words(p)),
-            id: String::new(),
-        });
-    }
-    out
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -543,21 +460,9 @@ fn amount(x: f64) -> String {
     if x < 0.0 { format!("-{out}") } else { out }
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct OpenQuestion {
-    pub id: String,
-    pub title: String,
-}
-
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct Problems {
-    pub added: Vec<Value>,
-    pub resolved: Vec<Value>,
-}
-
 /// Families that are facts about faces, not features a person answers for: they follow every
 /// change to the faces around them.
-const EVIDENCE: [&str; 2] = ["risers", "step_levels"];
+const EVIDENCE: [&str; 4] = ["risers", "step_levels", "fillet_chains", "fillet_groups"];
 
 /// Families that border the features a person names: they change as those do.
 const ROUNDS: [&str; 5] = [
@@ -600,8 +505,14 @@ fn records(features: &[Feature], prints: &qc::Fingerprints) -> BTreeMap<String, 
                 )
             })
             .filter(|(f, n)| *n > 0 && *n == f.faces.len().min(record.faces.len()))
-            // The most faces shared, then the smallest feature: a hole, not its pattern.
-            .max_by_key(|(f, n)| (*n, std::cmp::Reverse(f.faces.len())));
+            // The most faces shared, then same family, then the smallest feature: a hole, not its pattern.
+            .max_by_key(|(f, n)| {
+                (
+                    *n,
+                    f.family == record.family,
+                    std::cmp::Reverse(f.faces.len()),
+                )
+            });
         if let Some((f, _)) = best {
             out.entry(record.id.clone()).or_insert_with(|| f.id.clone());
         }
@@ -646,14 +557,15 @@ fn plural_of(n: usize, one: &str) -> String {
     }
 }
 
-/// One of a family, in words: `holes` → `hole`, `hole_patterns` → `hole pattern`.
+/// One of a family, in words: `holes` → `hole`, `hole_patterns` → `hole pattern`,
+/// `thin_wall_bodies` → `thin wall body`.
 fn singular(family: &str) -> String {
-    let one = if family == "turned_bodies" {
-        "turned_body"
+    let one = if let Some(stem) = family.strip_suffix("ies") {
+        format!("{stem}y")
     } else if family.ends_with("sses") {
-        &family[..family.len() - 2]
+        family[..family.len() - 2].to_string()
     } else {
-        family.strip_suffix('s').unwrap_or(family)
+        family.strip_suffix('s').unwrap_or(family).to_string()
     };
     one.replace('_', " ")
 }
@@ -706,88 +618,162 @@ fn position(r: &Map<String, Value>) -> Option<[f64; 3]> {
         })
 }
 
-/// A feature's axis, when it lies along one of the part's (`1` for Y), with its diameter and
-/// its length along it.
-fn along(r: &Map<String, Value>) -> Option<(usize, f64, f64)> {
-    let first = r
+/// Where a feature sits on its part, from quiddity's placement of its record
+/// (`quiddity::placement`), the records it names read as specify-pmi's feature IDs.
+#[derive(Clone, Debug, Default)]
+struct Placed {
+    /// The part axis its axis runs along.
+    part_axis: Option<usize>,
+    /// The ways along that axis, out of the part, it reaches the part's extreme.
+    opens_on: Vec<[f64; 3]>,
+    through: bool,
+    /// The bosses it lies in, smallest first.
+    hosts: Vec<String>,
+    /// The features on its axis line.
+    coaxial_with: Vec<String>,
+    /// For a round: the bosses it rounds, smallest first.
+    rounds: Vec<String>,
+}
+
+/// Each feature's place (see [`Placed`]): the placement of the record that maps to it (of
+/// its own family when several do; *records* maps record IDs to feature IDs).
+fn placed(
+    part: &Part,
+    recognition: &qc::Recognition,
+    features: &[Feature],
+    records: &BTreeMap<String, String>,
+) -> BTreeMap<String, Placed> {
+    let ids = |rs: &[String]| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for id in rs.iter().filter_map(|r| records.get(r)) {
+            if !out.contains(id) {
+                out.push(id.clone());
+            }
+        }
+        out
+    };
+    let mut out: BTreeMap<String, (bool, Placed)> = BTreeMap::new();
+    for p in quiddity::placement::placements(part, recognition) {
+        let Some(id) = records.get(&p.record) else {
+            continue;
+        };
+        let own = features
+            .iter()
+            .find(|f| &f.id == id)
+            .is_some_and(|f| p.record.split('/').next() == Some(f.family.as_str()));
+        if out.get(id).is_some_and(|(was_own, _)| *was_own || !own) {
+            continue;
+        }
+        out.insert(
+            id.clone(),
+            (
+                own,
+                Placed {
+                    part_axis: p.part_axis,
+                    opens_on: p.opens_on.clone(),
+                    through: p.through,
+                    hosts: ids(&p.hosts),
+                    coaxial_with: ids(&p.coaxial_with),
+                    rounds: ids(&p.rounds),
+                },
+            ),
+        );
+    }
+    out.into_iter().map(|(id, (_, p))| (id, p)).collect()
+}
+
+/// The place of an axial feature (its record states an axis direction, or a pattern's first
+/// hole's does): its own, or a pattern's first member's.
+fn place_of<'a>(f: &Feature, placed: &'a BTreeMap<String, Placed>) -> Option<&'a Placed> {
+    let first = f
+        .record
         .get("holes")
         .and_then(|h| h.get(0))
         .and_then(Value::as_object);
-    let rec = |k: &str| r.get(k).or_else(|| first.and_then(|h| h.get(k)));
-    let axis = xyz(rec("axis")?)?;
-    let k = (0..3).find(|&k| axis[k].abs() > 0.999)?;
-    let n = |key: &str| rec(key).and_then(Value::as_f64);
-    let d = first
-        .and_then(|h| h.get("diameter"))
-        .and_then(Value::as_f64)
-        .or_else(|| n("diameter"))
-        .unwrap_or(0.0);
-    Some((k, d, n("depth").or_else(|| n("height")).unwrap_or(0.0)))
+    let axial = f
+        .record
+        .get("axis")
+        .or_else(|| first.and_then(|h| h.get("axis")))
+        .and_then(xyz)
+        .is_some();
+    if !axial {
+        return None;
+    }
+    placed
+        .get(&f.id)
+        .filter(|p| p.part_axis.is_some())
+        .or_else(|| f.members.first().and_then(|m| placed.get(m)))
+        .filter(|p| p.part_axis.is_some())
 }
 
-/// Where *f* is on its part (*all* its features, *box* its size), as a person finds it.
-fn locate(f: &Feature, all: &[Feature], size: &Size) -> Place {
-    // A round along one of the part's axes: the boss whose edge it rounds.
-    if matches!(f.family.as_str(), "fillets" | "blends")
-        && let (Some(p), Some(k), Some(radius)) = (
-            position(&f.record),
-            f.record
-                .get("axis")
-                .and_then(Value::as_str)
-                .and_then(|a| AXES.iter().position(|x| x.eq_ignore_ascii_case(a))),
-            f.record.get("radius").and_then(Value::as_f64),
-        )
-    {
-        let round = all
-            .iter()
-            .filter(|g| g.family == "bosses")
-            .filter_map(|g| {
-                let (q, (j, db, _)) = (position(&g.record)?, along(&g.record)?);
-                let r = (0..3)
-                    .filter(|&i| i != k)
-                    .map(|i| (q[i] - p[i]).powi(2))
-                    .sum::<f64>()
-                    .sqrt();
-                (j == k && (r - db / 2.0).abs() <= radius + 0.5).then_some(db)
-            })
-            .min_by(f64::total_cmp);
-        return match round {
-            Some(db) => Place {
-                on: format!("round the Ø{} boss", num(db)),
+/// The part axis an axial feature runs along: quiddity's placement `part_axis` (see
+/// [`place_of`]), for a notch or channel without a cylinder too.
+fn axis_of(f: &Feature, placed: &BTreeMap<String, Placed>) -> Option<usize> {
+    place_of(f, placed).and_then(|p| p.part_axis)
+}
+
+/// A feature's diameter as its record states it (a pattern's: its first hole's).
+fn diameter(r: &Map<String, Value>) -> f64 {
+    r.get("holes")
+        .and_then(|h| h.get(0))
+        .and_then(|h| h.get("diameter"))
+        .and_then(Value::as_f64)
+        .or_else(|| r.get("diameter").and_then(Value::as_f64))
+        .unwrap_or(0.0)
+}
+
+fn locate(f: &Feature, all: &[Feature], size: &Size, placed: &BTreeMap<String, Placed>) -> Place {
+    let find = |id: &String| all.iter().find(|g| &g.id == id);
+    // A round: the smallest boss whose edge it rounds.
+    if matches!(f.family.as_str(), "fillets" | "blends") {
+        return match placed
+            .get(&f.id)
+            .and_then(|p| p.rounds.first())
+            .and_then(find)
+        {
+            Some(boss) => Place {
+                on: format!("round the Ø{} boss", num(diameter(&boss.record))),
                 ..Place::default()
             },
             None => Place::default(),
         };
     }
-    let (Some(p), Some((k, d, length))) = (position(&f.record), along(&f.record)) else {
+    let (Some(p), Some(k)) = (position(&f.record), axis_of(f, placed)) else {
         return Place::default();
     };
-    // Its side of the part: an end of it on a face of the part's box, or both.
-    let ends = [p[k], p[k] + length, p[k] - length];
-    let touches = |edge: f64| ends.iter().any(|x| (x - edge).abs() < 1.0);
-    let points = f.record.get("axis").and_then(xyz).map(|a| a[k]);
-    let side = match (touches(size.min[k]), touches(size.max[k])) {
-        _ if f.family == "bosses" => {
-            points.map(|a| format!("on the {}{} side", if a > 0.0 { "+" } else { "−" }, AXES[k]))
-        }
-        (true, true) => Some(format!("through the part along {}", AXES[k])),
-        (true, false) => Some(format!("on the −{} side", AXES[k])),
-        (false, true) => Some(format!("on the +{} side", AXES[k])),
-        _ => None,
+    let unplaced = Placed::default();
+    let at = place_of(f, placed).unwrap_or(&unplaced);
+    let d = diameter(&f.record);
+    // Its side of the part: the ends of the part's box it reaches, or a boss's way out.
+    let sign = |way: [f64; 3]| if way[k] > 0.0 { "+" } else { "−" };
+    let side = if f.family == "bosses" {
+        f.record
+            .get("axis")
+            .and_then(xyz)
+            .map(|a| format!("on the {}{} side", sign(a), AXES[k]))
+    } else if at.through {
+        Some(format!("through the part along {}", AXES[k]))
+    } else {
+        at.opens_on
+            .first()
+            .map(|&way| format!("on the {}{} side", sign(way), AXES[k]))
     };
     let mut on = side.unwrap_or_default();
+    // How far another feature's axis is from this one's, square to it.
+    let across = |q: [f64; 3]| {
+        (0..3)
+            .filter(|&i| i != k)
+            .map(|i| (q[i] - p[i]).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    };
     // Parallel features: their axis's distance from this one's.
     let parallel = |family: &'static str| {
         all.iter()
             .filter(move |g| g.family == family && g.id != f.id)
             .filter_map(move |g| {
-                let (q, (j, dg, _)) = (position(&g.record)?, along(&g.record)?);
-                let r = (0..3)
-                    .filter(|&i| i != k)
-                    .map(|i| (q[i] - p[i]).powi(2))
-                    .sum::<f64>()
-                    .sqrt();
-                (j == k).then_some((q, dg, r))
+                let q = position(&g.record)?;
+                (axis_of(g, placed) == Some(k)).then(|| (q, diameter(&g.record), across(q)))
             })
     };
     let offset = |from: [f64; 3], sign: bool| {
@@ -812,19 +798,18 @@ fn locate(f: &Feature, all: &[Feature], size: &Size) -> Place {
         on.push_str(&text);
     };
     // The smallest boss it sits in, and the bore through that boss.
-    let boss = parallel("bosses")
-        .filter(|(_, db, r)| *db > d && r + d / 2.0 <= db / 2.0 + 0.01)
-        .min_by(|a, b| a.1.total_cmp(&b.1));
-    if let Some((q, db, r)) = boss {
-        let bore = parallel("holes")
-            .filter(|(h, dh, _)| {
-                *dh < db
-                    && (0..3)
-                        .filter(|&i| i != k)
-                        .all(|i| (h[i] - q[i]).abs() < 0.01)
-            })
-            .map(|(_, dh, _)| dh)
-            .filter(|dh| *dh > d)
+    if let Some(boss) = at.hosts.first().and_then(find)
+        && let Some(q) = position(&boss.record)
+    {
+        let db = diameter(&boss.record);
+        let bore = placed
+            .get(&boss.id)
+            .into_iter()
+            .flat_map(|b| &b.coaxial_with)
+            .filter_map(find)
+            .filter(|h| h.family == "holes")
+            .map(|h| diameter(&h.record))
+            .filter(|dh| *dh < db && *dh > d)
             .max_by(f64::total_cmp);
         join(
             &mut on,
@@ -833,7 +818,8 @@ fn locate(f: &Feature, all: &[Feature], size: &Size) -> Place {
                 None => format!("in the Ø{} boss", num(db)),
             },
         );
-        if r < 0.05 {
+        // On the boss's axis: quiddity's placement says so.
+        if at.coaxial_with.contains(&boss.id) {
             return Place {
                 on,
                 ..Place::default()
@@ -873,6 +859,16 @@ fn locate(f: &Feature, all: &[Feature], size: &Size) -> Place {
 /// Keys of a feature's changes that are its surroundings, not the feature: what it borders.
 const CONTEXT: [&str; 2] = ["adjacency", "neighbourhood"];
 
+/// The pairs of features (by specify-pmi's IDs) that describe one feature twice: quiddity's
+/// pocket and section-recess twins (`Fingerprints::twins`), through the records' features.
+fn twins(prints: &qc::Fingerprints, records: &BTreeMap<String, String>) -> BTreeSet<[String; 2]> {
+    prints
+        .twins()
+        .into_iter()
+        .filter_map(|[a, b]| Some([records.get(&a)?.clone(), records.get(&b)?.clone()]))
+        .collect()
+}
+
 /// The changes read as a person would say them, not as features were paired:
 ///
 /// - one line for a feature recognised twice (the same faces, as two records: a pocket by its
@@ -880,57 +876,16 @@ const CONTEXT: [&str; 2] = ["adjacency", "neighbourhood"];
 /// - a pattern laid out again (another count, circle or spacing) as one pattern become
 ///   another, its holes' own pairings folded into it;
 /// - a hole that became another kind of hole in its place (counterbored, blind) as that.
-fn fold(changes: &mut Vec<FeatureChange>, old: &[Feature], new: &[Feature]) {
-    // A tenth of the smaller feature's radius, with a 0.1 mm rounding floor.
-    // The part's box must not make two small, distant holes count as the same place.
-    let radius = |f: &Feature| {
-        if f.family == "hole_patterns" {
-            if f.id.contains("bolt_circle") {
-                return f
-                    .record
-                    .get("diameter")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0)
-                    / 2.0;
-            }
-            if let (Some(center), Some(holes)) = (
-                position(&f.record),
-                f.record.get("holes").and_then(Value::as_array),
-            ) {
-                return holes
-                    .iter()
-                    .filter_map(Value::as_object)
-                    .filter_map(position)
-                    .map(|p| {
-                        (0..3)
-                            .map(|i| (p[i] - center[i]).powi(2))
-                            .sum::<f64>()
-                            .sqrt()
-                    })
-                    .fold(0.0, f64::max);
-            }
-        }
-        f.record
-            .get("diameter")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0)
-            / 2.0
-    };
-    let near = |a: &Feature, b: &Feature, across: Option<usize>| match (
-        position(&a.record),
-        position(&b.record),
-    ) {
-        (Some(p), Some(q)) => {
-            let tolerance = (radius(a).min(radius(b)) * 0.1).max(0.1);
-            (0..3)
-                .filter(|&i| Some(i) != across)
-                .map(|i| (p[i] - q[i]).powi(2))
-                .sum::<f64>()
-                .sqrt()
-                <= tolerance
-        }
-        _ => false,
-    };
+///
+/// Which records are twins (*twins*, old and new) and which new hole or pattern is in an old
+/// one's place (*replacements*, old ID to new) are quiddity's findings; this only words them.
+fn fold(
+    changes: &mut Vec<FeatureChange>,
+    old: &[Feature],
+    new: &[Feature],
+    twins: [&BTreeSet<[String; 2]>; 2],
+    replacements: &BTreeMap<String, String>,
+) {
     let find = |fs: &'_ [Feature], id: &str| fs.iter().find(|f| f.id == id).cloned();
 
     // The same faces recognised twice: the record with plain sizes, not a section's sides.
@@ -943,14 +898,39 @@ fn fold(changes: &mut Vec<FeatureChange>, old: &[Feature], new: &[Feature]) {
     let mut kept: Vec<FeatureChange> = Vec::new();
     for c in changes.drain(..) {
         match kept.iter_mut().find(|k| {
+            let twinned = |a: &Option<String>,
+                           b: &Option<String>,
+                           pairs: &BTreeSet<[String; 2]>| {
+                match (a, b) {
+                    (Some(a), Some(b)) => {
+                        pairs.contains(&[a.clone(), b.clone()])
+                            || pairs.contains(&[b.clone(), a.clone()])
+                    }
+                    _ => false,
+                }
+            };
             k.class == c.class
-                && k.family == c.family
-                && k.old == c.old
-                && k.new == c.new
                 && k.old.is_some()
+                && ((k.family == c.family && k.old == c.old && k.new == c.new)
+                    || (twinned(&k.old, &c.old, twins[0]) && twinned(&k.new, &c.new, twins[1])))
         }) {
-            Some(k) if plain(&c) < plain(k) => *k = c,
-            Some(_) => {}
+            Some(k) => {
+                // Keep the section wording used by the old shared representative,
+                // with the plain measurements and the full pocket support link.
+                let wording = (k.family != c.family).then(|| {
+                    if c.family == "section_recesses" {
+                        c.what.clone()
+                    } else {
+                        k.what.clone()
+                    }
+                });
+                if plain(&c) < plain(k) {
+                    *k = c;
+                }
+                if let Some(wording) = wording {
+                    k.what = wording;
+                }
+            }
             None => kept.push(c),
         }
     }
@@ -959,39 +939,24 @@ fn fold(changes: &mut Vec<FeatureChange>, old: &[Feature], new: &[Feature]) {
     // A pattern laid out again: the old one gone or unpaired, a new one in its place.
     let mut folded_old: BTreeSet<String> = BTreeSet::new();
     let mut folded_new: BTreeSet<String> = BTreeSet::new();
-    for i in 0..changes.len() {
-        let c = &changes[i];
+    for c in changes.iter_mut() {
         if c.family != "hole_patterns" || !matches!(c.class.as_str(), "orphaned" | "ambiguous") {
             continue;
         }
         let Some(was) = c.old.as_deref().and_then(|id| find(old, id)) else {
             continue;
         };
-        let candidate = c
-            .candidates
-            .iter()
-            .filter_map(|id| find(new, id))
-            .find(|f| f.family == "hole_patterns")
-            .or_else(|| {
-                changes
-                    .iter()
-                    // Where a pattern is along its holes' axis is where they start, not it.
-                    .filter(|n| {
-                        n.class == "new"
-                            && n.family == "hole_patterns"
-                            && n.new
-                                .as_deref()
-                                .and_then(|id| find(new, id))
-                                .is_some_and(|now| near(&was, &now, c.axis.or(n.axis)))
-                    })
-                    .find_map(|n| n.new.as_deref().and_then(|id| find(new, id)))
-            });
-        let Some(now) = candidate else { continue };
+        let Some(now) = replacements
+            .get(&was.id)
+            .and_then(|id| find(new, id))
+            .filter(|f| f.family == "hole_patterns")
+        else {
+            continue;
+        };
         folded_old.extend(was.members.iter().cloned());
         folded_new.extend(now.members.iter().cloned());
         folded_new.insert(now.id.clone());
         let (became, _) = describe(&now);
-        let c = &mut changes[i];
         c.class = "replaced".into();
         c.new = Some(now.id.clone());
         c.candidates.clear();
@@ -1014,20 +979,14 @@ fn fold(changes: &mut Vec<FeatureChange>, old: &[Feature], new: &[Feature]) {
         if changes[i].family != "holes" || changes[i].class != "orphaned" {
             continue;
         }
-        let axis = changes[i].axis;
-        let Some(was) = changes[i].old.as_deref().and_then(|id| find(old, id)) else {
+        let Some(now) = changes[i].old.as_ref().and_then(|id| replacements.get(id)) else {
             continue;
         };
         let Some(j) = (0..changes.len()).find(|&j| {
             !taken.contains(&j)
                 && changes[j].class == "new"
                 && changes[j].family == "holes"
-                && changes[j].axis == axis
-                && changes[j]
-                    .new
-                    .as_deref()
-                    .and_then(|id| find(new, id))
-                    .is_some_and(|now| near(&was, &now, axis))
+                && changes[j].new.as_ref() == Some(now)
         }) else {
             continue;
         };
@@ -1071,129 +1030,48 @@ fn fold(changes: &mut Vec<FeatureChange>, old: &[Feature], new: &[Feature]) {
     });
 }
 
-/// A tangent chain of unchanged bevels can grow round new fillets. Count its old
-/// chamfers, not the extra faces. Require a carried face as the anchor, equal bevel
-/// sizes, and each extra face to touch a new fillet or bridge two such faces.
+/// A chamfer that now runs round new fillets is one change, its old chamfer continued, not its
+/// extra faces as new chamfers. Which old chamfers carry on, and which new chamfers continue
+/// them, is quiddity's (`Correspondence::continuations`), by specify-pmi's IDs here (*records*:
+/// old and new, record ID to feature ID).
 fn continue_chamfers(
     changes: &mut Vec<FeatureChange>,
-    old: &[Feature],
-    new: &[Feature],
     corr: &Correspondence,
-    prints: &qc::Fingerprints,
+    records: [&BTreeMap<String, String>; 2],
 ) {
-    let added = |f: &Feature| {
-        changes
-            .iter()
-            .any(|c| c.class == "new" && c.new.as_ref() == Some(&f.id))
-    };
-    let fillets: BTreeSet<usize> = new
-        .iter()
-        .filter(|f| f.family == "fillets" && added(f))
-        .flat_map(|f| f.faces.iter().copied())
-        .collect();
-    if fillets.is_empty() {
-        return;
-    }
-    let neighbours: BTreeMap<_, _> = prints
-        .faces
-        .iter()
-        .map(|f| (f.index, &f.neighbours))
-        .collect();
-    let touches_fillet = |i: &usize| {
-        neighbours
-            .get(i)
-            .is_some_and(|ns| ns.iter().any(|(j, _)| fillets.contains(j)))
-    };
     let mut continued = Vec::new();
     let mut absorbed = BTreeSet::new();
-    for was in old.iter().filter(|f| f.family == "chamfers") {
+    for c in &corr.continuations {
+        let (Some(was), Some(anchor)) = (records[0].get(&c.old), records[1].get(&c.anchor)) else {
+            continue;
+        };
         // Never turn a resized, removed or ambiguously matched bevel into a continuation.
-        if changes.iter().any(|c| c.old.as_ref() == Some(&was.id)) {
+        if changes.iter().any(|x| x.old.as_ref() == Some(was)) {
             continue;
         }
-        let mapped: Option<Vec<usize>> = was
-            .faces
+        let extensions: Vec<String> = c
+            .extensions
             .iter()
-            .map(|i| {
-                corr.faces
+            .filter_map(|id| records[1].get(id))
+            .filter(|id| {
+                changes
                     .iter()
-                    .find(|e| e.old == *i && matches!(e.class, Class::Carried | Class::Adapted))
-                    .and_then(|e| e.new)
+                    .any(|x| x.class == "new" && x.new.as_ref() == Some(*id))
             })
-            .collect();
-        let Some(mapped) = mapped.filter(|fs| !fs.is_empty()) else {
-            continue;
-        };
-        let same_sizes = |f: &&Feature| {
-            ["leg1", "leg2", "angle"].iter().all(|key| {
-                match (
-                    was.record.get(*key).and_then(Value::as_f64),
-                    f.record.get(*key).and_then(Value::as_f64),
-                ) {
-                    (Some(a), Some(b)) => (a - b).abs() <= 0.01,
-                    _ => false,
-                }
-            })
-        };
-        let bevels: Vec<_> = new
-            .iter()
-            .filter(|f| f.family == "chamfers")
-            .filter(same_sizes)
-            .collect();
-        let Some(anchor) = bevels
-            .iter()
-            .find(|f| mapped.iter().all(|i| f.faces.contains(i)))
-        else {
-            continue;
-        };
-        let allowed: BTreeSet<_> = bevels
-            .iter()
-            .flat_map(|f| f.faces.iter().copied())
-            .collect();
-        let mut reached: BTreeSet<_> = mapped.into_iter().collect();
-        let mut pending: Vec<_> = reached.iter().copied().collect();
-        while let Some(i) = pending.pop() {
-            if let Some(ns) = neighbours.get(&i) {
-                for (j, arc) in *ns {
-                    if arc == "smooth" && allowed.contains(j) && reached.insert(*j) {
-                        pending.push(*j);
-                    }
-                }
-            }
-        }
-        let extensions: Vec<_> = bevels
-            .iter()
-            .filter(|f| {
-                added(f)
-                    && !f.faces.is_empty()
-                    && f.faces.iter().all(|i| {
-                        reached.contains(i)
-                            && (touches_fillet(i)
-                                || neighbours.get(i).is_some_and(|ns| {
-                                    ns.iter()
-                                        .filter(|(j, arc)| {
-                                            arc == "smooth"
-                                                && reached.contains(j)
-                                                && touches_fillet(j)
-                                        })
-                                        .count()
-                                        >= 2
-                                }))
-                    })
-            })
+            .cloned()
             .collect();
         if extensions.is_empty() {
             continue;
         }
-        let candidates: Vec<_> = std::iter::once(anchor.id.clone())
-            .chain(extensions.iter().map(|f| f.id.clone()))
+        let candidates: Vec<_> = std::iter::once(anchor.clone())
+            .chain(extensions.iter().cloned())
             .collect();
-        absorbed.extend(extensions.iter().map(|f| f.id.clone()));
+        absorbed.extend(extensions);
         continued.push(FeatureChange {
             class: "continued".into(),
             family: "chamfers".into(),
-            old: Some(was.id.clone()),
-            new: Some(anchor.id.clone()),
+            old: Some(was.clone()),
+            new: Some(anchor.clone()),
             candidates,
             changes: BTreeMap::new(),
             what: "chamfer".into(),
@@ -1316,193 +1194,165 @@ fn describe(f: &Feature) -> (String, Option<[f64; 3]>) {
     (what, at)
 }
 
-/// The question and feature of an answer on one feature (`hole.function:holes:12.13`), as
-/// resuming reads them.
-fn feature_answer(id: &str) -> Option<(&str, &str, Vec<usize>)> {
-    let (question, feature) = id.split_once(':')?;
-    if !matches!(
-        question,
-        "hole.function"
-            | "hole.full_thread"
-            | "hole.frame"
-            | "hole.position"
-            | "hole.location"
-            | "diameter.fit"
-            | "diameter.runout"
-    ) {
-        return None;
-    }
-    let (family, support) = feature.split_once(':')?;
-    let faces = support
-        .split('.')
-        .map(|s| s.parse().ok())
-        .collect::<Option<Vec<usize>>>()?;
-    Some((question, family, faces))
+/// What `specify-pmi diff OLD NEW [--part K]` compares, with the parts it loaded (for its
+/// picture): one part of each file, or, with no part chosen and a file of several parts (or of a
+/// part placed other than once), the two assemblies part by part. The command line's `diff`,
+/// MCP's `diff` and `open` and the page's diff session all compare through [`compare`], so they
+/// cannot disagree.
+pub enum Comparison {
+    Part {
+        before: Box<LoadedPart>,
+        after: Box<LoadedPart>,
+        revised: Box<Revised>,
+    },
+    Assembly {
+        before: Vec<LoadedPart>,
+        after: Vec<LoadedPart>,
+        compared: assembly::Assembly,
+    },
 }
 
-struct Matching<'a> {
-    named: bool,
-    faces: BTreeMap<usize, Bind>,
-    old_features: &'a [Feature],
-    new_features: &'a [Feature],
-}
-
-impl Matching<'_> {
-    /// The old faces in the new part, or the first that does not carry.
-    fn faces(&self, old: &[usize]) -> std::result::Result<Vec<usize>, (usize, Bind)> {
-        old.iter()
-            .map(|i| match self.faces.get(i) {
-                Some(Bind::To(n)) => Ok(*n),
-                Some(other) => Err((*i, other.clone())),
-                None => Err((*i, Bind::Orphaned)),
-            })
-            .collect()
-    }
-
-    /// The new feature of *family* holding *faces*, or every candidate.
-    fn feature(&self, family: &str, faces: &[usize]) -> std::result::Result<&Feature, Vec<String>> {
-        let found: Vec<&Feature> = self
-            .new_features
-            .iter()
-            .filter(|f| {
-                f.id.split_once(':').map(|(fam, _)| fam) == Some(family)
-                    && faces.iter().all(|i| f.faces.contains(i))
-            })
-            .collect();
-        match found.as_slice() {
-            [one] => Ok(one),
-            many => Err(many.iter().map(|f| f.id.clone()).collect()),
+impl Comparison {
+    pub fn verdict(&self) -> &str {
+        match self {
+            Comparison::Part { revised, .. } => &revised.verdict,
+            Comparison::Assembly { compared, .. } => &compared.verdict,
         }
     }
 
-    /// *id*'s answer on the new part: its new ID, or why it does not carry.
-    fn answer(
-        &self,
-        id: &str,
-        answer: &Value,
-    ) -> std::result::Result<(String, Value), Box<Unresolved>> {
-        let unresolved = |class: &str, reason: String, candidates: Vec<String>| {
-            Box::new(Unresolved {
-                id: id.into(),
-                answer: answer.clone(),
-                class: class.into(),
-                reason,
-                candidates,
-                question: String::new(),
-            })
-        };
-        let gone = |(face, bind): (usize, Bind)| match bind {
-            Bind::NamedRefusal { reason, ambiguous } => unresolved(
-                if ambiguous { "ambiguous" } else { "unresolved" },
-                reason,
-                Vec::new(),
-            ),
-            Bind::Ambiguous(c) => unresolved(
-                "ambiguous",
-                format!("face {face} matches more than one face of the new part"),
-                c.iter().map(|n| format!("face {n}")).collect(),
-            ),
-            _ => unresolved(
-                "orphaned",
-                format!("face {face} has no match in the new part"),
-                Vec::new(),
-            ),
-        };
-        if let Some((question, family, faces)) = feature_answer(id) {
-            let feature = &id[question.len() + 1..];
-            if !self.old_features.iter().any(|f| f.id == feature) {
-                return Err(unresolved(
-                    "stale",
-                    format!("the old part has no {feature} either"),
-                    Vec::new(),
-                ));
+    pub fn summary(&self) -> &str {
+        match self {
+            Comparison::Part { revised, .. } => &revised.summary,
+            Comparison::Assembly { compared, .. } => &compared.summary,
+        }
+    }
+
+    /// `diff`'s `report.json`.
+    pub fn report(&self) -> Value {
+        match self {
+            Comparison::Part { revised, .. } => serde_json::to_value(revised),
+            Comparison::Assembly { compared, .. } => serde_json::to_value(compared),
+        }
+        .expect("a revision report serialises")
+    }
+
+    /// What a viewer needs to show the comparison without comparing again, as WASM `diff()`
+    /// returns it: [`part_diff`] or [`assembly_diff`], the Markdown headed `title`.
+    pub fn diff_json(&self, title: &str) -> Value {
+        match self {
+            Comparison::Part {
+                before,
+                after,
+                revised,
+            } => part_diff(before, after, revised, title),
+            Comparison::Assembly {
+                before,
+                after,
+                compared,
+            } => assembly_diff(before, after, compared, title),
+        }
+    }
+}
+
+/// Two revisions of a part compared, for a viewer: `{report, markdown, view}`, the report as
+/// `report.json` holds it, as Markdown headed `title` (with no picture), and what a viewer
+/// needs to draw the change ([`view`]). WASM `diff()` and the page's `GET diff` give it.
+pub fn part_diff(before: &LoadedPart, after: &LoadedPart, revised: &Revised, title: &str) -> Value {
+    serde_json::json!({
+        "report": serde_json::to_value(revised).expect("a revision report serialises"),
+        "markdown": revised.markdown(title, None),
+        "view": view(before, after, revised),
+    })
+}
+
+/// Two revisions of an assembly compared part by part, for a viewer: `{report, markdown,
+/// parts}`, the assembly's report and Markdown, and each part's `{name, status, old, new}`
+/// with its `report` when it is in both files, and its `markdown` (headed `#### name`) and
+/// `view` when it changed, shaped as [`part_diff`]'s.
+pub fn assembly_diff(
+    before: &[LoadedPart],
+    after: &[LoadedPart],
+    compared: &assembly::Assembly,
+    title: &str,
+) -> Value {
+    let parts: Vec<Value> = compared
+        .parts
+        .iter()
+        .map(|p| {
+            let mut row =
+                serde_json::json!({"name": p.name, "status": p.status, "old": p.old, "new": p.new});
+            if let Some(r) = &p.revised {
+                row["report"] = serde_json::to_value(r).expect("a revision report serialises");
+                if let ("changed", Some(o), Some(n)) = (p.status, &p.old, &p.new) {
+                    row["markdown"] = r
+                        .markdown_headed(&format!("#### {}", p.name), None, None)
+                        .into();
+                    row["view"] = view(&before[o.part], &after[n.part], r);
+                }
             }
-            let now = self.faces(&faces).map_err(gone)?;
-            return match self.feature(family, &now) {
-                Ok(f) => Ok((format!("{question}:{}", f.id), answer.clone())),
-                Err(candidates) if candidates.is_empty() => Err(unresolved(
-                    "unmatched",
-                    format!("no {family} feature of the new part holds its faces"),
-                    candidates,
-                )),
-                Err(candidates) => Err(unresolved(
-                    "ambiguous",
-                    format!("several {family} features of the new part hold its faces"),
-                    candidates,
-                )),
-            };
-        }
-        if id.starts_with("datum.")
-            && let Some(list) = answer.as_array()
-            && list.iter().all(Value::is_u64)
-        {
-            let old: Vec<usize> = list
-                .iter()
-                .filter_map(Value::as_u64)
-                .map(|i| i as usize)
-                .collect();
-            let now = self.faces(&old).map_err(gone)?;
-            return Ok((
-                id.into(),
-                Value::Array(now.into_iter().map(Value::from).collect()),
-            ));
-        }
-        let value = if self.named {
-            let mut failure = None;
-            crate::resume::names::map_value(id, answer, |i| {
-                self.faces(&[i]).map(|v| v[0]).map_err(|error| {
-                    let refusal = gone(error);
-                    let reason = refusal.reason.clone();
-                    failure = Some(refusal);
-                    reason
-                })
-            })
-            .map_err(|reason| {
-                failure.unwrap_or_else(|| unresolved("unresolved", reason, Vec::new()))
-            })?
-        } else {
-            answer.clone()
-        };
-        Ok((id.into(), value))
-    }
+            row
+        })
+        .collect();
+    serde_json::json!({
+        "report": serde_json::to_value(compared).expect("an assembly report serialises"),
+        "markdown": compared.markdown(title, None, None),
+        "parts": parts,
+    })
 }
 
-/// Carry *answers* (and *automatic*, the IDs the default path answered) from *old* to *new*.
-pub fn diff(old: &LoadedPart, new: &LoadedPart, given: &Map<String, Value>) -> Result<Revised> {
-    diff_with_options(old, new, given, DiffOptions::default())
+/// `diff OLD NEW`: part `part` of each file, or with none, the files' only parts, or their
+/// assemblies part by part (see [`Comparison`]). It reads only the PMI in the two files. The
+/// caller checks that both files have part `part`.
+pub fn compare(
+    old: &crate::part::File,
+    new: &crate::part::File,
+    part: Option<usize>,
+    options: DiffOptions,
+) -> Result<Comparison> {
+    if part.is_none() && (assembly::is_assembly(old) || assembly::is_assembly(new)) {
+        let (before, after) = (old.load_all()?, new.load_all()?);
+        let compared = assembly::diff_with_options(&before, &after, options)?;
+        return Ok(Comparison::Assembly {
+            before,
+            after,
+            compared,
+        });
+    }
+    let (before, after) = (old.load(part)?, new.load(part)?);
+    let revised = diff_with_options(&before, &after, options)?;
+    Ok(Comparison::Part {
+        before: Box::new(before),
+        after: Box::new(after),
+        revised: Box::new(revised),
+    })
+}
+
+/// What changed from *old* to *new*: the geometry, matched face by face, and the requirements
+/// each file's PMI states (ADR P11). Saved decisions only inform the list of new gaps.
+pub fn diff(old: &LoadedPart, new: &LoadedPart) -> Result<Revised> {
+    diff_with_options(old, new, DiffOptions::default())
 }
 
 /// Compare once, optionally retaining the exact scenes in the report JSON.
 pub fn diff_with_options(
     old: &LoadedPart,
     new: &LoadedPart,
-    given: &Map<String, Value>,
     options: DiffOptions,
 ) -> Result<Revised> {
     // One recognition of each part, for both its analysis and its fingerprints.
-    let old_q = qc::recognise(&old.part);
-    let new_q = qc::recognise(&new.part);
+    let old_q = old.recognition();
+    let new_q = new.recognition();
     let (old_analysis, new_analysis) = (
-        api::analyse_recognised(old, &old_q)?,
-        api::analyse_recognised(new, &new_q)?,
+        api::analyse_recognised(old, old_q)?,
+        api::analyse_recognised(new, new_q)?,
     );
-    // The PMI Specify wrote in a file: its answers.
-    let stored = |a: &Value| a["resume"]["answers"].as_object().cloned();
-    let (old_stored, new_stored) = (stored(&old_analysis), stored(&new_analysis));
-    // Answers given win; else the old file's own.
-    let (answers, answers_from) = match (&old_stored, given.is_empty()) {
-        (_, false) => (given.clone(), "given"),
-        (Some(a), true) => (a.clone(), "stored"),
-        (None, true) => (Map::new(), "none"),
-    };
-    let answers = &answers;
     let features = |a: &Value| -> Result<Vec<Feature>> {
         serde_json::from_value(a["features"].clone())
             .map_err(|e| api::Error::Analysis(format!("the analysis's features: {e}")))
     };
     let (old_features, new_features) = (features(&old_analysis)?, features(&new_analysis)?);
-    let corr =
-        qc::correspond(&old_q.fingerprints, &new_q.fingerprints).map_err(api::Error::Analysis)?;
+    let corr = qc::correspond(&old_q.fingerprints, &new_q.fingerprints)
+        .map_err(|e| api::Error::Analysis(e.to_string()))?;
     let geometric_faces: BTreeMap<usize, Bind> = corr
         .faces
         .iter()
@@ -1515,38 +1365,17 @@ pub fn diff_with_options(
             (e.old, bind)
         })
         .collect();
-    // Stored answers bind authored names. Existing CAD PMI keeps its independent
-    // geometric comparison: generic duplicate CAD labels are not saved answer anchors.
-    let mut faces = geometric_faces.clone();
-    let identities = crate::resume::names::identities(&old.face_names);
-    for (i, binding) in crate::resume::names::match_names(&identities, &new.face_names) {
-        use crate::resume::names::NameMatch;
-        let bind = match binding {
-            NameMatch::To(i) => Bind::To(i),
-            NameMatch::Missing(reason) => Bind::NamedRefusal {
-                reason,
-                ambiguous: false,
-            },
-            NameMatch::Ambiguous(reason) => Bind::NamedRefusal {
-                reason,
-                ambiguous: true,
-            },
-        };
-        faces.insert(i, bind);
-    }
-    let matching = Matching {
-        named: identities.iter().any(Option::is_some),
-        faces,
-        old_features: &old_features,
-        new_features: &new_features,
-    };
-
     let (old_size, new_size) = (size(&old.part), size(&new.part));
 
-    // Features, by specify-core's IDs.
+    // Features, by specify-pmi's IDs.
     let (old_records, new_records) = (
         records(&old_features, &old_q.fingerprints),
         records(&new_features, &new_q.fingerprints),
+    );
+    // Where each feature sits: quiddity's placements of their records.
+    let (old_placed, new_placed) = (
+        placed(&old.part, old_q, &old_features, &old_records),
+        placed(&new.part, new_q, &new_features, &new_records),
     );
     let family_of = |fs: &[Feature], id: &str| {
         fs.iter()
@@ -1568,17 +1397,38 @@ pub fn diff_with_options(
         if let Some(n) = &new_id {
             reached.insert(n.clone());
         }
-        let class = match e.class {
+        // A feature's centroid moves when material is cut from it or its holes are resized; it
+        // has moved only when its faces have (see `in_place`).
+        let mut changes = e.changes.clone();
+        if e.class == Class::Adapted
+            && changes.contains_key("position")
+            && corr.alignment.found
+            && e.moved == Some(false)
+        {
+            changes.remove("position");
+        }
+        // Without an alignment quiddity does not compare placement: an unchanged feature whose
+        // faces are displaced in the parts' own frames has moved there (its offset then includes
+        // any rigid motion of the part, as for faces). A resized one's faces move as it grows.
+        let mut class = e.class;
+        if !corr.alignment.found
+            && e.class == Class::Carried
+            && let Some(change) = &e.unaligned_position
+        {
+            changes.insert("position".into(), change.clone());
+            class = Class::Adapted;
+        }
+        let class = match class {
             Class::Carried => continue,
             // What a feature borders is context, not a change to it: a chamfer whose corners
             // are rounded is the same chamfer.
-            Class::Adapted if e.changes.keys().all(|k| CONTEXT.contains(&k.as_str())) => continue,
+            Class::Adapted if changes.keys().all(|k| CONTEXT.contains(&k.as_str())) => continue,
             Class::Adapted => "adapted",
             Class::Ambiguous => "ambiguous",
             _ => "orphaned",
         };
         if let Some(n) = &new_id {
-            changed.insert(n.clone(), e.changes.clone());
+            changed.insert(n.clone(), changes.clone());
         }
         let candidates: Vec<String> = e
             .candidates
@@ -1590,7 +1440,7 @@ pub fn diff_with_options(
         let old_feature = old_features.iter().find(|f| &f.id == old_id);
         let (what, at) = old_feature.map_or_else(|| (String::new(), None), describe);
         let place = old_feature
-            .map(|f| locate(f, &old_features, &old_size))
+            .map(|f| locate(f, &old_features, &old_size, &old_placed))
             .unwrap_or_default();
         feature_changes.push(FeatureChange {
             class: class.into(),
@@ -1598,14 +1448,12 @@ pub fn diff_with_options(
             old: Some(old_id.clone()),
             new: new_id,
             candidates,
-            changes: e.changes.clone(),
+            changes,
             what,
             became: String::new(),
             at,
             place,
-            axis: old_feature
-                .and_then(|f| along(&f.record))
-                .map(|(k, _, _)| k),
+            axis: old_feature.and_then(|f| axis_of(f, &old_placed)),
             there: Vec::new(),
             new_faces: Vec::new(),
             old_faces: Vec::new(),
@@ -1618,7 +1466,7 @@ pub fn diff_with_options(
             && !reached.contains(&f.id)
         {
             let (what, at) = describe(f);
-            let place = locate(f, &new_features, &new_size);
+            let place = locate(f, &new_features, &new_size, &new_placed);
             feature_changes.push(FeatureChange {
                 class: "new".into(),
                 family: f.family.clone(),
@@ -1630,7 +1478,7 @@ pub fn diff_with_options(
                 became: String::new(),
                 at,
                 place,
-                axis: along(&f.record).map(|(k, _, _)| k),
+                axis: axis_of(f, &new_placed),
                 there: Vec::new(),
                 new_faces: Vec::new(),
                 old_faces: Vec::new(),
@@ -1638,24 +1486,39 @@ pub fn diff_with_options(
         }
     }
 
-    fold(&mut feature_changes, &old_features, &new_features);
+    fold(
+        &mut feature_changes,
+        &old_features,
+        &new_features,
+        [
+            &twins(&old_q.fingerprints, &old_records),
+            &twins(&new_q.fingerprints, &new_records),
+        ],
+        // A hole or pattern laid out again or made another kind in its place: quiddity's
+        // replacements, by specify-pmi's IDs.
+        &corr
+            .replacements
+            .iter()
+            .filter_map(|r| {
+                Some((
+                    old_records.get(&r.old)?.clone(),
+                    new_records.get(&r.new)?.clone(),
+                ))
+            })
+            .collect(),
+    );
 
     treatments::fold_end_chamfers(
         &mut feature_changes,
         &old_features,
         &new_features,
-        &old.part,
+        &qc::end_chamfer_trims(&old.part, &new.part, &new_q.fingerprints, &corr),
+        &new_records,
         &new.part,
         &corr,
     );
 
-    continue_chamfers(
-        &mut feature_changes,
-        &old_features,
-        &new_features,
-        &corr,
-        &new_q.fingerprints,
-    );
+    continue_chamfers(&mut feature_changes, &corr, [&old_records, &new_records]);
 
     // An ambiguous feature's candidates in its own place on the new part.
     for f in feature_changes
@@ -1667,200 +1530,13 @@ pub fn diff_with_options(
             .iter()
             .filter(|c| {
                 f.place.on.is_empty()
-                    || new_features
-                        .iter()
-                        .find(|g| &&g.id == c)
-                        .is_some_and(|g| locate(g, &new_features, &new_size).on == f.place.on)
+                    || new_features.iter().find(|g| &&g.id == c).is_some_and(|g| {
+                        locate(g, &new_features, &new_size, &new_placed).on == f.place.on
+                    })
             })
             .cloned()
             .collect();
     }
-
-    // The answers.
-    let mut carried = Map::new();
-    let (mut migrated, mut unresolved, mut check) = (Vec::new(), Vec::new(), Vec::new());
-    // Each question the old part asks, in words.
-    let prompts: BTreeMap<String, String> = api::questions(&old_analysis, answers)?
-        .into_iter()
-        .map(|q| (q.id, q.prompt))
-        .collect();
-    let asked = |id: &str| prompts.get(id).cloned().unwrap_or_default();
-    let results: Vec<_> = answers
-        .iter()
-        .map(|(id, answer)| (id, answer, matching.answer(id, answer)))
-        .collect();
-    let mut reached: BTreeMap<&str, usize> = BTreeMap::new();
-    for (_, _, r) in &results {
-        if let Ok((now, _)) = r {
-            *reached.entry(now.as_str()).or_default() += 1;
-        }
-    }
-    for (id, answer, result) in &results {
-        match result {
-            // Two answers would carry to one: neither is chosen, as resuming does.
-            Ok((now, _)) if reached[now.as_str()] > 1 => unresolved.push(Unresolved {
-                id: (*id).clone(),
-                answer: (*answer).clone(),
-                class: "ambiguous".into(),
-                reason: format!("several requirements map to {now}; review required"),
-                candidates: vec![now.clone()],
-                question: String::new(),
-            }),
-            Ok((now, value)) => {
-                let (id, now, value) = (*id, now.clone(), value.clone());
-                if now != *id {
-                    migrated.push((id.clone(), now.clone()));
-                }
-                // A pattern changes with its members: an answer on two holes is checked when
-                // they are resized.
-                let changes_of = |feature: &str| {
-                    changed.get(feature).cloned().or_else(|| {
-                        new_features
-                            .iter()
-                            .find(|f| f.id == feature)
-                            .and_then(|f| f.members.iter().find_map(|m| changed.get(m).cloned()))
-                    })
-                };
-                if let Some(feature) = now.split_once(':').map(|(_, f)| f.to_string())
-                    && let Some(changes) = changes_of(&feature)
-                {
-                    check.push(Check {
-                        id: now.clone(),
-                        answer: value.clone(),
-                        axis: new_features
-                            .iter()
-                            .find(|f| f.id == feature)
-                            .and_then(|f| along(&f.record))
-                            .map(|(k, _, _)| k),
-                        feature,
-                        changes,
-                        question: asked(id),
-                    });
-                }
-                carried.insert(now, value);
-            }
-            Err(u) => unresolved.push((**u).clone()),
-        }
-    }
-    // A datum's settings (`datum.A.flatness`) follow it: they stay open with an open datum.
-    let open_datums: Vec<(String, String)> = unresolved
-        .iter()
-        .filter(|u| u.id.starts_with("datum.") && u.id.matches('.').count() == 1)
-        .map(|u| (format!("{}.", u.id), u.class.clone()))
-        .collect();
-    let settings: Vec<(String, String)> = carried
-        .keys()
-        .filter_map(|id| {
-            open_datums
-                .iter()
-                .find(|(datum, _)| id.starts_with(datum.as_str()))
-                .map(|(_, class)| (id.clone(), class.clone()))
-        })
-        .collect();
-    for (id, class) in settings {
-        let answer = carried
-            .remove(&id)
-            .expect("listed from the carried answers");
-        let datum = &id[..id.rfind('.').expect("a datum setting")];
-        unresolved.push(Unresolved {
-            reason: format!("its datum {datum} is unresolved"),
-            id,
-            answer,
-            class,
-            candidates: Vec::new(),
-            question: String::new(),
-        });
-    }
-    for u in &mut unresolved {
-        u.question = asked(&u.id);
-        // An answer on a removed feature says so, not which face went.
-        if u.class == "orphaned"
-            && let Some((question, _, _)) = feature_answer(&u.id)
-            && let Some(gone) = feature_changes.iter().find(|f| {
-                f.class == "orphaned" && f.old.as_deref() == Some(&u.id[question.len() + 1..])
-            })
-            && !gone.what.is_empty()
-        {
-            u.reason = format!("the {} was removed", gone.what);
-        }
-    }
-
-    // What the new part asks and finds that the old one did not.
-    // An old ID in the new part; one that does not carry names nothing new, so it can't match a
-    // new question or problem even where its old number is reused.
-    let rename = |id: &str| {
-        matching
-            .answer(id, &Value::Null)
-            .map(|(n, _)| n)
-            .unwrap_or_else(|_| format!("\u{0}gone {id}"))
-    };
-    let open = |analysis: &Value, answers: &Map<String, Value>| -> Result<Vec<(String, String)>> {
-        let qs = api::questions(analysis, answers)?;
-        Ok(crate::rules::open_questions(&qs, answers)
-            .iter()
-            .map(|q| {
-                (
-                    q.id.clone(),
-                    q.title
-                        .as_ref()
-                        .filter(|t| !q.prompt.contains(t.as_str()))
-                        .map_or_else(|| q.prompt.clone(), |t| format!("{t}: {}", q.prompt)),
-                )
-            })
-            .collect())
-    };
-    let before: BTreeSet<String> = open(&old_analysis, answers)?
-        .into_iter()
-        .map(|(id, _)| rename(&id))
-        .collect();
-    let questions: Vec<OpenQuestion> = open(&new_analysis, &carried)?
-        .into_iter()
-        .filter(|(id, _)| !before.contains(id))
-        .map(|(id, title)| OpenQuestion { id, title })
-        .collect();
-    let warnings = |analysis: &Value, answers: &Map<String, Value>| -> Result<Vec<Value>> {
-        let review = api::review(analysis, answers)?;
-        Ok(review["problems"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|p| p["severity"] != "info")
-            .collect())
-    };
-    // A problem is its code, its subject and its message; an old problem's subject (an answer
-    // ID, which its message may quote) is read in the new part first.
-    let key = |p: &Value, old: bool| {
-        let text = |k: &str| p[k].as_str().unwrap_or_default().to_string();
-        let (about, message) = (text("about"), text("message"));
-        if old && !about.is_empty() {
-            let now = rename(&about);
-            let message = message.replace(&about, &now);
-            (text("code"), now, message)
-        } else {
-            (text("code"), about, message)
-        }
-    };
-    let (was, now) = (
-        warnings(&old_analysis, answers)?,
-        warnings(&new_analysis, &carried)?,
-    );
-    let (was_keys, now_keys): (BTreeSet<_>, BTreeSet<_>) = (
-        was.iter().map(|p| key(p, true)).collect(),
-        now.iter().map(|p| key(p, false)).collect(),
-    );
-    let problems = Problems {
-        added: now
-            .iter()
-            .filter(|p| !was_keys.contains(&key(p, false)))
-            .cloned()
-            .collect(),
-        resolved: was
-            .iter()
-            .filter(|p| !now_keys.contains(&key(p, true)))
-            .cloned()
-            .collect(),
-    };
 
     // The picture's faces.
     let mut face_class: BTreeMap<usize, &'static str> = BTreeMap::new();
@@ -1925,81 +1601,105 @@ pub fn diff_with_options(
     }
     gone.sort_unstable();
     gone.dedup();
-
-    // The PMI: Specify's in the new file against the answers carried, and the files' own.
-    let new_prompts: BTreeMap<String, String> = api::questions(&new_analysis, &carried)?
-        .into_iter()
-        .map(|q| (q.id, q.prompt))
-        .collect();
-    let mut stored_changes = Vec::new();
-    if let Some(now) = &new_stored {
-        let ids: BTreeSet<&String> = carried.keys().chain(now.keys()).collect();
-        let word = |v: &Value| match v {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        for id in ids {
-            let (was, is) = (carried.get(id), now.get(id));
-            let class = match (was, is) {
-                (Some(a), Some(b)) if a == b => continue,
-                (Some(_), Some(_)) => "changed",
-                (Some(_), None) => "removed",
-                _ => "added",
-            };
-            stored_changes.push(PmiChange {
-                class: class.into(),
-                on: new_prompts.get(id).cloned().unwrap_or_default(),
-                old: was.map(word),
-                new: is.map(word),
-                id: id.clone(),
-            });
+    let (other_faces, unchanged_faces, context_faces) = other_faces(
+        &corr,
+        [&old_analysis, &new_analysis],
+        [&old_q.fingerprints, &new_q.fingerprints],
+        &feature_changes,
+    )?;
+    // The faces listed there show in the picture too: changed, with the old face as a ghost.
+    // A face only trimmed by its neighbours' moves stays plain, so the moved face stands out.
+    for c in &other_faces {
+        match (c.class.as_str(), c.old, c.new) {
+            ("adapted" | "moved", Some(o), Some(n)) if !c.trimmed => {
+                face_class.entry(n).or_insert("changed");
+                gone.push(o);
+            }
+            ("ambiguous", _, _) => {
+                for &n in &c.candidates {
+                    face_class.entry(n).or_insert("ambiguous");
+                }
+            }
+            _ => {}
         }
     }
-    let list = |a: &Value| a["existing"].as_array().cloned().unwrap_or_default();
-    let (old_existing, new_existing) = (list(&old_analysis), list(&new_analysis));
-    // Plan scenes with the same geometry-bound history as the eventual write.
-    // Keep opaque transport out of legacy answer counts and stored-answer diffs.
-    let mut pmi_answers = carried.clone();
-    crate::characteristics::carry_revision(old, new, &corr, &mut pmi_answers)
-        .map_err(api::Error::Analysis)?;
-    let (items, scenes) = pmi::diff(
+    gone.sort_unstable();
+    gone.dedup();
+
+    // The PMI: each file's own requirements, compared through the face matching.
+    let pmi::Compared {
+        items,
+        scenes,
+        new_file,
+        new_ids,
+        face_checks,
+    } = pmi::diff(
         old,
         new,
         (&old_analysis, &new_analysis),
-        (!given.is_empty()).then_some(given),
-        &pmi_answers,
+        &corr,
         (
             &geometric_faces,
             corr.alignment.found.then_some(&corr.alignment.rotation),
         ),
         (&old_features, &new_features),
     )?;
-
-    let check_lines = pmi::check_lines(&check, &new_features, &scenes.new);
+    // The new file's requirements on a feature that moved or changed size: a pattern changes
+    // with its members.
+    let mut changed_features: BTreeMap<String, BTreeMap<String, qc::Change>> = changed.clone();
+    for f in &new_features {
+        if !changed_features.contains_key(&f.id)
+            && let Some(changes) = f.members.iter().find_map(|m| changed.get(m))
+        {
+            changed_features.insert(f.id.clone(), changes.clone());
+        }
+    }
+    let mut check = pmi::checks(&changed_features, &new_features, &new_file, &new_placed);
+    // Then those resting on a face that changed, each requirement once.
+    for c in face_checks {
+        if !check.iter().any(|k| k.id == c.id) {
+            check.push(c);
+        }
+    }
+    // Information only: new features with neither PMI nor a stored decision on their faces.
+    let mut covered = pmi::stated_faces(&new_file);
+    if let Some(rows) = new_analysis["table"]["rows"].as_array() {
+        for row in rows {
+            if row["state"] == "decided_none"
+                && let Some(faces) = row["faces"].as_array()
+            {
+                for face in faces {
+                    if let Some(face) = face.as_u64().and_then(|face| usize::try_from(face).ok()) {
+                        covered.insert(face);
+                    }
+                }
+            }
+        }
+    }
+    let new_unstated: Vec<Unstated> = feature_changes
+        .iter()
+        .filter(|c| c.class == "new")
+        .filter(|c| !c.new_faces.iter().any(|f| covered.contains(f)))
+        .filter_map(|c| {
+            Some(Unstated {
+                feature: c.new.clone()?,
+                what: c.what.clone(),
+            })
+        })
+        .collect();
+    for c in &mut check {
+        if let Some(id) = new_ids.get(&c.id) {
+            c.id = id.clone();
+        }
+    }
+    let check_lines = pmi::check_lines(&check, &new_features);
+    let pmi_before = pmi_picture::before_graphics(&items, &scenes);
     let pmi_graphics = pmi_picture::graphics(&items, &scenes);
     let pmi = Pmi {
-        answers_from: answers_from.into(),
-        new_stored: new_stored.is_some(),
-        stored: stored_changes,
-        existing: compare_existing(
-            &old_existing,
-            &new_existing,
-            &geometric_faces,
-            &old_features,
-            &new_features,
-        ),
-        existing_count: [old_existing.len(), new_existing.len()],
         items,
         scenes: options.scenes.then_some(scenes),
     };
-    let open_count = unresolved.len() + questions.len();
-    let verdict = if !problems.added.is_empty() {
-        "problems"
-    } else if open_count > 0 {
-        "decide"
-    } else {
-        "ok"
-    };
+    let verdict = verdict_of(&check, &pmi.items);
     let plural = |n: usize, one: &str, many: &str| {
         if n == 1 {
             format!("1 {one}")
@@ -2060,11 +1760,23 @@ pub fn diff_with_options(
             )
         });
     }
-    let pmi_changes = pmi.items.len();
+    // Renumbering alone is not a change to a requirement (it is listed after the changes).
+    let pmi_changes = pmi.items.iter().filter(|c| c.class != "renumbered").count();
     if pmi_changes > 0 {
         part.push(format!(
             "{} to the PMI",
             plural(pmi_changes, "change", "changes")
+        ));
+    }
+    let renumbered = pmi.items.len() - pmi_changes;
+    if renumbered > 0 {
+        part.push(format!(
+            "{} (requirements unchanged)",
+            plural(
+                renumbered,
+                "characteristic number changed",
+                "characteristic numbers changed"
+            )
         ));
     }
     let mut part = if part.is_empty() {
@@ -2073,41 +1785,7 @@ pub fn diff_with_options(
         part.join(", ")
     };
     part[..1].make_ascii_uppercase();
-    let mut summary = match verdict {
-        "ok" if carried.is_empty() => {
-            format!(
-                "{part}. There are no saved requirements to apply, and no new requirements to specify."
-            )
-        }
-        "ok" => format!(
-            "{part}. {} to the changed part.",
-            if carried.len() == 1 {
-                "The requirement still applies".to_string()
-            } else {
-                format!("All {} requirements still apply", carried.len())
-            }
-        ),
-        "decide" => {
-            let mut parts = Vec::new();
-            if !unresolved.is_empty() {
-                parts.push(format!(
-                    "{} could not be applied",
-                    plural(unresolved.len(), "requirement", "requirements")
-                ));
-            }
-            if !questions.is_empty() {
-                parts.push(format!(
-                    "{} to specify",
-                    plural(questions.len(), "new requirement", "new requirements")
-                ));
-            }
-            format!("{part}. A decision is needed: {}.", parts.join(", "))
-        }
-        _ => format!(
-            "{part}. Review finds {} on the new part it did not before.",
-            plural(problems.added.len(), "problem", "problems")
-        ),
-    };
+    let mut summary = format!("{part}.");
     if !check_lines.is_empty() {
         summary.push_str(&format!(
             " {} need{} checking: {}",
@@ -2117,40 +1795,94 @@ pub fn diff_with_options(
         ));
         summary.push('.');
     }
-    carried = pmi_answers;
-    crate::bom::carry(old, &mut carried).map_err(api::Error::Analysis)?;
     let alignment = corr.alignment.clone();
+    // Whether the motion taken lays the old part onto itself (quiddity compares the faces'
+    // surfaces exactly): a symmetric part saved turned has not moved.
+    let self_fit = corr.self_fit == Some(true);
     let mut revised = Revised {
+        pmi_before,
         pmi_graphics,
         check_lines,
         pmi,
         verdict: verdict.into(),
         summary,
-        answers: carried,
-        migrated,
-        unresolved,
         check,
         features: feature_changes,
+        other_faces,
+        unchanged_faces,
+        context_faces,
         measures: Measures {
             old: old_size,
             new: new_size,
         },
-        questions,
-        problems,
+        frame_tie: None,
+        new_unstated,
         faces: face_class,
         gone,
+        face_changes: pmi::face_changes(&corr, (&old_analysis, &new_analysis)),
         correspondence: Some(corr),
         still: true,
     };
-    revised.still = revised.motion().is_none() || onto_itself(&old_q.fingerprints, &alignment);
+    revised.still = revised.motion().is_none() || self_fit;
+    revised.frame_tie = frame_tie(&alignment, revised.motion());
     Ok(revised)
 }
 
-/// Whether *a* takes a part onto itself: each face, moved, has a face of the same surface and
-/// area where it now is.
-fn onto_itself(prints: &qc::Fingerprints, a: &qc::Alignment) -> bool {
-    let tol = prints.scale * 1e-3;
-    let moved = |p: [f64; 3]| {
+/// The faces whose change no feature explains, and how many faces are unchanged: the
+/// correspondence's changed, removed, ambiguous and new faces, less those any feature of the
+/// report holds (old faces against the features' old faces, new against their new).
+///
+/// A feature's context is not listed: a face that only trimmed (its area changed, its surface did
+/// not) beside a face a feature holds, and a new or removed face all of whose neighbours a
+/// feature holds (a counterbore's floor), changed because of that feature.
+fn other_faces(
+    corr: &Correspondence,
+    analyses: [&Value; 2],
+    prints: [&qc::Fingerprints; 2],
+    features: &[FeatureChange],
+) -> Result<(Vec<FaceChange>, usize, usize)> {
+    // The analysis's faces, by position (one entry per face). A face with no area or centroid
+    // (`unmeasured`) has no entry here: it cannot be compared, so it is never reported.
+    struct Face {
+        kind: String,
+        area: f64,
+        centroid: [f64; 3],
+        direction: Option<[f64; 3]>,
+        radius: Option<f64>,
+    }
+    let described = |a: &Value| -> Result<Vec<Option<Face>>> {
+        let faces: Vec<crate::features::Face> = serde_json::from_value(a["faces"].clone())
+            .map_err(|e| api::Error::Analysis(format!("the analysis's faces: {e}")))?;
+        Ok(faces
+            .into_iter()
+            .map(|f| {
+                let (area, centroid) = (f.area?, f.centroid?);
+                Some(Face {
+                    kind: f.kind,
+                    area,
+                    centroid,
+                    direction: f.direction,
+                    radius: f.radius,
+                })
+            })
+            .collect())
+    };
+    let (old_faces, new_faces) = (described(analyses[0])?, described(analyses[1])?);
+    let claimed_old: BTreeSet<usize> = features
+        .iter()
+        .flat_map(|f| &f.old_faces)
+        .copied()
+        .collect();
+    let claimed_new: BTreeSet<usize> = features
+        .iter()
+        .flat_map(|f| &f.new_faces)
+        .copied()
+        .collect();
+    let a = &corr.alignment;
+    let moved = |p: [f64; 3]| -> [f64; 3] {
+        if !a.found {
+            return p;
+        }
         [0, 1, 2].map(|i| {
             a.rotation[i][0] * p[0]
                 + a.rotation[i][1] * p[1]
@@ -2158,22 +1890,308 @@ fn onto_itself(prints: &qc::Fingerprints, a: &qc::Alignment) -> bool {
                 + a.translation[i]
         })
     };
-    let same_area = |x: Option<f64>, y: Option<f64>| match (x, y) {
-        (Some(x), Some(y)) => (x - y).abs() <= 1e-3 * x.abs().max(y.abs()),
-        (x, y) => x == y,
+    let turned = |d: [f64; 3]| -> [f64; 3] {
+        if !a.found {
+            return d;
+        }
+        [0, 1, 2]
+            .map(|i| a.rotation[i][0] * d[0] + a.rotation[i][1] * d[1] + a.rotation[i][2] * d[2])
     };
-    prints.faces.iter().all(|f| {
-        let c = moved(f.centroid);
-        prints.faces.iter().any(|g| {
-            g.surface == f.surface
-                && same_area(f.area, g.area)
-                && (0..3)
-                    .map(|k| (c[k] - g.centroid[k]).powi(2))
-                    .sum::<f64>()
-                    .sqrt()
-                    <= tol
-        })
+    let round = |x: f64| {
+        let r = (x * 1e6).round() / 1e6;
+        if r == 0.0 { 0.0 } else { r }
+    };
+    let round3 = |v: [f64; 3]| v.map(round);
+    let unclaimed = |old: Option<usize>, new: Option<usize>| {
+        !old.is_some_and(|i| claimed_old.contains(&i))
+            && !new.is_some_and(|i| claimed_new.contains(&i))
+    };
+    // A removed, ambiguous or new face: what it was or is. A face of the old part is put where
+    // the alignment takes it.
+    let alone = |class: &str, old: Option<usize>, new: Option<usize>, f: &Face| {
+        let of_old = old.is_some() && new.is_none();
+        let direction = f
+            .direction
+            .map(|d| round3(if of_old { turned(d) } else { d }));
+        FaceChange {
+            class: class.into(),
+            old,
+            new,
+            candidates: Vec::new(),
+            kind: f.kind.clone(),
+            was_kind: None,
+            area: None,
+            only_area: Some(round(f.area)),
+            normal: direction.filter(|_| f.kind == "plane"),
+            offset: None,
+            tilt: None,
+            radius: None,
+            only_radius: f.radius.map(round),
+            axis: direction.filter(|_| f.kind != "plane"),
+            axis_move: None,
+            at: round3(if of_old {
+                moved(f.centroid)
+            } else {
+                f.centroid
+            }),
+            trimmed: false,
+        }
+    };
+    // Whether a feature holds a face's neighbour (any of them, or every one) on that side.
+    let borders = |side: usize, face: usize, all: bool| {
+        let claimed = if side == 0 {
+            &claimed_old
+        } else {
+            &claimed_new
+        };
+        let Some(print) = prints[side].faces.get(face) else {
+            return false;
+        };
+        let held = |n: &(usize, String)| claimed.contains(&n.0);
+        if all {
+            !print.neighbours.is_empty() && print.neighbours.iter().all(held)
+        } else {
+            print.neighbours.iter().any(held)
+        }
+    };
+    let mut out = Vec::new();
+    let mut unchanged = 0;
+    let mut context = 0;
+    for e in &corr.faces {
+        match e.class {
+            // With no alignment found the correspondence compares no placement: a carried face
+            // is the same surface, wherever it is. Here the parts' own frames are compared.
+            Class::Carried if a.found => unchanged += 1,
+            Class::Orphaned => {
+                if unclaimed(Some(e.old), None)
+                    && let Some(f) = old_faces.get(e.old).and_then(Option::as_ref)
+                {
+                    if borders(0, e.old, true) {
+                        context += 1;
+                    } else {
+                        out.push(alone("orphaned", Some(e.old), None, f));
+                    }
+                }
+            }
+            Class::Ambiguous => {
+                let covered = e.candidates.iter().any(|c| claimed_new.contains(c));
+                if unclaimed(Some(e.old), None)
+                    && !covered
+                    && let Some(f) = old_faces.get(e.old).and_then(Option::as_ref)
+                {
+                    if borders(0, e.old, true) {
+                        context += 1;
+                    } else {
+                        let mut c = alone("ambiguous", Some(e.old), None, f);
+                        c.candidates = e.candidates.clone();
+                        out.push(c);
+                    }
+                }
+            }
+            Class::Carried | Class::Adapted => {
+                let carried = e.class == Class::Carried;
+                let Some(n) = e.new else { continue };
+                if !unclaimed(Some(e.old), Some(n)) {
+                    continue;
+                }
+                let (Some(was), Some(now)) = (
+                    old_faces.get(e.old).and_then(Option::as_ref),
+                    new_faces.get(n).and_then(Option::as_ref),
+                ) else {
+                    continue;
+                };
+                let mut c = alone(
+                    if carried { "moved" } else { "adapted" },
+                    Some(e.old),
+                    Some(n),
+                    now,
+                );
+                c.only_area = None;
+                c.only_radius = None;
+                c.area = Some([round(was.area), round(now.area)]);
+                c.radius = was
+                    .radius
+                    .zip(now.radius)
+                    .map(|(x, y)| [round(x), round(y)]);
+                c.was_kind = (was.kind != now.kind).then(|| was.kind.clone());
+                // How the surface moved, and whether it only trimmed, are quiddity's.
+                c.offset = e.offset.map(round);
+                c.tilt = e.tilt.map(round);
+                c.axis_move = e.axis_move.map(round3);
+                c.trimmed = e.trimmed;
+                let trimmed = c.trimmed;
+                if carried {
+                    unchanged += usize::from(trimmed);
+                    if trimmed {
+                        continue;
+                    }
+                } else if trimmed && (borders(0, e.old, false) || borders(1, n, false)) {
+                    context += 1;
+                    continue;
+                }
+                out.push(c);
+            }
+            Class::New => {}
+            // A class this build does not know is reported as it stands, never as a known one.
+            _ => {
+                if unclaimed(Some(e.old), e.new)
+                    && let Some(f) = old_faces.get(e.old).and_then(Option::as_ref)
+                {
+                    out.push(alone("unrecognised", Some(e.old), e.new, f));
+                }
+            }
+        }
+    }
+    for &n in &corr.new_faces {
+        if unclaimed(None, Some(n))
+            && let Some(f) = new_faces.get(n).and_then(Option::as_ref)
+        {
+            if borders(1, n, true) {
+                context += 1;
+            } else {
+                out.push(alone("new", None, Some(n), f));
+            }
+        }
+    }
+    // What moved or changed shape first, then faces only trimmed by their neighbours' changes.
+    out.sort_by_key(|c| c.trimmed);
+    Ok((out, unchanged, context))
+}
+
+/// The tie a symmetric part leaves (see [`FrameTie`]): quiddity found another motion that fits as
+/// many anchors and took the one nearest the identity. A turned part's free turn about its axis
+/// is no tie: nothing is placed by it. The other motion named is one of quiddity's alternatives
+/// (`Alignment::alternative_motions`), as the turn it makes after the motion taken: the smallest
+/// turn, and of equal turns the one about Z, then Y, then X, then a skew axis, so the note does
+/// not depend on the order quiddity lists them in (which follows the file's face numbering).
+fn frame_tie(a: &qc::Alignment, motion: Option<String>) -> Option<FrameTie> {
+    if !a.found || !a.symmetric || a.axisymmetric {
+        return None;
+    }
+    let alternative = match a.fold {
+        Some(k) if k > 1 => Some(format!(
+            "a {}° turn about the part's axis",
+            num(360.0 / k as f64)
+        )),
+        _ => a
+            .alternative_motions
+            .iter()
+            .filter_map(|m| {
+                // The other motion relative to the one taken: its rotation times the taken
+                // one's transpose.
+                let r: [[f64; 3]; 3] = std::array::from_fn(|i| {
+                    std::array::from_fn(|j| (0..3).map(|k| m.r[i][k] * a.rotation[j][k]).sum())
+                });
+                turn(&r)
+            })
+            .min_by_key(|(degrees, axis)| {
+                let rank = ["Z", "Y", "X"].iter().position(|n| n == axis).unwrap_or(3);
+                ((degrees * 10.0).round() as i64, rank)
+            })
+            .map(|(degrees, axis)| format!("a {}° turn about {axis}", num(degrees))),
+    };
+    let other = alternative
+        .clone()
+        .unwrap_or_else(|| "another rigid motion".into());
+    let note = match &motion {
+        None => format!("Matched in the file's frame; {other} fits equally."),
+        Some(m) => {
+            format!("Matched by the motion nearest the file's frame ({m}); {other} fits equally.")
+        }
+    };
+    Some(FrameTie {
+        motion,
+        alternative,
+        note,
     })
+}
+
+/// A rotation's turn in degrees and the axis it is about (`X`, `Y`, `Z` or `a skew axis`); `None`
+/// for a turn under half a degree.
+fn turn(r: &[[f64; 3]; 3]) -> Option<(f64, String)> {
+    let degrees = (((r[0][0] + r[1][1] + r[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0))
+        .acos()
+        .to_degrees();
+    if degrees < 0.5 {
+        return None;
+    }
+    let mut axis = [r[2][1] - r[1][2], r[0][2] - r[2][0], r[1][0] - r[0][1]];
+    let mut length = axis.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if length < 1e-6 && degrees > 90.0 {
+        // At π the skew part vanishes; R + I = 2 n nᵀ. Its largest
+        // column gives the axis without dividing by a tiny sine of the turn.
+        axis = (0..3)
+            .map(|j| std::array::from_fn(|i| r[i][j] + if i == j { 1.0 } else { 0.0 }))
+            .max_by(|a: &[f64; 3], b| {
+                let norm = |v: &[f64; 3]| v.iter().map(|x| x * x).sum::<f64>();
+                norm(a).total_cmp(&norm(b))
+            })
+            .expect("three columns");
+        length = axis.iter().map(|v| v * v).sum::<f64>().sqrt();
+    }
+    let about = (0..3)
+        .find(|&i| length > 1e-9 && (axis[i] / length).abs() > 0.99)
+        .map_or_else(|| "a skew axis".to_string(), |i| AXES[i].to_string());
+    Some((degrees, about))
+}
+
+impl FaceChange {
+    /// The change in a line: `face 7 → 7 (plane, normal (0, 0, 1)): moved 5 mm outward`.
+    pub fn line(&self) -> String {
+        let name = |i: Option<usize>| i.map_or("—".to_string(), |i| i.to_string());
+        let faces = if self.candidates.is_empty() {
+            format!("face {} → {}", name(self.old), name(self.new))
+        } else {
+            let any: Vec<String> = self.candidates.iter().map(usize::to_string).collect();
+            format!("face {} → one of {}", name(self.old), any.join(", "))
+        };
+        let vector = |v: &[f64; 3]| format!("({})", v.map(num).join(", "));
+        let mut what = vec![self.kind.clone()];
+        if let Some(n) = &self.normal {
+            what.push(format!("normal {}", vector(n)));
+        }
+        let mut says = Vec::new();
+        match self.class.as_str() {
+            "orphaned" => says.push("removed".to_string()),
+            "ambiguous" => says.push("can't tell which face it became".to_string()),
+            "new" => says.push("added".to_string()),
+            _ => {}
+        }
+        if let Some(was) = &self.was_kind {
+            says.push(format!("was a {was}"));
+        }
+        if let Some(d) = self.offset.filter(|d| d.abs() >= 0.005) {
+            says.push(format!(
+                "moved {} mm {}",
+                num(d.abs()),
+                if d > 0.0 { "outward" } else { "inward" }
+            ));
+        }
+        if let Some(t) = self.tilt {
+            says.push(format!("turned {}°", num(t)));
+        }
+        if let Some([a, b]) = self.radius.filter(|[a, b]| (a - b).abs() >= 0.005) {
+            says.push(format!("radius {} → {} mm", num(a), num(b)));
+        }
+        if let Some(r) = self.only_radius {
+            says.push(format!("radius {} mm", num(r)));
+        }
+        if let Some(m) = &self.axis_move
+            && m.iter().any(|x| x.abs() >= 0.005)
+        {
+            says.push(format!("axis moved {} mm", vector(m)));
+        }
+        if let Some([a, b]) = self.area.filter(|[a, b]| (a - b).abs() >= 0.005) {
+            says.push(format!("area {} → {} mm²", num(a), num(b)));
+        }
+        if let Some(a) = self.only_area {
+            says.push(format!("{} mm²", num(a)));
+        }
+        if says.is_empty() {
+            says.push("changed".to_string());
+        }
+        format!("{faces} ({}): {}", what.join(", "), says.join(", "))
+    }
 }
 
 impl Revised {
@@ -2310,30 +2328,9 @@ impl Revised {
         if !a.found {
             return None;
         }
-        let r = &a.rotation;
-        let turn = (((r[0][0] + r[1][1] + r[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0))
-            .acos()
-            .to_degrees();
         let mut words = Vec::new();
-        if turn >= 0.5 {
-            let mut axis = [r[2][1] - r[1][2], r[0][2] - r[2][0], r[1][0] - r[0][1]];
-            let mut length = axis.iter().map(|v| v * v).sum::<f64>().sqrt();
-            if length < 1e-6 && turn > 90.0 {
-                // At π the skew part vanishes; R + I = 2 n nᵀ. Its largest
-                // column gives the axis without dividing by a tiny sine of the turn.
-                axis = (0..3)
-                    .map(|j| std::array::from_fn(|i| r[i][j] + if i == j { 1.0 } else { 0.0 }))
-                    .max_by(|a: &[f64; 3], b| {
-                        let norm = |v: &[f64; 3]| v.iter().map(|x| x * x).sum::<f64>();
-                        norm(a).total_cmp(&norm(b))
-                    })
-                    .expect("three columns");
-                length = axis.iter().map(|v| v * v).sum::<f64>().sqrt();
-            }
-            let about = (0..3)
-                .find(|&i| length > 1e-9 && (axis[i] / length).abs() > 0.99)
-                .map_or_else(|| "a skew axis".to_string(), |i| AXES[i].to_string());
-            words.push(format!("turned {}° about {about}", num(turn)));
+        if let Some((degrees, about)) = turn(&a.rotation) {
+            words.push(format!("turned {}° about {about}", num(degrees)));
         }
         let shift: Vec<String> = (0..3)
             .filter(|&i| a.translation[i].abs() >= 0.05)
@@ -2451,6 +2448,9 @@ impl Revised {
                  where it is now.\n"
             );
         }
+        if let Some(tie) = &self.frame_tie {
+            let _ = writeln!(s, "{}\n", tie.note);
+        }
         if !self.features.is_empty() {
             s += "**What changed**\n\n";
             for (line, _) in self.change_lines() {
@@ -2458,40 +2458,55 @@ impl Revised {
             }
             s += "\n";
         }
+        if !self.new_unstated.is_empty() {
+            let what: Vec<&str> = self.new_unstated.iter().map(|u| u.what.as_str()).collect();
+            let _ = writeln!(
+                s,
+                "New in this revision with nothing stated: {}.\n",
+                what.join("; ")
+            );
+        }
+        if !self.other_faces.is_empty() {
+            let _ = writeln!(
+                s,
+                "**Other faces** (no feature above explains them; {} unchanged)\n",
+                plural_of(self.unchanged_faces, "face")
+            );
+            for c in &self.other_faces {
+                let _ = writeln!(s, "- {}", c.line());
+            }
+            s += "\n";
+        }
         {
             let p = &self.pmi;
             let mut lines = Vec::new();
-            if p.answers_from == "stored" {
-                lines.push(
-                    "The comparison uses the requirements stored in the old file's Specify PMI."
-                        .into(),
-                );
-            }
-            // Only where the old file held them: answers kept beside the files stay there.
-            if p.answers_from == "stored" && !p.new_stored && !self.answers.is_empty() {
-                lines.push(
-                    "The new file has no Specify PMI yet: write the applicable requirements \
-                     (`answers.json`) to it with `specify-core write`."
-                        .into(),
-                );
-            }
-            for c in &p.items {
+            // A requirement only numbered differently has not changed: it follows the changes.
+            let (renumbered, edits): (Vec<_>, Vec<_>) =
+                p.items.iter().partition(|c| c.class == "renumbered");
+            for c in edits.into_iter().chain(renumbered) {
                 let prefix = c.number.map_or(String::new(), |n| format!("#{n} "));
                 let was = c.old.as_deref().unwrap_or_default();
                 let now = c.new.as_deref().unwrap_or_default();
                 let text = match c.class.as_str() {
                     "changed" => format!("{was} → {now}"),
-                    "removed" if c.number.is_some() => format!("retired: {was}"),
+                    // A number is retired only from a carried history.
+                    "removed" if c.reason.as_deref() == Some("retired") => {
+                        format!("retired: {was}")
+                    }
                     "removed" => format!("removed: {was}"),
                     "renumbered" => {
-                        format!("{now}: {}", c.reason.as_deref().unwrap_or("renumbered"))
+                        format!(
+                            "{now}: unchanged; {}",
+                            c.reason.as_deref().unwrap_or("renumbered")
+                        )
                     }
                     _ => format!("added: {now}"),
                 };
                 let reason = c
                     .reason
                     .as_deref()
-                    .filter(|r| !["retired"].contains(r) && c.class != "renumbered")
+                    .filter(|r| *r != "retired" && c.class != "renumbered")
+                    .or(c.detail.as_deref())
                     .map_or(String::new(), |r| format!("; {r}"));
                 lines.push(format!("{prefix}{text} ({}{reason})", c.on));
             }
@@ -2503,24 +2518,6 @@ impl Revised {
                 s += "\n";
             }
         }
-        if !self.unresolved.is_empty() {
-            s += "**Requirements not applied**\n\n";
-            for u in &self.unresolved {
-                let _ = writeln!(
-                    s,
-                    "- **{}** (`{}`): {}{}",
-                    fmt(&u.answer),
-                    u.id,
-                    u.reason,
-                    if u.candidates.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({})", u.candidates.join(", "))
-                    }
-                );
-            }
-            s += "\n";
-        }
         if !self.check.is_empty() {
             s += "**Requirements to check**\n\n";
             for line in &self.check_lines {
@@ -2528,37 +2525,12 @@ impl Revised {
             }
             s += "\n";
         }
-        if !self.questions.is_empty() {
-            s += "**Requirements to specify**\n\n";
-            for q in &self.questions {
-                let _ = writeln!(s, "- {} (`{}`)", q.title, q.id);
-            }
-            s += "\n";
-        }
-        if !self.problems.added.is_empty() {
-            s += "**New problems**\n\n";
-            for p in &self.problems.added {
-                let _ = writeln!(s, "- {}", p["message"].as_str().unwrap_or_default());
-            }
-            s += "\n";
-        }
-        if !self.migrated.is_empty() {
-            let _ = writeln!(
-                s,
-                "{} carried to renumbered faces.\n",
-                if self.migrated.len() == 1 {
-                    "1 requirement was".to_string()
-                } else {
-                    format!("{} requirements were", self.migrated.len())
-                }
-            );
-        }
         s
     }
 }
 
-/// What a viewer needs to draw the new part as [`picture`] draws it: both parts' meshes (as
-/// `specify-core mesh` writes them), each new face's class (`changed`, `new` or `ambiguous`;
+/// What a viewer needs to draw the new part as [`picture`]'s After panel draws it: both parts' meshes (as
+/// `specify-pmi mesh` writes them), each new face's class (`changed`, `new` or `ambiguous`;
 /// unchanged faces left out), the old faces that are gone or moved, and `motion`, the rotation
 /// rows and translation taking the old part's frame to the new one's (`null` when none was
 /// found, the frames then taken as one). `changes` is the report's "What changed" lines, in its
@@ -2595,61 +2567,92 @@ pub fn view(old: &LoadedPart, new: &LoadedPart, revised: &Revised) -> Value {
     })
 }
 
-/// The new part's picture: an isometric view, its faces coloured by what changed (changed
-/// orange, new green, ambiguous purple, the rest grey) with the old part's gone or moved faces
-/// over it in translucent red, as a PNG *width* pixels wide.
+/// The widest picture drawn, in pixels; a caller asking for more gets this.
+pub const MAX_PICTURE_WIDTH: u32 = 4096;
+
+/// The revision's picture: Before and After panels from one isometric camera, as a PNG
+/// *width* pixels wide. Before draws the old part aligned to the new one, with changed, moved or
+/// gone faces and removed or changed callouts in red; After draws the new part (changed orange,
+/// new green, ambiguous purple, the rest grey) with gone faces and removed callouts in
+/// translucent red.
 pub fn picture(old: &LoadedPart, new: &LoadedPart, revised: &Revised, width: u32) -> Vec<u8> {
+    let (red, grey) = ([0.84, 0.16, 0.16], [0.80, 0.81, 0.83]);
     let colour = |class: Option<&&str>| -> [f64; 3] {
         match class.copied() {
             Some("changed") => [0.88, 0.48, 0.0],
             Some("new") => [0.04, 0.56, 0.24],
             Some("ambiguous") => [0.48, 0.25, 0.75],
-            _ => [0.80, 0.81, 0.83],
+            _ => grey,
         }
     };
     let mesh_new = crate::mesh::mesh(new);
     let mesh_old = crate::mesh::mesh(old);
-    let solid = triangles(&mesh_new, &|f| Some(colour(revised.faces.get(&f))), &|p| p);
     let gone: BTreeSet<usize> = revised.gone.iter().copied().collect();
     let motion = revised
         .correspondence
         .as_ref()
         .map(|c| &c.alignment)
         .filter(|a| a.found);
-    let ghost = triangles(
+    let place_old = |p: [f64; 3]| match motion {
+        Some(a) => [0, 1, 2].map(|i| {
+            a.rotation[i][0] * p[0]
+                + a.rotation[i][1] * p[1]
+                + a.rotation[i][2] * p[2]
+                + a.translation[i]
+        }),
+        None => p,
+    };
+    // Before shows every old face that After shows changed, so also those changed in place (a hole
+    // only made smaller), which After has no ghost for.
+    let mut was_changed = gone.clone();
+    for f in &revised.features {
+        if matches!(f.class.as_str(), "adapted" | "continued") {
+            was_changed.extend(f.old_faces.iter().copied());
+        }
+    }
+    let before_solid = triangles(
         &mesh_old,
-        &|f| gone.contains(&f).then_some([0.84, 0.16, 0.16]),
-        &|p| match motion {
-            Some(a) => [0, 1, 2].map(|i| {
-                a.rotation[i][0] * p[0]
-                    + a.rotation[i][1] * p[1]
-                    + a.rotation[i][2] * p[2]
-                    + a.translation[i]
-            }),
-            None => p,
-        },
+        &|f| Some(if was_changed.contains(&f) { red } else { grey }),
+        &place_old,
     );
+    let before_edges = edges(&mesh_old, &place_old);
+    let before_graphics: Vec<_> = revised
+        .pmi_before
+        .iter()
+        .map(|g| g.placed(&place_old))
+        .collect();
+    let solid = triangles(&mesh_new, &|f| Some(colour(revised.faces.get(&f))), &|p| p);
+    let ghost = triangles(&mesh_old, &|f| gone.contains(&f).then_some(red), &place_old);
     let edges = edges(&mesh_new, &|p| p);
     let graphics: Vec<_> = revised
         .pmi_graphics
         .iter()
         .map(|g| {
             if g.old {
-                g.placed(&|p| match motion {
-                    Some(a) => [0, 1, 2].map(|i| {
-                        a.rotation[i][0] * p[0]
-                            + a.rotation[i][1] * p[1]
-                            + a.rotation[i][2] * p[2]
-                            + a.translation[i]
-                    }),
-                    None => p,
-                })
+                g.placed(&place_old)
             } else {
                 g.clone()
             }
         })
         .collect();
-    render_with_pmi(&solid, &ghost, &edges, &graphics, false, width)
+    render_panels(
+        [
+            Panel {
+                solid: &before_solid,
+                ghost: &[],
+                edges: &before_edges,
+                graphics: &before_graphics,
+            },
+            Panel {
+                solid: &solid,
+                ghost: &ghost,
+                edges: &edges,
+                graphics: &graphics,
+            },
+        ],
+        false,
+        width,
+    )
 }
 
 /// A triangle and its colour, for [`render`].
@@ -2717,56 +2720,231 @@ fn edges(mesh: &Value, place: &dyn Fn([f64; 3]) -> [f64; 3]) -> Vec<Vec<[f64; 3]
         .collect()
 }
 
-/// A z-buffered isometric rendering (looking along −(1, −1, 1), z up), 2× supersampled. The
-/// ghost is drawn over everything, or, *in_front*, only where it is in front of the solid (not
-/// where a solid face lies on it).
+struct Panel<'a> {
+    solid: &'a [Triangle],
+    ghost: &'a [Triangle],
+    edges: &'a [Vec<[f64; 3]>],
+    graphics: &'a [pmi_picture::Graphic],
+}
+
+fn norm(v: [f64; 3]) -> [f64; 3] {
+    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    v.map(|x| x / n)
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+struct Camera {
+    toward: [f64; 3],
+    right: [f64; 3],
+    up: [f64; 3],
+    light: [f64; 3],
+    scale: f64,
+    ox: f64,
+    oy: f64,
+    w: usize,
+    h: usize,
+}
+
+fn encode_png(ow: u32, oh: u32, bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, ow, oh);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    // Invariant: writing to a Vec cannot fail, and the buffer is exactly ow × oh × 3.
+    let mut writer = encoder.write_header().expect("PNG header");
+    writer.write_image_data(bytes).expect("PNG data");
+    drop(writer);
+    out
+}
+
+/// The strip above a panel: *word* ("Before" or "After") in dark grey Hershey strokes from
+/// `haecceity::presentation::text::glyph`, about 1/30 of the panel width tall.
+fn label_strip(word: &str, w: usize, strip_h: usize) -> Vec<[f64; 3]> {
+    let mut rgb = vec![[1.0; 3]; w * strip_h];
+    if strip_h == 0 {
+        return rgb;
+    }
+    let text_h = w as f64 / 30.0;
+    let scale = text_h / 21.0;
+    let mut pen = 0.0;
+    let mut strokes = Vec::new();
+    let (mut lo_x, mut hi_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    for c in word.chars() {
+        if let Some((advance, lines)) = haecceity::presentation::text::glyph(c) {
+            for line in lines {
+                let pts: Vec<[f64; 2]> = line
+                    .into_iter()
+                    .map(|[x, y]| {
+                        let sx = (pen + x) * scale;
+                        lo_x = lo_x.min(sx);
+                        hi_x = hi_x.max(sx);
+                        [sx, y * scale]
+                    })
+                    .collect();
+                strokes.push(pts);
+            }
+            pen += advance;
+        }
+    }
+    if !lo_x.is_finite() {
+        return rgb;
+    }
+    let x0 = w as f64 / 2.0 - (lo_x + hi_x) / 2.0;
+    let y_base = (strip_h as f64 + text_h) / 2.0;
+    let brush = ((text_h / 14.0).round() as isize).max(2);
+    let half = brush / 2;
+    for line in &strokes {
+        for seg in line.windows(2) {
+            let a = [x0 + seg[0][0], y_base - seg[0][1]];
+            let b = [x0 + seg[1][0], y_base - seg[1][1]];
+            let steps = ((b[0] - a[0]).hypot(b[1] - a[1]).ceil() as usize * 2).max(1);
+            for k in 0..=steps {
+                let t = k as f64 / steps as f64;
+                let px = (a[0] + (b[0] - a[0]) * t).round() as isize - half;
+                let py = (a[1] + (b[1] - a[1]) * t).round() as isize - half;
+                for dy in 0..brush {
+                    for dx in 0..brush {
+                        let (x, y) = (px + dx, py + dy);
+                        if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < strip_h {
+                            rgb[y as usize * w + x as usize] = [0.22, 0.22, 0.22];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rgb
+}
+
+/// Before and After panels rendered from one isometric camera, separated by a `width / 76`
+/// white gap, as an RGB PNG *width* pixels wide (`1..=MAX_PICTURE_WIDTH`).
+fn render_panels(panels: [Panel<'_>; 2], in_front: bool, width: u32) -> Vec<u8> {
+    let width = width.clamp(1, MAX_PICTURE_WIDTH) as usize;
+    let gap = width / 76;
+    let panel = (width - gap) / 2;
+    if panel == 0 {
+        return encode_png(1, 1, &[255, 255, 255]);
+    }
+    let toward = norm([1.0, -1.0, 1.0]);
+    let right = norm(cross([0.0, 0.0, 1.0], toward));
+    let up = cross(toward, right);
+    let light = norm([0.4, -0.8, 1.0]);
+    // What each panel covers: its faces and callouts, or its edges when it has neither (faces
+    // that could not be meshed).
+    let extents = panels.each_ref().map(|panel| {
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        let mut cover = |p: [f64; 3]| {
+            let q = [dot(p, right), dot(p, up)];
+            for k in 0..2 {
+                lo[k] = lo[k].min(q[k]);
+                hi[k] = hi[k].max(q[k]);
+            }
+        };
+        let drawn = panel.solid.iter().chain(panel.ghost);
+        drawn.for_each(|(t, _)| t.iter().for_each(|&p| cover(p)));
+        panel
+            .graphics
+            .iter()
+            .for_each(|g| g.points().for_each(|&p| cover(p)));
+        if panel.solid.is_empty() && panel.ghost.is_empty() && panel.graphics.is_empty() {
+            panel.edges.iter().flatten().for_each(|&p| cover(p));
+        }
+        (lo, hi)
+    });
+    let [(a, b), (c, d)] = extents;
+    let (mut lo, mut hi) = (
+        [a[0].min(c[0]), a[1].min(c[1])],
+        [b[0].max(d[0]), b[1].max(d[1])],
+    );
+    if !lo[0].is_finite() {
+        (lo, hi) = ([0.0; 2], [0.0; 2]);
+    }
+    let strip_out = if panel < 15 { 0 } else { panel / 15 + 2 };
+    let strip_h = strip_out * 2;
+    let w = panel * 2;
+    // Each drawing is no taller than twice its width (its label strip is above it): a long thin
+    // part standing up is drawn smaller rather than in a towering buffer.
+    let (dx, dy) = ((hi[0] - lo[0]).max(1e-9), (hi[1] - lo[1]).max(1e-9));
+    let scale = ((w as f64 * 0.9) / dx).min((w as f64 * 2.0 * 0.9) / dy);
+    let h = ((dy * scale) / 0.9).ceil().max(1.0) as usize + 2;
+    let camera = Camera {
+        toward,
+        right,
+        up,
+        light,
+        scale,
+        ox: (w as f64 - (hi[0] - lo[0]) * scale) / 2.0 - lo[0] * scale,
+        oy: h as f64 * 0.05 + hi[1] * scale,
+        w,
+        h,
+    };
+    let draw_out = h / 2;
+    let oh = strip_out + draw_out;
+    let mut bytes = vec![255u8; width * oh * 3];
+    let mut blit = |src: &[[f64; 3]], rows: usize, x_off: usize, y_off: usize| {
+        for y in 0..rows {
+            for x in 0..panel {
+                let quad = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                    .map(|(dx, dy)| src[(2 * y + dy) * w + 2 * x + dx]);
+                let dst = ((y_off + y) * width + x_off + x) * 3;
+                for k in 0..3 {
+                    let mean = quad.iter().map(|p| p[k]).sum::<f64>() / 4.0;
+                    bytes[dst + k] = (mean * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    };
+    for (p, (lo, hi), x_off, word) in [
+        (&panels[0], extents[0], 0, "Before"),
+        (&panels[1], extents[1], width - panel, "After"),
+    ] {
+        // From the panel's own size, so that what the other one covers cannot hide anything here.
+        let allowance = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(0.0) * 0.004;
+        let strip = label_strip(word, w, strip_h);
+        blit(&strip, strip_out, x_off, 0);
+        let drawn = render_with_pmi(
+            p.solid, p.ghost, p.edges, p.graphics, in_front, allowance, &camera,
+        );
+        blit(&drawn, draw_out, x_off, strip_out);
+    }
+    encode_png(width as u32, oh as u32, &bytes)
+}
+
+/// A z-buffered isometric rendering (looking along −(1, −1, 1), z up), 2× supersampled, of one
+/// panel under *camera*. The ghost is drawn over everything, or, *in_front*, only where it is in
+/// front of the solid (not where a solid face lies on it), by more than *allowance*.
+#[allow(clippy::too_many_arguments)]
 fn render_with_pmi(
     solid: &[Triangle],
     ghost: &[Triangle],
     edges: &[Vec<[f64; 3]>],
     graphics: &[pmi_picture::Graphic],
     in_front: bool,
-    width: u32,
-) -> Vec<u8> {
-    let norm = |v: [f64; 3]| {
-        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        v.map(|x| x / n)
-    };
-    let cross = |a: [f64; 3], b: [f64; 3]| {
-        [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ]
-    };
-    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let toward = norm([1.0, -1.0, 1.0]);
-    let right = norm(cross([0.0, 0.0, 1.0], toward));
-    let up = cross(toward, right);
-    let light = norm([0.4, -0.8, 1.0]);
-    let all = solid
-        .iter()
-        .chain(ghost)
-        .flat_map(|(t, _)| t.iter().copied())
-        .chain(graphics.iter().flat_map(|g| g.points().copied()));
-    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-    for p in all {
-        let q = [dot(p, right), dot(p, up)];
-        for k in 0..2 {
-            lo[k] = lo[k].min(q[k]);
-            hi[k] = hi[k].max(q[k]);
-        }
-    }
-    let w = width as usize * 2;
-    // As wide as asked, and no taller than twice that: a long thin part standing up is drawn
-    // smaller rather than in a towering buffer.
-    let scale = ((w as f64 * 0.9) / (hi[0] - lo[0]).max(1e-9))
-        .min((w as f64 * 2.0 * 0.9) / (hi[1] - lo[1]).max(1e-9));
-    let h = (((hi[1] - lo[1]) * scale) / 0.9).ceil().max(1.0) as usize + 2;
-    let (ox, oy) = (
-        (w as f64 - (hi[0] - lo[0]) * scale) / 2.0 - lo[0] * scale,
-        h as f64 * 0.05 + hi[1] * scale,
-    );
+    allowance: f64,
+    camera: &Camera,
+) -> Vec<[f64; 3]> {
+    let Camera {
+        toward,
+        right,
+        up,
+        light,
+        scale,
+        ox,
+        oy,
+        w,
+        h,
+    } = *camera;
     let screen = |p: [f64; 3]| -> [f64; 3] {
         [
             ox + dot(p, right) * scale,
@@ -2866,7 +3044,6 @@ fn render_with_pmi(
     }
     // The edges, where they are not behind a face (a little depth allowance for the face they
     // bound).
-    let allowance = (hi[0] - lo[0]).max(hi[1] - lo[1]) * 0.004;
     for e in edges {
         for seg in e.windows(2) {
             let (a, b) = (screen(seg[0]), screen(seg[1]));
@@ -2938,29 +3115,18 @@ fn render_with_pmi(
                 .map(|k| rgb[i][k] * (1.0 - graphic.alpha) + graphic.colour[k] * graphic.alpha);
         }
     }
-    // Down-sample 2× and encode.
-    let (ow, oh) = (w / 2, h / 2);
-    let mut bytes = Vec::with_capacity(ow * oh * 3);
-    for y in 0..oh {
-        for x in 0..ow {
-            let quad =
-                [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| rgb[(2 * y + dy) * w + 2 * x + dx]);
-            for k in 0..3 {
-                let mean = quad.iter().map(|p| p[k]).sum::<f64>() / 4.0;
-                bytes.push((mean * 255.0).round().clamp(0.0, 255.0) as u8);
-            }
-        }
+    rgb
+}
+
+/// [`Revised::verdict`]. A requirement added, or only numbered differently, leaves the old file's
+/// as they were.
+fn verdict_of(check: &[Check], items: &[PmiItemChange]) -> &'static str {
+    let altered = |c: &PmiItemChange| ["changed", "removed"].contains(&c.class.as_str());
+    if check.is_empty() && !items.iter().any(altered) {
+        "ok"
+    } else {
+        "decide"
     }
-    let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut out, ow as u32, oh as u32);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        // Invariant: writing to a Vec cannot fail, and the buffer is exactly ow × oh × 3.
-        let mut writer = encoder.write_header().expect("PNG header");
-        writer.write_image_data(&bytes).expect("PNG data");
-    }
-    out
 }
 
 /// A verdict's mark: ✅ ok, ⚠️ decide, ❌ problems.

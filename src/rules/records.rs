@@ -6,13 +6,30 @@
 //! tolerates it, and a key the rules need but cannot find is an [`Error::Invalid`] naming the
 //! face or feature and the key, never a panic.
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::collections::BTreeSet;
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
 use super::py;
 use super::{Error, Result, invalid};
+
+/// The kind of the row that offers the General sizes a file's own size on a hole leaves
+/// unapproved (#451): `hole.general_sizes:<feature>`.
+pub(crate) const GENERAL_SIZES: &str = "hole.general_sizes";
+
+/// A General size no function answer approves ([`Ctx::unapproved_general`]): why it is listed,
+/// the file's values that state the function, and the `hole.general_sizes` rows that offer it.
+pub(crate) struct Unapproved {
+    pub reason: String,
+    pub values: Vec<String>,
+    pub rows: Vec<String>,
+    /// Each hole's row, in the order of the planner's `hole:` covers; empty for a hole the file
+    /// states it on already.
+    pub by_hole: Vec<String>,
+}
 
 /// A face of the analysis (`features.Face.to_dict()`): what a datum, a bore or a distance
 /// needs of it.
@@ -30,6 +47,24 @@ pub struct Face {
     pub radius: Option<f64>,
     /// In an assembly, the other part this face rests on (`mates.contacts`).
     pub contact: Option<Value>,
+    /// A flat face's exact plane, as haecceity measures it (absent in an older analysis).
+    pub plane: Option<haecceity::measure::Plane>,
+    /// A cylindrical face's exact axis and radius (absent in an older analysis).
+    pub axis: Option<haecceity::measure::Axis>,
+}
+
+/// A face's exact `plane` or `axis` record, when it has one.
+fn exact<T: serde::de::DeserializeOwned>(
+    record: &Map<String, Value>,
+    key: &str,
+    id: i64,
+) -> Result<Option<T>> {
+    match record.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|e| Error::Invalid(format!("face {id}: '{key}' is unreadable: {e}"))),
+    }
 }
 
 impl Face {
@@ -82,6 +117,8 @@ impl Face {
             origin: vector("origin")?,
             radius: number("radius")?,
             contact: record.get("contact").filter(|c| !c.is_null()).cloned(),
+            plane: exact(record, "plane", id)?,
+            axis: exact(record, "axis", id)?,
         })
     }
 
@@ -140,6 +177,13 @@ impl Faces {
         let mut faces = Faces::default();
         for value in values {
             let face = Face::from_value(value)?;
+            // A face that could not be measured keeps its place in the analysis's list but is
+            // not one the rules know: nothing is asked of it, and nothing refers to it. A flat
+            // one still has its exact plane, so a datum may be on it; none is proposed there.
+            let unmeasured = value.get("unmeasured").and_then(Value::as_bool) == Some(true);
+            if unmeasured && face.plane.is_none() {
+                continue;
+            }
             match faces.index.get(&face.id) {
                 // index is private and records only positions appended to list; list is never shortened.
                 Some(&i) => faces.list[i] = face,
@@ -321,6 +365,10 @@ pub struct Datum {
     pub faces: Vec<i64>,
     pub kind: DatumKind,
     pub existing: bool,
+    /// The normal of the file's datum plane when the file states it by targets rather than by
+    /// its faces (haecceity's simulated datum: NIST CTC-02's B, a centre plane between faces
+    /// drafted 2°). `faces` are then the faces its targets lie on, not on its plane.
+    pub normal: Option<[f64; 3]>,
 }
 
 /// The datums, in letter order (Python's `_datums` dict).
@@ -365,21 +413,96 @@ pub struct Ctx<'a> {
     pub toleranced: HashSet<i64>,
     /// The file's datum letters and their faces (`_file_datums`), in the order first seen.
     pub in_file: Vec<(String, Vec<i64>)>,
+    /// The file's datums stated by a plane rather than their faces (`existing::datum_planes`):
+    /// letter, faces and plane. From its `existing` datums, and from the analysis's
+    /// [`super::DATUM_PLANES`] when the feature table sets the file's PMI aside.
+    pub file_planes: Vec<(String, Vec<i64>, &'a Value)>,
     /// What the file states of the part (`analysis["part"]`).
     pub stated: Option<&'a Map<String, Value>>,
     /// Suggested answers from the assembly (`analysis["mates"]`).
     pub mates: Option<&'a Map<String, Value>>,
+    /// quiddity's datum candidates (`analysis["datum_candidates"]`).
+    pub candidates: DatumCandidates,
     default_datums: OnceCell<Result<DefaultDatums>>,
 }
 
 /// The default datum faces: A, B and C (`_default_datums`).
 pub type DefaultDatums = (Vec<i64>, Vec<i64>, Vec<i64>);
 
+/// quiddity's datum candidates (`quiddity::datums::candidates`, the analysis's
+/// `datum_candidates`): the facts the default datums are chosen from. An analysis without them
+/// (from before they were reported) has none, and so proposes no default datums.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+pub struct DatumCandidates {
+    /// Present when quiddity finds the part turned.
+    #[serde(default)]
+    pub turned: Option<TurnedCandidate>,
+    /// Every coaxial group of one diameter, largest total area first.
+    #[serde(default)]
+    pub axes: Vec<AxisCandidate>,
+    /// Every coplanar group, largest total area first.
+    #[serde(default)]
+    pub planes: Vec<PlaneCandidate>,
+}
+
+/// A turned part's principal axis: its seats, indexes into [`DatumCandidates::axes`].
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+pub struct TurnedCandidate {
+    #[serde(default)]
+    pub seats: Vec<usize>,
+}
+
+/// One hole, boss or turned seat: its coaxial faces of one diameter.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+pub struct AxisCandidate {
+    pub faces: Vec<i64>,
+    pub direction: [f64; 3],
+}
+
+/// Coplanar flat faces facing one way at one level, with their recess facts.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+pub struct PlaneCandidate {
+    pub faces: Vec<i64>,
+    /// Each face's area, in the order of `faces`; `None` (null) where quiddity withholds it
+    /// because the face's holes overlap.
+    pub face_areas: Vec<Option<f64>>,
+    pub normal: [f64; 3],
+    /// The faces' total area; `None` where one of them has none.
+    pub area: Option<f64>,
+    /// Floors, walls, closed end walls and flat hole bottoms.
+    #[serde(default)]
+    pub recess_faces: Vec<i64>,
+    /// Faces a slot or channel opens through, on its end plane.
+    #[serde(default)]
+    pub at_open_end: Vec<i64>,
+}
+
+impl DatumCandidates {
+    /// `analysis["datum_candidates"]`; none when the analysis has none.
+    pub fn from_analysis(analysis: &Value) -> Result<DatumCandidates> {
+        match analysis.get("datum_candidates") {
+            None | Some(Value::Null) => Ok(DatumCandidates::default()),
+            Some(value) => serde_json::from_value(value.clone()).map_err(|e| {
+                Error::Invalid(format!(
+                    "the analysis's 'datum_candidates' are unreadable: {e}"
+                ))
+            }),
+        }
+    }
+
+    /// The plane group holding `face`, if any.
+    pub fn plane_of(&self, face: i64) -> Option<&PlaneCandidate> {
+        self.planes.iter().find(|g| g.faces.contains(&face))
+    }
+}
+
 /// One entry of the file's PMI (`existing`), as far as the rules read it.
 struct Existing<'a> {
     kind: &'a str,
     kind_type: Option<&'a str>,
     faces: Option<Vec<i64>>,
+    /// A datum's stated plane (`existing::datum_planes`), when it has a normal.
+    plane: Option<&'a Value>,
 }
 
 impl<'a> Ctx<'a> {
@@ -387,6 +510,7 @@ impl<'a> Ctx<'a> {
         let Some(map) = analysis.as_object() else {
             return invalid("the analysis is not an object");
         };
+        crate::api::check_analysis_schema(analysis).or_else(invalid)?;
         let faces = Faces::from_analysis(analysis)?;
         let features: Vec<Feature<'a>> = match map.get("features") {
             Some(Value::Array(items)) => items
@@ -404,6 +528,30 @@ impl<'a> Ctx<'a> {
         let mut positioned = HashSet::new();
         let mut toleranced = HashSet::new();
         let mut in_file: Vec<(String, Vec<i64>)> = Vec::new();
+        let mut file_planes: Vec<(String, Vec<i64>, &'a Value)> = Vec::new();
+        for (n, e) in map
+            .get(super::DATUM_PLANES)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let plane = e.get("plane").filter(|p| p.get("normal").is_some());
+            if let (Some(letter), Some(plane)) = (e.get("type").and_then(Value::as_str), plane) {
+                let faces = e
+                    .get("faces")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|i| {
+                        i.as_i64().ok_or_else(|| {
+                            Error::Invalid(format!("datum plane {n}: 'faces' are not face numbers"))
+                        })
+                    })
+                    .collect::<Result<Vec<i64>>>()?;
+                file_planes.push((letter.to_string(), faces, plane));
+            }
+        }
         for (n, e) in existing.iter().enumerate() {
             let need =
                 |what: &str| Error::Invalid(format!("existing PMI entry {n} has no '{what}'"));
@@ -422,6 +570,11 @@ impl<'a> Ctx<'a> {
                             }
                         }
                         _ => {
+                            if let Some(plane) = e.plane
+                                && !file_planes.iter().any(|(t, _, _)| t == kind_type)
+                            {
+                                file_planes.push((kind_type.to_string(), ids.clone(), plane));
+                            }
                             // A datum: the first with faces wins over one without.
                             let known = in_file.iter().position(|(t, _)| t == kind_type);
                             if !ids.is_empty() || known.is_none() {
@@ -456,10 +609,451 @@ impl<'a> Ctx<'a> {
             positioned,
             toleranced,
             in_file,
+            file_planes,
             stated,
             mates,
+            candidates: DatumCandidates::from_analysis(analysis)?,
             default_datums: OnceCell::new(),
         })
+    }
+
+    /// Whether the analysis carries the file's feature table (ADR P11).
+    pub(crate) fn has_table(&self) -> bool {
+        self.analysis.get("table").is_some_and(Value::is_object)
+    }
+
+    /// The feature-and-kinds the file's feature table says the file states.
+    pub(crate) fn table_stated(&self) -> std::collections::BTreeSet<&str> {
+        self.analysis
+            .get("table")
+            .and_then(|t| t.get("rows"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|r| r["state"] == "stated")
+            .filter_map(|r| r["id"].as_str())
+            // The optional BOM interview can still show the source of a stated value.
+            .filter(|id| !id.starts_with("bom."))
+            .collect()
+    }
+
+    /// Whether the table row `id` is a location gap the file already locates in some
+    /// directions (D8): what it suggests covers only the directions left.
+    pub(crate) fn table_partly_located(&self, id: &str) -> bool {
+        self.analysis
+            .get("table")
+            .and_then(|t| t.get("rows"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|r| {
+                r["id"] == id
+                    && r["state"] == "gap"
+                    && r["missing"].as_array().is_some_and(|m| !m.is_empty())
+            })
+    }
+
+    /// The value of the stated table row `id`, as the table reports it.
+    pub(crate) fn table_stated_value(&self, id: &str) -> Option<&str> {
+        self.analysis
+            .get("table")
+            .and_then(|t| t.get("rows"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|r| r["state"] == "stated" && r["id"] == id)
+            .and_then(|r| r["value"].as_str())
+    }
+
+    /// The holes whose function the file states, each by all the faces it names, with the
+    /// file's value and the `hole.general_sizes` row that offers its General sizes (#451): a
+    /// stated function row's feature, or, in a group the file sizes on some holes only (#449),
+    /// each hole it sizes (`holes:<faces>`), by the sizes on it.
+    pub(crate) fn file_functions(&self) -> Vec<(BTreeSet<usize>, Cow<'_, str>, String)> {
+        let ids = |v: &Value| -> Vec<usize> {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+                .map(|f| f as usize)
+                .collect()
+        };
+        let numbers = |s: &str| -> Vec<usize> {
+            s.rsplit(':')
+                .next()
+                .unwrap_or("")
+                .split('.')
+                .filter_map(|f| f.parse().ok())
+                .collect()
+        };
+        // A size Specify wrote is an earlier answer restated, not the file's own (#449): the
+        // function it states was answered, and that answer approved its General sizes.
+        let existing: Vec<&Value> = self
+            .analysis
+            .get("existing")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .collect();
+        let own = |q: &&Value| {
+            !existing.iter().any(|e| {
+                e["provenance"].as_str() == Some(crate::provenance::MARKER)
+                    && e["text"] == q["text"]
+                    && ids(&e["faces"]) == ids(&q["faces"])
+            })
+        };
+        let mut out = Vec::new();
+        let rows = self
+            .analysis
+            .get("table")
+            .and_then(|t| t.get("rows"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|r| {
+                r["state"] != "na"
+                    && r["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("hole.function:"))
+                    && !r["requirements"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|q| q["type"].as_str().is_some_and(|t| t.contains("thread")))
+            });
+        for r in rows {
+            let id = r["id"].as_str().unwrap_or("");
+            let sizes: Vec<&Value> = r["requirements"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|q| q["type"].as_str().is_some_and(|t| t.starts_with("Size_")))
+                .filter(own)
+                .collect();
+            if sizes.is_empty() {
+                continue;
+            }
+            // The group's holes, and whether the file's own sizes are on some of them only.
+            let named: BTreeSet<usize> = numbers(id).into_iter().chain(ids(&r["faces"])).collect();
+            let holes: Vec<&Value> = self
+                .analysis
+                .get("dimensioning")
+                .and_then(|d| d.get("holes"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|h| {
+                    ids(&h["support"]["faces"])
+                        .iter()
+                        .any(|f| named.contains(f))
+                })
+                .collect();
+            let sized = |h: &Value| {
+                let on = ids(&h["support"]["faces"]);
+                sizes
+                    .iter()
+                    .any(|q| ids(&q["faces"]).iter().any(|f| on.contains(f)))
+            };
+            let partly = holes.iter().any(|h| !sized(h));
+            // A group the file sizes on some holes only is asked for the rest (#449), stated
+            // once that answer is written: the holes it sizes are the file's, by the sizes on
+            // them.
+            if r["state"] != "stated" || partly {
+                for h in holes {
+                    let on: BTreeSet<usize> = ids(&h["support"]["faces"]).into_iter().collect();
+                    let text: Vec<&str> = sizes
+                        .iter()
+                        .filter(|q| ids(&q["faces"]).iter().any(|f| on.contains(f)))
+                        .filter_map(|q| q["text"].as_str())
+                        .collect();
+                    let Some(feature) = h["support"]["feature"].as_str() else {
+                        continue;
+                    };
+                    if !text.is_empty() {
+                        out.push((
+                            on,
+                            Cow::Owned(text.join("; ")),
+                            format!("{GENERAL_SIZES}:{}", feature.replacen("hole:", "holes:", 1)),
+                        ));
+                    }
+                }
+                continue;
+            }
+            let mut on: BTreeSet<usize> = numbers(id).into_iter().collect();
+            on.extend(ids(&r["faces"]));
+            for q in r["requirements"].as_array().into_iter().flatten() {
+                on.extend(ids(&q["faces"]));
+            }
+            let feature = id.split_once(':').map_or("", |(_, f)| f);
+            // The file's own sizes, not what Specify wrote beside them.
+            let text: Vec<&str> = sizes.iter().filter_map(|q| q["text"].as_str()).collect();
+            out.push((
+                on,
+                Cow::Owned(text.join("; ")),
+                format!("{GENERAL_SIZES}:{feature}"),
+            ));
+        }
+        out
+    }
+
+    /// Each `hole.general_sizes` row whose sizes Specify wrote (#451), with the faces of its
+    /// hole and the indices in `existing` of the General dimensions it wrote there: a size on a
+    /// stage of a hole whose function the file states, or a depth Specify planned on it. No
+    /// other answer approves those (#449, #450), so they are that row's, which reads stated.
+    pub(crate) fn written_general_sizes(&self) -> Vec<(String, BTreeSet<usize>, Vec<usize>)> {
+        let ids = |v: &Value| -> Vec<usize> {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+                .map(|f| f as usize)
+                .collect()
+        };
+        let existing: Vec<&Value> = self
+            .analysis
+            .get("existing")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut out: Vec<(String, BTreeSet<usize>, Vec<usize>)> = Vec::new();
+        for (on, _, id) in self.file_functions() {
+            let written: Vec<usize> = existing
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    e["kind"] == "dimension"
+                        && e["provenance"].as_str() == Some(crate::provenance::MARKER)
+                        && e["origin"] == "general_tolerance"
+                })
+                .filter(|(_, e)| {
+                    let measured = match e["type"].as_str() {
+                        Some(t) if t.starts_with("Size_") => ids(&e["source"]["support"]),
+                        Some(t) if t.starts_with("Location_") => ids(&e["measures"]),
+                        _ => Vec::new(),
+                    };
+                    measured.iter().any(|f| on.contains(f))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if written.is_empty() {
+                continue;
+            }
+            match out.iter_mut().find(|(row, _, _)| *row == id) {
+                Some((_, faces, at)) => {
+                    faces.extend(on);
+                    for i in written {
+                        if !at.contains(&i) {
+                            at.push(i);
+                        }
+                    }
+                }
+                None => out.push((id, on, written)),
+            }
+        }
+        out
+    }
+
+    /// Why a General size row nothing approves is not written, when each hole it covers has a
+    /// function the file states (by a size, not a thread, whose callout carries the tap drill):
+    /// no function answer is asked that could approve it (#450). `None` for any other row, and
+    /// for a size the file already states on its faces. With the `hole.general_sizes` rows
+    /// that offer it (#451).
+    pub(crate) fn unapproved_general(&self, row: &Map<String, Value>) -> Option<Unapproved> {
+        let ids = |v: &Value| -> Vec<usize> {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+                .map(|f| f as usize)
+                .collect()
+        };
+        let numbers = |s: &str| -> Vec<usize> {
+            s.rsplit(':')
+                .next()
+                .unwrap_or("")
+                .split('.')
+                .filter_map(|f| f.parse().ok())
+                .collect()
+        };
+        let faces = ids(&row["faces"]);
+        // The holes it covers, by the planner's ids (a chamfer's row is on its cone alone).
+        let mut holes: Vec<Vec<usize>> = row
+            .get("planner")
+            .and_then(|p| p["required"]["covers"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|id| id.starts_with("hole:"))
+            .map(numbers)
+            .collect();
+        if holes.is_empty() {
+            holes.push(faces.clone());
+        }
+        if holes.iter().any(Vec::is_empty) {
+            return None;
+        }
+        // The file states this size already (a group the planner did not take as one): the
+        // same nominal, a diameter as a diameter and a depth as a length (FTC-10's ⌀10 states
+        // no 10 deep).
+        let nominal = row.get("nominal").and_then(Value::as_f64)?;
+        let diameter = row
+            .get("planner")
+            .and_then(|p| p["required"]["kind"]["size"]["kind"].as_str())
+            .map_or(
+                row.get("size_kind").and_then(Value::as_str) == Some("diameter"),
+                |k| k == "diameter",
+            );
+        let role = row
+            .get("planner")
+            .and_then(|p| p["required"]["kind"]["size"]["role"].as_str())
+            .unwrap_or("");
+        let angle = role.ends_with(".angle");
+        // A mouth chamfer's size and angle are on its own cone (#464): any angle or diameter
+        // there states them, as written (an included angle, the chamfer's outer diameter).
+        let chamfer = role.starts_with("mouth_chamfer.") || role.starts_with("far_mouth_chamfer.");
+        let alike = |t: &str| {
+            if angle {
+                t.contains("Angular")
+            } else if diameter || chamfer {
+                t.contains("Diameter")
+            } else {
+                !(t.contains("Diameter") || t.contains("Radius") || t.contains("Angular"))
+            }
+        };
+        // A hole's own faces: its id's and the planner's support on them (bores, stages,
+        // floors). A depth is this hole's when it measures to them, not merely from the face it
+        // starts on, which other holes share.
+        let supports = row
+            .get("planner")
+            .and_then(|p| p["supports"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        let own_faces = |hole: &[usize]| -> BTreeSet<usize> {
+            supports
+                .iter()
+                .map(|s| ids(&s["faces"]))
+                .filter(|s| s.iter().any(|f| hole.contains(f)))
+                .flatten()
+                .chain(hole.iter().copied())
+                .collect()
+        };
+        let existing: Vec<&Value> = self
+            .analysis
+            .get("existing")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .collect();
+        // Faces no hole's own faces name (a chamfer's cone): of every hole the row covers.
+        let anyones: BTreeSet<usize> = holes.iter().flat_map(|h| own_faces(h)).collect();
+        // Whether the file states this size on `hole`, whoever wrote it.
+        let stated_on = |hole: &[usize]| {
+            let mine = own_faces(hole);
+            let mine = |f: &usize| mine.contains(f) || !anyones.contains(f);
+            existing.iter().any(|e| {
+                let same = e["value"]
+                    .as_f64()
+                    .is_some_and(|v| (v - nominal).abs() < 1e-6);
+                match e["type"].as_str() {
+                    Some(t) if t.starts_with("Size_") && alike(t) => {
+                        (same || chamfer)
+                            && ids(&e["faces"])
+                                .iter()
+                                .any(|f| faces.contains(f) && mine(f))
+                    }
+                    // A depth as a drawing states it: a length to the hole (#451's reopened
+                    // file, whoever wrote it).
+                    Some(t) if t.starts_with("Location_") && !(diameter || angle || chamfer) => {
+                        // Written at the file's precision (six places in mm, nine in inches).
+                        e["value"]
+                            .as_f64()
+                            .is_some_and(|v| (v - nominal).abs() < 1e-4)
+                            && {
+                                // A depth Specify planned names the holes it measures; any
+                                // other, by the faces at its ends.
+                                let ends: Vec<usize> = if e.get("measures").is_some() {
+                                    ids(&e["measures"])
+                                } else {
+                                    ids(&e["faces"])
+                                        .into_iter()
+                                        .chain(ids(&e["faces2"]))
+                                        .collect()
+                                };
+                                ends.iter()
+                                    .any(|f| mine(f) && (faces.contains(f) || anyones.contains(f)))
+                            }
+                    }
+                    _ => false,
+                }
+            })
+        };
+        let stated: Vec<bool> = holes.iter().map(|h| stated_on(h)).collect();
+        if stated.iter().all(|s| *s) {
+            return None;
+        }
+        // Each stated function by all the faces it names: its feature's, its own and its
+        // requirements' (a twin hole's faces are on the row, not in its id).
+        let functions = self.file_functions();
+        let mut values: Vec<&str> = Vec::new();
+        let mut rows: Vec<String> = Vec::new();
+        let mut by_hole: Vec<String> = Vec::new();
+        for (hole, stated) in holes.iter().zip(&stated) {
+            // The file states it on this hole already: no row's.
+            if *stated {
+                by_hole.push(String::new());
+                continue;
+            }
+            let (_, value, id) = functions
+                .iter()
+                .find(|(on, _, _)| hole.iter().any(|f| on.contains(f)))?;
+            if !values.contains(&value.as_ref()) {
+                values.push(value);
+            }
+            if !rows.contains(id) {
+                rows.push(id.clone());
+            }
+            by_hole.push(id.clone());
+        }
+        Some(Unapproved {
+            reason: format!(
+                "the file states this hole's function ({}), so no answer approves its general size",
+                values.join("; ")
+            ),
+            values: values.iter().map(|v| v.to_string()).collect(),
+            rows,
+            by_hole,
+        })
+    }
+
+    /// A blind hole's drilling depth as a tapped hole states it: quiddity's planned bore depth
+    /// for a threaded hole (`Hole::bore_depth(true)`: from the surface the hole opens on, the
+    /// bore's length plus any mouth chamfer, without a recess or countersink), the depth the
+    /// planner and the thread callout state. A thread depth answer is checked against it
+    /// (#316). The record's own depth (below a mouth chamfer) only where the plan has no such
+    /// hole. A hole whose record has no depth (its bottom is not known) has none: the plan's
+    /// depth for it is only the measured extent, never a blind depth to check a thread against.
+    pub fn hole_depth(&self, hole: &Feature<'_>) -> Result<Option<f64>> {
+        let Some(recorded) = hole.optional_number("depth")? else {
+            return Ok(None);
+        };
+        let faces = hole.faces().unwrap_or(&[]);
+        let planned = self
+            .analysis
+            .get("dimensioning")
+            .and_then(|d| d.get("holes"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|h| {
+                h["support"]["faces"].as_array().is_some_and(|s| {
+                    s.iter()
+                        .any(|f| f.as_i64().is_some_and(|f| faces.contains(&f)))
+                })
+            })
+            .and_then(|h| serde_json::from_value::<quiddity::dimensioning::Hole>(h.clone()).ok())
+            .and_then(|h| h.bore_depth(true).map(|d| d.0));
+        Ok(Some(planned.unwrap_or(recorded)))
     }
 
     /// The feature `id`; the analysis is expected to have it (a pattern's member).
@@ -479,6 +1073,32 @@ impl<'a> Ctx<'a> {
             .iter()
             .find(|(t, _)| t == key)
             .map(|(_, f)| f.as_slice())
+    }
+
+    /// The file's datum `letter` stated by a plane (`existing::datum_planes`) on `faces` (in
+    /// any order): its `point`, `normal`, `basis`, `grade` and `body`.
+    pub fn file_plane(&self, letter: char, faces: &[i64]) -> Option<&'a Value> {
+        let mut buf = [0u8; 4];
+        let key = letter.encode_utf8(&mut buf);
+        let mut wanted = faces.to_vec();
+        wanted.sort_unstable();
+        self.file_planes
+            .iter()
+            .find(|(t, f, _)| {
+                let mut f = f.clone();
+                f.sort_unstable();
+                t == key && f == wanted
+            })
+            .map(|(_, _, p)| *p)
+    }
+
+    /// The normal of [`Self::file_plane`].
+    pub fn file_plane_normal(&self, letter: char, faces: &[i64]) -> Option<[f64; 3]> {
+        let n = self.file_plane(letter, faces)?.get("normal")?.as_array()?;
+        match n.iter().map(Value::as_f64).collect::<Option<Vec<f64>>>()?[..] {
+            [x, y, z] => Some([x, y, z]),
+            _ => None,
+        }
     }
 
     /// `_default_datums(faces, features)`, worked out once.
@@ -540,6 +1160,7 @@ fn read_existing(map: &Map<String, Value>) -> Result<Vec<Existing<'_>>> {
                 kind,
                 kind_type: e.get("type").and_then(Value::as_str),
                 faces,
+                plane: e.get("plane").filter(|p| p.get("normal").is_some()),
             })
         })
         .collect()

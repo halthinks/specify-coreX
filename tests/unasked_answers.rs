@@ -1,0 +1,667 @@
+//! #126: an answer valid in form whose question is not asked, given the other answers, is
+//! never dropped silently: every write report lists it in `not_written`, saying why. An ID no
+//! question can have is refused by every entry point with "unknown answer ID".
+
+mod common;
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use serde_json::{Map, Value, json};
+use specify_pmi::api;
+use specify_pmi::serve::Server;
+
+fn plate() -> PathBuf {
+    common::fixtures().join("parts").join("plate.step")
+}
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir()
+        .join("specify-pmi-unasked-tests")
+        .join(format!("{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn map(value: Value) -> Map<String, Value> {
+    value.as_object().unwrap().clone()
+}
+
+/// A caller revising answers across a change of `part.locating`: it keeps both modes' answers.
+fn revised(locating: &str) -> Map<String, Value> {
+    map(json!({
+        "part.material": "6082-T6",
+        "part.locating": locating,
+        "datum.A": [2], "datum.B": [1], "datum.C": [0],
+        "datum.A.flatness": "0.05",
+        "datum.B.control": "0.1",
+        "hole.position:holes:12": "0.1",
+        "hole.location:holes:12": "±0.1",
+    }))
+}
+
+fn not_written(id: &str, why: &str) -> String {
+    format!("{id} is not asked {why}, so its answer was not written")
+}
+
+fn write(answers: &Map<String, Value>, name: &str) -> specify_pmi::writer::WriteReport {
+    let analysis = api::analyse_file(&plate(), None).unwrap();
+    let intent = api::apply(&analysis, answers, true).unwrap();
+    let out = temp(name).join("out.step");
+    common::whole_intent::write_file(&plate(), &intent, &out, Some(answers)).unwrap()
+}
+
+#[test]
+fn flatness_is_written_by_position_and_listed_by_dimensions() {
+    let report = write(&revised("position tolerances"), "position");
+    assert!(
+        report.written.contains(&"flatness 0.05 on [2]".to_string()),
+        "{:?}",
+        report.written
+    );
+    assert_eq!(
+        report.not_written,
+        [not_written(
+            "hole.location:holes:12",
+            "when part.locating is 'position tolerances'"
+        )]
+    );
+
+    let report = write(&revised("± dimensions"), "dimensions");
+    assert!(
+        !report.written.iter().any(|w| w.contains("flatness")),
+        "{:?}",
+        report.written
+    );
+    let when = "when part.locating is '± dimensions'";
+    assert_eq!(
+        report.not_written,
+        [
+            not_written("datum.A.flatness", when),
+            not_written("datum.B.control", when),
+            not_written("hole.position:holes:12", when),
+        ]
+    );
+}
+
+/// The plate's M5 hole is through, so no full-thread depth is asked of it under either mode.
+#[test]
+fn a_full_thread_depth_of_a_through_hole_is_listed() {
+    let mut answers = revised("position tolerances");
+    answers.remove("hole.location:holes:12");
+    answers.insert("hole.full_thread:holes:12".into(), json!("4"));
+    let report = write(&answers, "full-thread");
+    assert_eq!(
+        report.not_written,
+        [not_written(
+            "hole.full_thread:holes:12",
+            "of this part given the other answers"
+        )]
+    );
+}
+
+/// The editor writes its preview intent plus `rules::unasked_rows` (WASM `writePmi`); the row
+/// reaches that report too. Preview itself leaves the rows out, so reviews do not pay for them.
+/// Rewritten for D11 (#126) with ADR P11: the unasked answer is reported in `not_written` and
+/// not stored (the file is the only copy); the caller's own answers keep it, so switching back
+/// asks it again with the kept answer.
+#[test]
+fn a_preview_write_lists_it_and_keeps_the_answer() {
+    let analysis = api::analyse_file(&plate(), None).unwrap();
+    let mut answers =
+        specify_pmi::rules::with_all_defaults(&analysis, &revised("± dimensions")).unwrap();
+    let mut intent = api::preview(&analysis, &answers).unwrap();
+    assert!(!intent.requirements.iter().any(|r| r["kind"] == "unasked"));
+    intent
+        .requirements
+        .extend(specify_pmi::rules::unasked_rows(&analysis, &answers).unwrap());
+    let bytes = std::fs::read(plate()).unwrap();
+    let (written, report) =
+        common::whole_intent::write_bytes(bytes, &[(intent, Some(answers.clone()))]).unwrap();
+    assert!(
+        report.not_written.contains(&not_written(
+            "datum.A.flatness",
+            "when part.locating is '± dimensions'"
+        )),
+        "{:?}",
+        report.not_written
+    );
+    let loaded = specify_pmi::part::load_bytes("out.step", written).unwrap();
+    let resumed = api::analyse(&loaded).unwrap();
+    // D11: reported above, so not stored; reopening has nothing of it to report again.
+    assert!(
+        resumed["resume"]["answers"]
+            .get("datum.A.flatness")
+            .is_none(),
+        "{}",
+        resumed["resume"]
+    );
+    assert!(resumed["resume"].get("dropped_answers").is_none());
+    // Switching back asks it again, with the kept answer.
+    answers.insert("part.locating".into(), json!("position tolerances"));
+    let intent = api::apply(&analysis, &answers, true).unwrap();
+    assert!(intent.requirements.iter().any(|r| r["kind"] == "flatness"));
+}
+
+const UNKNOWN: &str = "Invalid answers: bogus.question: unknown answer ID";
+
+fn bogus() -> Map<String, Value> {
+    let mut answers = revised("position tolerances");
+    answers.insert("bogus.question".into(), json!("x"));
+    answers
+}
+
+#[test]
+fn the_library_refuses_an_unknown_id() {
+    let analysis = api::analyse_file(&plate(), None).unwrap();
+    let answers = bogus();
+    let message = |e: api::Error| e.to_string();
+    assert_eq!(
+        message(api::questions(&analysis, &answers).unwrap_err()),
+        UNKNOWN
+    );
+    assert_eq!(
+        message(api::apply(&analysis, &answers, true).unwrap_err()),
+        UNKNOWN
+    );
+    assert_eq!(
+        message(api::apply(&analysis, &answers, false).unwrap_err()),
+        UNKNOWN
+    );
+    assert_eq!(
+        message(api::preview(&analysis, &answers).unwrap_err()),
+        UNKNOWN
+    );
+    assert_eq!(
+        message(api::review(&analysis, &answers).unwrap_err()),
+        UNKNOWN
+    );
+    // Added requirements and reserved members remain answers.
+    let mut answers = revised("position tolerances");
+    answers.insert(
+        "extra.note".into(),
+        json!({"kind": "flatness", "faces": [2], "value": "0.1"}),
+    );
+    answers.insert("_specify".into(), json!({"unresolved": {}}));
+    api::apply(&analysis, &answers, true).unwrap();
+}
+
+#[test]
+fn the_command_line_refuses_an_unknown_id() {
+    let dir = temp("cli");
+    let analysis = dir.join("plate.json");
+    let answers = dir.join("answers.json");
+    std::fs::write(
+        &analysis,
+        api::analyse_file(&plate(), None).unwrap().to_string(),
+    )
+    .unwrap();
+    std::fs::write(&answers, Value::Object(bogus()).to_string()).unwrap();
+    let out = dir.join("out.step");
+    let runs = [
+        vec![
+            "questions".as_ref(),
+            analysis.as_os_str(),
+            "--answers".as_ref(),
+            answers.as_os_str(),
+        ],
+        vec![
+            "write".as_ref(),
+            plate().into_os_string().leak(),
+            answers.as_os_str(),
+            "-o".as_ref(),
+            out.as_os_str(),
+        ],
+    ];
+    for args in runs {
+        let run = Command::new(env!("CARGO_BIN_EXE_specify-pmi"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(2), "{args:?}");
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            stderr.contains("bogus.question")
+                && (stderr.contains("unknown answer ID") || stderr.contains("no feature-and-kind")),
+            "{stderr}"
+        );
+    }
+    assert!(!out.exists());
+}
+
+#[test]
+fn serve_refuses_an_unknown_id() {
+    let analysis = api::analyse_file(&plate(), None).unwrap();
+    let out = temp("serve").join("out.step");
+    let mut server = Server::default();
+    for request in [
+        json!({"id": 1, "op": "questions", "analysis": analysis, "answers": bogus()}),
+        json!({"id": 2, "op": "preview", "analysis": analysis, "answers": bogus()}),
+    ] {
+        let reply = server.reply(&request);
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(UNKNOWN)),
+            "{reply}"
+        );
+    }
+    let reply = server.reply(&json!({"id": 3, "op": "write", "step": plate(),
+        "edits": bogus(), "output": out}));
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("bogus.question"),
+        "{reply}"
+    );
+    assert!(!out.exists());
+}
+
+/// A #121 carry block on `datum.A.flatness`, with the datum itself re-answered.
+fn blocked(locating: &str) -> Map<String, Value> {
+    let mut answers = revised(locating);
+    answers.remove("datum.A.flatness");
+    answers.insert(
+        "_specify".into(),
+        json!({"unresolved": {"datum.A.flatness": "its datum datum.A is unresolved"}}),
+    );
+    answers
+}
+
+/// A block applies only while its question is asked: under ± dimensions it does not stop
+/// write (nor the editor's preview write) and is reported instead.
+#[test]
+fn a_carry_block_on_an_unasked_question_is_reported_not_refused() {
+    let answers = blocked("± dimensions");
+    let report = write(&answers, "blocked-dimensions");
+    let line = "datum.A.flatness was carried (carried answer could not be applied: its datum \
+                datum.A is unresolved) but is not asked when part.locating is '± dimensions', \
+                so nothing was written for it";
+    assert!(
+        report.not_written.contains(&line.to_string()),
+        "{:?}",
+        report.not_written
+    );
+    let analysis = api::analyse_file(&plate(), None).unwrap();
+    let complete = specify_pmi::rules::with_all_defaults(&analysis, &answers).unwrap();
+    let mut intent = api::preview(&analysis, &complete).unwrap();
+    intent
+        .requirements
+        .extend(specify_pmi::rules::unasked_rows(&analysis, &complete).unwrap());
+    let bytes = std::fs::read(plate()).unwrap();
+    let (_, report) =
+        common::whole_intent::write_bytes(bytes, &[(intent, Some(complete))]).unwrap();
+    assert!(report.not_written.contains(&line.to_string()));
+}
+
+/// #128 with #126: an added requirement (`extra.*`) has no question, so its carry block is
+/// never "unasked". Beside a block that is reported as unasked, it still refuses apply and
+/// write, and names the requirement: a dropped requirement the person added is never lost.
+#[test]
+fn a_dropped_added_requirement_stays_refused_beside_an_unasked_block() {
+    let mut answers = blocked("± dimensions");
+    answers["_specify"]["unresolved"]
+        .as_object_mut()
+        .unwrap()
+        .insert(
+            "extra.gone.size".into(),
+            json!("face 7 has no match in the new part"),
+        );
+    let analysis = api::analyse_file(&plate(), None).unwrap();
+    let refused = api::apply(&analysis, &answers, true)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("extra.gone.size"), "{refused}");
+    assert!(!refused.contains("datum.A.flatness"), "{refused}");
+    // The writer checks the answers itself, whatever intent it is given.
+    let intent = api::preview(&analysis, &answers).unwrap();
+    let bytes = std::fs::read(plate()).unwrap();
+    let error = common::whole_intent::write_bytes(bytes, &[(intent, Some(answers.clone()))])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("extra.gone.size"), "{error}");
+    // Answering it again on this part's faces clears it; the unasked block is then reported.
+    answers.insert(
+        "extra.gone.size".into(),
+        json!({"faces": [2], "kind": "flatness", "value": "0.05"}),
+    );
+    let report = write(&answers, "added-cleared");
+    assert!(
+        report
+            .not_written
+            .iter()
+            .any(|line| line.starts_with("datum.A.flatness was carried")),
+        "{:?}",
+        report.not_written
+    );
+}
+
+/// Switching back to position tolerances asks the question again: the block applies again,
+/// shows as required and stops bulk defaults and write, as #121 decided.
+#[test]
+fn a_carry_block_applies_again_when_its_question_returns() {
+    let analysis = api::analyse_file(&plate(), None).unwrap();
+    api::apply(&analysis, &blocked("± dimensions"), true).unwrap();
+    let answers = blocked("position tolerances");
+    let flatness = api::questions(&analysis, &answers)
+        .unwrap()
+        .into_iter()
+        .find(|q| q.id == "datum.A.flatness")
+        .unwrap();
+    assert_eq!(flatness.attention, "required");
+    assert_eq!(flatness.default, None);
+    let refused = api::apply(&analysis, &answers, true)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("datum.A.flatness"), "{refused}");
+    assert!(
+        refused.contains("carried answer could not be applied"),
+        "{refused}"
+    );
+    // Nor can a preview intent write past it.
+    let intent = api::preview(&analysis, &answers).unwrap();
+    let out = temp("blocked-position").join("out.step");
+    let refused =
+        common::whole_intent::write_file(&plate(), &intent, &out, Some(&answers)).unwrap_err();
+    assert!(
+        refused.to_string().contains("datum.A.flatness"),
+        "{refused}"
+    );
+    assert!(!out.exists());
+}
+
+/// The review's sequence: write under ± dimensions with a block on `datum.A.flatness`, reopen
+/// the STEP, switch to position tolerances, accept defaults. The block survives the STEP (beside
+/// its stored answers, not among them) and refuses, rather than flatness taking "none".
+#[test]
+fn a_carry_block_survives_the_step_and_refuses_when_asked_again() {
+    let report = write(&blocked("± dimensions"), "blocked-roundtrip");
+    let out = report.output.clone();
+    assert!(
+        report
+            .not_written
+            .iter()
+            .any(|l| l.starts_with("datum.A.flatness was carried"))
+    );
+    // The stored answers hold no `_specify`, which older builds refuse; the block is beside them.
+    let stored = specify_pmi::resume::stored(&std::fs::read(&out).unwrap());
+    let payload = Value::Object(stored[&0].clone());
+    assert!(payload["answers"].get("_specify").is_none(), "{payload}");
+    assert_eq!(
+        payload["unresolved"],
+        json!({"datum.A.flatness": "its datum datum.A is unresolved"})
+    );
+    let reopened = api::analyse_file(&out, None).unwrap();
+    let mut answers = reopened["resume"]["answers"].as_object().unwrap().clone();
+    assert_eq!(
+        answers["_specify"]["unresolved"]["datum.A.flatness"],
+        "its datum datum.A is unresolved"
+    );
+    answers.insert("part.locating".into(), json!("position tolerances"));
+    let refused = api::apply(&reopened, &answers, true)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("datum.A.flatness")
+            && refused.contains("carried answer could not be applied"),
+        "{refused}"
+    );
+    let flatness = api::questions(&reopened, &answers)
+        .unwrap()
+        .into_iter()
+        .find(|q| q.id == "datum.A.flatness")
+        .unwrap();
+    assert_eq!(flatness.attention, "required");
+}
+
+/// Replace the stored `pmi-assist answers` item in STEP bytes (whether a single
+/// `DESCRIPTIVE_REPRESENTATION_ITEM` or a chunked `COMPOUND_REPRESENTATION_ITEM`) with `payload`.
+fn replace_stored_payload(bytes: &[u8], payload: &Value) -> Vec<u8> {
+    let doc = haecceity::p21::Document::parse(bytes.to_vec()).unwrap();
+    let mut edit = haecceity::p21::Edit::new();
+    let mut replaced = 0;
+    for id in doc.ids() {
+        let Some(haecceity::p21::RawEntity::Simple {
+            name, attributes, ..
+        }) = doc.get(id)
+        else {
+            continue;
+        };
+        if (name == "DESCRIPTIVE_REPRESENTATION_ITEM" || name == "COMPOUND_REPRESENTATION_ITEM")
+            && matches!(attributes.first(), Some(haecceity::p21::Attribute::String(s)) if s == specify_pmi::resume::NAME)
+        {
+            edit.replace(
+                id,
+                haecceity::p21::simple(
+                    "DESCRIPTIVE_REPRESENTATION_ITEM",
+                    vec![
+                        haecceity::p21::Attribute::String(specify_pmi::resume::NAME.into()),
+                        haecceity::p21::Attribute::String(specify_pmi::resume::encode(payload)),
+                    ],
+                ),
+            );
+            replaced += 1;
+        }
+    }
+    assert_eq!(replaced, 1, "expected one stored-answers item to replace");
+    doc.apply(&edit).unwrap().bytes
+}
+
+/// A STEP written before unknown IDs were refused stores them verbatim. It still reopens and
+/// diffs: the unknown ID is left open with a warning naming it, never resumed.
+#[test]
+fn a_stored_unknown_id_is_left_open_with_a_warning() {
+    let dir = temp("stored-unknown");
+    let answers = map(json!({"part.material": "6082-T6"}));
+    let written = write(&answers, "stored-unknown-source").output;
+    // As main wrote it: the stored answers carry the unknown ID verbatim. Inject it into this
+    // write's stored payload (same faces, so the same evidence).
+    let raw = std::fs::read(&written).unwrap();
+    let mut payload = Value::Object(specify_pmi::resume::stored(&raw)[&0].clone());
+    payload["answers"]["bogus.question"] = json!("x");
+    let bytes = replace_stored_payload(&raw, &payload);
+    let out = dir.join("main.step");
+    std::fs::write(&out, &bytes).unwrap();
+    assert_eq!(
+        specify_pmi::resume::stored(&bytes)[&0]["answers"]["bogus.question"],
+        "x"
+    );
+
+    let reopened = specify_pmi::part::load(&out, None).unwrap();
+    let (analysis, warnings) = api::analyse_reporting(&reopened).unwrap();
+    let resumed = analysis["resume"]["answers"].as_object().unwrap();
+    assert!(!resumed.contains_key("bogus.question"), "{resumed:?}");
+    // ADR P11: the material writes PMI, so the file states it rather than storing the answer.
+    let material = analysis["table"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "part.material")
+        .unwrap();
+    assert_eq!(material["state"], "stated", "{material}");
+    assert_eq!(material["value"], "6082-T6", "{material}");
+    assert_eq!(analysis["resume"]["unresolved"][0]["id"], "bogus.question");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.starts_with("saved answer bogus.question: unknown answer ID")),
+        "{warnings:?}"
+    );
+    api::questions(&analysis, resumed).unwrap();
+    // diff OLD NEW without --answers reads the stored answers.
+    let run = Command::new(env!("CARGO_BIN_EXE_specify-pmi"))
+        .arg("diff")
+        .arg(&out)
+        .arg(&out)
+        .arg("-o")
+        .arg(dir.join("changes"))
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+/// D11 (#126), stored answers: an older file stores an answer whose question is not asked given
+/// the other stored answers (`datum.A.flatness` "none" under ± dimensions). Reopening reports it
+/// once, in `resume.dropped_answers` and a warning, and leaves it out of the resumed answers; the
+/// next save lists it in `not_written` and does not store it again, so the reopened save reports
+/// nothing.
+#[test]
+fn a_stored_answer_to_an_unasked_question_is_reported_once_and_not_stored_again_126() {
+    let dir = temp("stored-unasked");
+    let answers = map(json!({
+        "part.material": "6082-T6",
+        "part.locating": "± dimensions",
+        "datum.A": [2], "datum.B": [1], "datum.C": [0],
+    }));
+    let written = write(&answers, "stored-unasked-source").output;
+    // As an older build stored it: inject the unasked answer into this write's payload.
+    let raw = std::fs::read(&written).unwrap();
+    let mut payload = Value::Object(specify_pmi::resume::stored(&raw)[&0].clone());
+    assert_eq!(payload["answers"]["part.locating"], "± dimensions");
+    payload["answers"]["datum.A.flatness"] = json!("none");
+    let bytes = replace_stored_payload(&raw, &payload);
+    let older = dir.join("older.step");
+    std::fs::write(&older, &bytes).unwrap();
+
+    let loaded = specify_pmi::part::load(&older, None).unwrap();
+    let (analysis, warnings) = api::analyse_reporting(&loaded).unwrap();
+    let resume = &analysis["resume"];
+    assert!(
+        resume["answers"].get("datum.A.flatness").is_none(),
+        "{resume}"
+    );
+    assert_eq!(resume["answers"]["part.locating"], "± dimensions");
+    let dropped = resume["dropped_answers"].as_array().unwrap();
+    assert_eq!(dropped.len(), 1, "{resume}");
+    assert_eq!(dropped[0]["id"], "datum.A.flatness");
+    assert_eq!(dropped[0]["value"], "none");
+    let reason = dropped[0]["reason"].as_str().unwrap();
+    assert_eq!(
+        reason,
+        "its question is not asked when part.locating is '± dimensions'"
+    );
+    let warning =
+        format!("saved answer datum.A.flatness ('none'): {reason}; it is not stored again");
+    assert_eq!(
+        warnings.iter().filter(|w| **w == warning).count(),
+        1,
+        "{warnings:?}"
+    );
+
+    // The next save, from the resumed answers: reported once more as what the save did, and gone.
+    let resumed = resume["answers"].as_object().unwrap().clone();
+    let intent = api::apply(&analysis, &resumed, true).unwrap();
+    let saved = dir.join("saved.step");
+    let report = common::whole_intent::write_file(&older, &intent, &saved, Some(&resumed)).unwrap();
+    assert!(
+        report.not_written.iter().any(|l| l
+            == &format!(
+                "saved answer datum.A.flatness ('none'): {reason}; it was not stored again"
+            )),
+        "{:?}",
+        report.not_written
+    );
+    let stored = specify_pmi::resume::stored(&std::fs::read(&saved).unwrap());
+    assert!(stored[&0]["answers"].get("datum.A.flatness").is_none());
+    let (again, warnings) =
+        api::analyse_reporting(&specify_pmi::part::load(&saved, None).unwrap()).unwrap();
+    assert!(
+        again["resume"].get("dropped_answers").is_none(),
+        "{}",
+        again["resume"]
+    );
+    assert!(
+        !warnings.iter().any(|w| w.contains("datum.A.flatness")),
+        "{warnings:?}"
+    );
+}
+
+/// D11 (#126), edit lists: an answer whose id names nothing the part has (a feature it does not
+/// have, or a kind that feature's family has no question of) refuses the whole list, named with
+/// its reason, at every entry point that takes answers: never ignored. An id naming a real
+/// question that is merely not asked now is not refused: it is reported in `not_written`.
+#[test]
+fn an_answer_naming_nothing_the_part_has_refuses_the_whole_list_126() {
+    let analysis = api::analyse_file(&plate(), None).unwrap();
+    for (id, value, why) in [
+        (
+            "hole.position:holes:999",
+            json!("0.1"),
+            "unknown feature holes:999",
+        ),
+        (
+            "hole.position:holes:999",
+            json!("none"),
+            "unknown feature holes:999",
+        ),
+        (
+            "diameter.fit:holes:12",
+            json!("h6"),
+            "unknown answer ID for this feature family",
+        ),
+    ] {
+        let mut answers = revised("± dimensions");
+        answers.insert(id.into(), value);
+        let expected = format!("Invalid answers: {id}: {why}");
+        let message = |e: api::Error| e.to_string();
+        for result in [
+            api::questions(&analysis, &answers)
+                .map(|_| ())
+                .map_err(message),
+            api::apply(&analysis, &answers, true)
+                .map(|_| ())
+                .map_err(message),
+            api::preview(&analysis, &answers)
+                .map(|_| ())
+                .map_err(message),
+            api::review(&analysis, &answers)
+                .map(|_| ())
+                .map_err(message),
+        ] {
+            assert_eq!(result.unwrap_err(), expected);
+        }
+        // The writer checks the answers itself, whatever intent it is given.
+        let intent = api::apply(&analysis, &revised("± dimensions"), true).unwrap();
+        let bytes = std::fs::read(plate()).unwrap();
+        let error = common::whole_intent::write_bytes(bytes, &[(intent, Some(answers.clone()))])
+            .unwrap_err();
+        assert!(error.to_string().contains(&expected), "{error}");
+        // The command line refuses it the same way, writing nothing.
+        let dir = temp("names-nothing");
+        let (given, out) = (dir.join("edits.json"), dir.join("out.step"));
+        std::fs::write(&given, json!({"fill": answers}).to_string()).unwrap();
+        let run = Command::new(env!("CARGO_BIN_EXE_specify-pmi"))
+            .arg("write")
+            .arg(plate())
+            .arg(&given)
+            .arg("-o")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            stderr.contains("no feature-and-kind") && stderr.contains("fill["),
+            "{stderr}"
+        );
+        assert!(!out.exists());
+    }
+    // A real question not asked now (#126) is reported, not refused.
+    let report = write(&revised("± dimensions"), "names-a-real-question");
+    assert!(
+        report.not_written.contains(&not_written(
+            "datum.A.flatness",
+            "when part.locating is '± dimensions'"
+        )),
+        "{:?}",
+        report.not_written
+    );
+}

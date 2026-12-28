@@ -1,11 +1,11 @@
-//! Identical features are asked about once, and each still gets its own spec: specify-core's
-//! `tests/test_same_as.py`, on the oracle's captured analyses of the corpus spool and NIST
+//! Identical features are asked about once, and each still gets its own spec: specify-pmi's
+//! `tests/test_same_as.py`, on the captured analyses of the corpus spool and NIST
 //! CTC-03.
 
 mod common;
 
 use serde_json::{Map, Value, json};
-use specify_core::rules::{Question, apply, questions, with_all_defaults};
+use specify_pmi::rules::{Question, apply, questions, with_all_defaults};
 
 const SPOOL: &str = "corpus/cadgenbench/flanged_spool_132";
 
@@ -22,6 +22,16 @@ fn merged(analysis: &Value, text: &str) -> Question {
         .into_iter()
         .find(|q| q.prompt.contains(text))
         .unwrap_or_else(|| panic!("no question asks {text:?}"))
+}
+
+/// Face ids as a set.
+fn set(faces: &Value) -> std::collections::BTreeSet<u64> {
+    faces
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_u64().unwrap())
+        .collect()
 }
 
 /// `answers | _defaults(analysis, answers)`: Python's dict union, the defaults' values
@@ -77,7 +87,7 @@ fn outer_counterbores_separate_questions_and_keep_bore_requirements() {
     let qs = questions(&spool, &Map::new()).unwrap();
     let functions: Vec<_> = qs
         .iter()
-        .filter(|q| q.id.starts_with("hole.function:") && q.diameter == Some(8.0))
+        .filter(|q| q.id.starts_with("hole.function:") && common::near_json(q.diameter, Some(8.0)))
         .collect();
     assert_eq!(functions.len(), 2);
     assert!(functions.iter().all(|q| q.parts.is_empty()));
@@ -94,8 +104,9 @@ fn outer_counterbores_separate_questions_and_keep_bore_requirements() {
         .collect();
     assert_eq!(fit.len(), 1);
     assert_eq!(fit[0]["feature"], *id);
-    assert_eq!(fit[0]["faces"], json!(q.parts[0].1));
-    assert_eq!(fit[0]["nominal"], 8.0);
+    // The planner's faces are in face order, the question's in member order.
+    assert_eq!(set(&fit[0]["faces"]), set(&json!(q.parts[0].1)));
+    common::assert_near(&fit[0]["nominal"], 8.0);
 }
 
 // test_same_as.py::test_each_group_keeps_its_own_size_and_position
@@ -114,10 +125,20 @@ fn each_group_keeps_its_own_size_and_position() {
             .iter()
             .filter(|r| r.get("feature") == Some(&json!(fid)))
             .collect();
+        // The position's contract states its bolt circle's diameter too (Basic, quiddity
+        // stage 3), under the position's question.
         let mut kinds: Vec<&str> = mine.iter().map(|r| r["kind"].as_str().unwrap()).collect();
         kinds.sort_unstable();
-        assert_eq!(kinds, ["position", "size"]);
-        assert!(mine.iter().all(|r| r["faces"] == json!(bores)));
+        assert_eq!(kinds, ["position", "size", "size"]);
+        assert_eq!(
+            mine.iter()
+                .filter(|r| r["kind"] == "size"
+                    && r.get("basic") == Some(&json!(true))
+                    && r["question"] == json!(position))
+                .count(),
+            1
+        );
+        assert!(mine.iter().all(|r| set(&r["faces"]) == set(&json!(bores))));
         assert!(
             mine.iter()
                 .all(|r| r["question"] == json!(q.id) || r["question"] == json!(position))

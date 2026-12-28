@@ -1,7 +1,40 @@
 # Browser WASM package
 
-`specify-core-wasm` is a workspace member in `crates/specify-core-wasm`. The root remains
-`specify-core`, with its existing CLI and tests; the default workspace member is the root,
+Answer maps accept optional `_specify` geometry evidence and unresolved carry blocks.
+Bulk defaults cannot replace dropped answers; write rejects stale evidence. Plain maps
+remain compatible but cannot detect stale in-range face indices. See
+[answer files and changed geometry](answers.md).
+
+## Limit dimensions and combined ISO 2768 classes
+
+Size and distance answers (`extra.<id>` with `kind: "size"` or `"distance"`) accept
+absolute lower/upper limits: `"9.8/10.2"`. Bounds must be finite and strictly increasing.
+Unsigned slash pairs are limits; signed bounds use `"limits:-10.2/-9.8"` (the prefix
+also accepts positive bounds). Existing `±0.05`, `+-0.05`, `+/-0.05`, `0.05`, and signed
+deviation pairs such as `+0.1/-0`, `-0.05/-0.1` keep their meanings. Hyphen and en-dash
+ranges are refused to avoid ambiguity with signed deviations and negative bounds.
+Limits stay `DimTolerance::Limits` in STEP. Write reports use `9.8/10.2`; scene
+`specify[id].notation`, editor labels and diff/Markdown text use haecceity's drawn form
+`9.8 - 10.2` (diameters `⌀9.8 - ⌀10.2`). ± answers stay deviations.
+
+`part.general_tolerance` offers the four plain `ISO 2768-f/m/c/v` classes and all twelve
+combinations of f/m/c/v with H/K/L, for example `"ISO 2768-mK"`. The default remains
+`"ISO 2768-m"`. Typed `mK` is accepted as `ISO 2768-mK`. STEP stores the combined class
+text and haecceity recognises its geometric class. Linear defaults still use the existing
+ISO 2768-1 table for the first letter. Specify has no ISO 2768-2 tables, so H/K/L adds
+no numeric geometric defaults; explicitly answered geometric tolerances keep their values.
+
+Analysis `existing` dimension records and intent size/location rows add optional
+`limits: [lower, upper]` in mm (degrees for an imported angle). `upper` and `lower`
+remain deviations from nominal for tolerance checks and existing consumers. The
+`limits` field is absent for deviations and fits; no haecceity schema changes are needed.
+A basic (theoretically exact) dimension's `existing` record adds `basic: true`; the field
+is absent otherwise. A basic dimension has no `upper`/`lower` of its own. Scene metadata
+(`specify[id]`) carries the same `basic: true` for a basic dimension, and diff words add
+` (basic)`.
+
+`specify-pmi-wasm` is a workspace member in `crates/specify-pmi-wasm`. The root remains
+`specify-pmi`, with its existing CLI and tests; the default workspace member is the root,
 so ordinary `cargo build` and `cargo test` retain their scope. The binding is a `cdylib`
 (and an `rlib` for native verification). It calls the same core rules, geometry and verified
 PMI writer as native Specify; there is no copied writer.
@@ -9,15 +42,24 @@ PMI writer as native Specify; there is no copied writer.
 ## Install a release
 
 Each published GitHub release whose tag starts with `v` gets
-`specify-core-wasm-<version>.tgz` and `specify-core-wasm-<version>.tgz.sha256`. The archive
-contains `pkg/`: the web ES module, `.wasm`, TypeScript declarations, package metadata and
-README. Nothing is published to npm. Pin an exact release and verify the archive before
+`specify-pmi-wasm-<version>.tgz` and `specify-pmi-wasm-<version>.tgz.sha256`. The archive
+contains `pkg/`: the web ES module, `.wasm`, TypeScript declarations, package metadata,
+README, LICENSE and NOTICE (from 0.1.18). The same files are on npm as
+[`@draftwright/specify-pmi-wasm`](https://www.npmjs.com/package/@draftwright/specify-pmi-wasm)
+(from 0.1.17), with only `package.json` renamed to the scope; the module is still
+`specify_pmi_wasm.js`:
+
+```sh
+npm install @draftwright/specify-pmi-wasm@0.2.1
+```
+
+To use the release archive instead, pin an exact release and verify the archive before
 extracting it:
 
 ```sh
-version=0.1.7 # choose a release that includes the WASM assets
-archive="specify-core-wasm-${version}.tgz"
-gh release download "v${version}" --repo pzfreo/specify-core \
+version=0.2.1 # choose a release that includes the WASM assets
+archive="specify-pmi-wasm-${version}.tgz"
+gh release download "v${version}" --repo pzfreo/specify-pmi \
   --pattern "$archive" --pattern "$archive.sha256"
 sha256sum -c "$archive.sha256" # macOS: shasum -a 256 -c "$archive.sha256"
 tar -xzf "$archive"
@@ -27,20 +69,48 @@ Serve the JS and WASM together (prefer `application/wasm` for the latter), retai
 filenames. Initialization fetches the `.wasm` beside the JS unless given an explicit URL:
 
 ```js
-import init, { IntentEngine, review, interpret } from './pkg/specify_core_wasm.js';
+import init, { IntentEngine, review, interpret } from './pkg/specify_pmi_wasm.js';
 await init();
 const engine = new IntentEngine('plate.step', new Uint8Array(await file.arrayBuffer()));
 try {
   const { analysis, mesh, provenance } = JSON.parse(engine.snapshot());
   const answersJson = JSON.stringify({ 'part.material': 'steel' });
   const state = JSON.parse(engine.review(answersJson));
-  const result = JSON.parse(engine.writePmi(answersJson, projectBase64));
-  const stepBytes = Uint8Array.from(result.bytes);
-  // Download stepBytes; present result.report and state.problems to the user.
+  // Edits are applied all or nothing: the new file, or every entry that cannot be applied.
+  const result = JSON.parse(engine.edit(JSON.stringify({ fill: { 'part.material': 'steel' } })));
+  if (result.written) {
+    const stepBytes = Uint8Array.from(result.bytes);
+    // Download stepBytes; present result.report and state.problems to the user.
+  } else {
+    // Nothing was written: show result.message (it names each failing entry).
+  }
 } finally {
   engine.free();
 }
 ```
+
+### Publishing to npm
+
+A published GitHub release runs `release.yml`: the `wasm` job attaches the
+archive, then the `npm` job downloads it, checks its `.sha256`, prepares `package.json` with
+`tools/npm_package.py` (scoped name, `publishConfig: {access: public, provenance: true}`,
+`NOTICE` in `files`; refusing a version other than the tag's, or a tarball without LICENSE
+and NOTICE), and publishes it with npm trusted publishing in the
+`npm` environment, where the maintainer approves. A version already on npm is skipped.
+A pre-release such as `0.3.0-rc.1` requires a GitHub release marked pre-release and goes
+under `next`. A final version older than npm's `latest` goes under `release-<version>`.
+A manual run of `release.yml` with a `tag` applies the same rules to the existing release's
+archive. See [Cutting a pre-release](../CONTRIBUTING.md#cutting-a-pre-release).
+The `ui-npm` job checks for the exact WASM version on npm before it publishes the UI.
+It retries about every 10 seconds for up to five minutes to allow for registry lag.
+
+npm adds a trusted publisher from the package's settings, so the package's first version
+(0.1.17) was published with a short-lived token. From 0.1.18 the job passes no token: it
+publishes only through the trusted publisher. The
+`npm` environment needs the maintainer as a required reviewer, and any branch policy must
+allow `v*` tags. The trusted publisher is: organization `pzfreo`, repository `specify-pmi`, workflow
+`release.yml`, environment `npm`, with `npm publish` allowed. A new trusted publisher expires
+unless it publishes within 2 days, so add it shortly before the next release.
 
 ## JavaScript API
 
@@ -50,44 +120,70 @@ All structured inputs and outputs are **JSON strings**, except the constructor's
 | Export | Behaviour |
 | --- | --- |
 | `new IntentEngine(name, bytes)` | Opens one STEP part. Refuses gzip, any count other than one distinct part, any count other than one placement, and a mismatch between haecceity's ordered face sources and the STEP definition. `name` labels the input; it is never read as a path. An assembly, or a part placed more than once, is opened with `IntentEngine.openPart`. |
-| `IntentEngine.parts(name, bytes)` | The file's distinct parts, as `specify-core parts` lists them: `[{part, name, product_id, faces, instances, placements, written}]`, `written` saying whether Specify has stored answers for the part. Refuses gzip, as the constructor does. |
+| `IntentEngine.parts(name, bytes)` | The file's distinct parts, as `specify-pmi parts` lists them: `[{part, name, product_id, faces, instances, placements, written, same_as, faces_of_first}]`, `written` saying whether the part has an embedded answers payload. Under P11 a PMI-only edit can leave `written` false. `same_as` gives the index of the first part this one is a copy of (the same shape moved, with the same stated BOM facts, effective stated process (answer before file; none for bought parts or defaults), and `part.*`/`bom.*` answers), or `null`. A copy keeps its own index; a picker can show the first with the copies' instances added (`M3×8 hex bolt ×4`). `faces_of_first` gives, for each of a copy's faces in its own order, the face of the first part it lands on (`null` when `same_as` is). A copy may list its faces in another order, so carry an answer given for faces (`datum.*`, feature questions) to a copy only through it; answers for faces never decide `same_as`. Refuses gzip, as the constructor does. |
 | `IntentEngine.openPart(name, bytes, part)` | Opens part `part` (an index from `parts`) of any file: an assembly's part, or a part placed more than once. See "Assemblies" below. Part 0 of a file of one part used once opens exactly as the constructor opens it. |
-| `engine.snapshot()` | `{analysis, mesh, provenance: {source_sha256, face_entities, part}}`; `part` is the part opened (0 from the constructor). |
-| `engine.review(answersJson)` | `{questions, open, intent, problems}`; adds geometry anchors to `intent.anchors`. |
-| `engine.acceptDefaults(answersJson)` | Answers object with every unanswered default filled to a fixed point, using the same rules as CLI/serve `accept_defaults`. Preserves supplied answers; questions without defaults stay unanswered. |
-| `engine.writePmi(answersJson, projectBase64?, payloadJson?)` | `{bytes, source_sha256, report}`; `bytes` is an array of byte values. Writes and verifies answered PMI and stored answers in memory. Unanswered defaults remain suggestions. `report` is the upstream writer's report; its `output` is the constructor's name. `payloadJson` is `{name, value}`: any JSON value carried in the STEP under `name` (give the project or a payload, not both; see below). |
+| `IntentEngine.bom(bytes)` | The file's BOM rows as JSON, one per distinct part, as `specify-pmi bom` gives them: each field `{value, source}`. Reading never accepts suggestions or allocates numbers. See [BOM](bom.md). |
+| `engine.snapshot(max_deviation_mm?)` | `{analysis, mesh, provenance: {source_sha256, face_entities, part}}`; `part` is the part opened (0 from the constructor). |
+| `engine.review(answersJson)` | `{questions, open, intent, sources, problems}`; adds geometry anchors to `intent.anchors`. What a reopened file states is not asked (see "Reopening a file" below). |
+| `engine.table()` | The feature table (Specify 0.3.0, ADR P11), read from the file: `{rows, file_pmi, decided_none}`. Each row `{id, kind, feature, faces, state, value?, requirements?, suggestion?, open}`: `state` is `stated` (with the file's `value` and its `requirements`, each `{number?, kind, type, faces, text}`), `gap` (with Specify's `suggestion`, `null` when it has none) or `decided_none`. `file_pmi` lists the requirements on no recognised feature, each with its `id` (`file_pmi:#<entity>`, for `items.remove`). Row ids are question ids, and the ids an edit list names. |
+| `engine.checkEdits(editsJson)` | An edit list (or a 0.2 answers file) checked against this file, all or nothing, as `specify-pmi write STEP EDITS.json --check` checks it: `{well_formed, checked_against_file, applicable, entries, unchanged, failures: [{entry, reason}], written: false, message}`. Writes nothing; a list it passes is one `edit` applies, and one it refuses `edit` refuses with the same reasons. |
+| `engine.edit(editsJson, project?, payload?)` | An edit list (or a 0.2 answers file) applied to this file in memory, all or nothing, with the same writer as `specify-pmi write STEP EDITS.json`: `{written: true, bytes, report, source_sha256}`, `bytes` an array of byte values and `report` the writer's report with `retired` (the characteristic numbers the edit retired) and `unchanged` (the list changed nothing: the bytes are the file's own); or `{written: false, failures: [{entry, reason}], message}`, every entry that cannot be applied named, and nothing written. A refused or malformed list is a result, not a thrown error; only an oversized input throws. The engine is not changed: open the returned bytes to edit further. A part of an assembly (opened with `IntentEngine.openPart`) is edited in place: only that part changes, once however often it is placed; every other part and placement keeps its bytes. Its BOM is written with it: `fill` of `bom.<field>` (`bom.description`, `bom.make_buy`, …) with a value, or `accept_suggestions` of `bom.<field>` taking the BOM's suggestion; every part of the file is numbered when the BOM is written. On a file with no assembly structure a `bom.*` entry is refused (`bom_no_assembly`). `project` (the editor's base64 project, stored as `draftwright editor project`) or `payload` (`{name, value}` JSON), at most one, is carried with the record of the original part: it replaces what the file carried under that name, and the file is then always written; a plain edit keeps whatever the file carries. The edit list (`src/edits.rs`): `{fill: {id: value}, change: {id: {to, expect}}, items: {remove: ["#N", {"id": "<stated row or file_pmi:#entity>"}]}, none: [id], accept_suggestions: [id], clear: [id]}`; anything it does not mention is left alone. An entry that would leave the file as it is (a `fill` or `change` restating a row, an `items.remove` of a row already open or a number the file retired, a `clear` of a row nothing is stored for) is taken out of the list (`checkEdits` names it in `unchanged`); an id or number the file never had is refused. `clear` takes back a stored decision that leaves no PMI (a decided none, or a choice such as `part.locating`), so the feature-and-kind is a gap, or the choice unanswered, again; it never touches PMI (that is `change` and `items.remove`). `items.change` is reserved and currently refused. A fill of `extra.<name>` with a requirement's spec (`{kind, faces, value, …}`, as an answer gave it) adds that requirement. A 0.2 answers file whose `_specify.evidence` is from another revision is refused as stale (`_specify.evidence`). |
 | `engine.payload(name)` | The JSON text of the payload `name` the opened STEP carries, or `undefined`. |
-| `engine.original()` | `Uint8Array` of the part the opened STEP was first written from (without what the writer added, its `FILE_SCHEMA` restored), or `undefined` when it records none or the bytes do not hash to the recorded sha256. |
+| `engine.original()` | `Uint8Array` of the part the opened STEP was first written from (without what the writer added, its `FILE_SCHEMA` and `FILE_DESCRIPTION` restored), or `undefined` when it records none or the bytes do not hash to the recorded sha256. |
 | `engine.evidence()` | `{schema, face_count, faces}`: the face evidence to keep with answers saved outside the STEP. |
 | `engine.rematchAnswers(answersJson, evidenceJson?, automaticJson?)` | Saved answers matched to this part as now recognised: `{answers, unresolved?, migrated?, unverified?, automatic?}`. Does not change the session. See "Answers saved outside the STEP". |
-| `review(analysisJson, answersJson)` | Same review composition without a session or geometry anchors. Calls `specify_core::api::review`. |
-| `acceptDefaults(analysisJson, answersJson)` | Same accepted answers as the session method, using the supplied analysis. |
+| `review(analysisJson, answersJson)` | Same review composition without a session or geometry anchors. Calls `specify_pmi::api::review`. |
+| `acceptDefaults(analysisJson, answersJson)` | Answers object with every unanswered default filled to a fixed point, for previews (showing what the defaults would be). Preserves supplied answers; questions without defaults stay unanswered. Nothing is written: a save writes only what an edit list names. |
 | `interpret(analysisJson, answersJson, questionId, text)` | `{value, code, callout?}` for a choice question; includes a diameter callout for `hole.function:` and `diameter.fit:`. |
-| `diff(oldName, oldBytes, newName, newBytes, answersJson, title, scenes?)` | Two revisions of a part compared, as `specify-core diff` compares two files, carrying `answersJson` (`{}` carries the answers Specify stored in the old file): `{report, markdown, view}`. `report` is what `report.json` holds and `markdown` is the report headed `title` with no picture. `view` is what a viewer needs to draw the change as `model.png` does: `new` and `old` meshes (as `snapshot().mesh`), `faces` (each new face's class, `changed`, `new` or `ambiguous`, keyed by face number; unchanged faces left out), `gone` (the old faces gone or moved), `motion` (`{rotation, translation}` taking the old part's frame to the new one's, or `null`) and `changes`, the report's "What changed" lines in order, each `{line, features, new, old}`: its text, its features (indices in `report.features`) and their faces on the new part and the old, for linking the lines and the faces. Two revisions of an assembly are compared part by part, `answersJson` by part name: `{report, markdown, parts}`, the assembly's report and Markdown, and each part's `{name, status, old, new}`, with its `report` when it is in both files and, when it changed, its `markdown` (headed `#### name`) and `view`, shaped as a part's. Refuses gzip. |
+| `diff(oldName, oldBytes, newName, newBytes, title, scenes?)` | Two revisions of a part compared, as `specify-pmi diff` compares two files, from their geometry and PMI only (ADR P11); the report carries no answers: `{report, markdown, view}`. `report` is what `report.json` holds and `markdown` is the report headed `title` with no picture. `view` is what a viewer needs to draw the change as `model.png` does: `new` and `old` meshes (as `snapshot().mesh`), `faces` (each new face's class, `changed`, `new` or `ambiguous`, keyed by face number; unchanged faces left out), `gone` (the old faces gone or moved), `motion` (`{rotation, translation}` taking the old part's frame to the new one's, or `null`) and `changes`, the report's "What changed" lines in order, each `{line, features, new, old}`: its text, its features (indices in `report.features`) and their faces on the new part and the old, for linking the lines and the faces. Two revisions of an assembly are compared part by part: `{report, markdown, parts}`, the assembly's report and Markdown, and each part's `{name, status, old, new}`, with its `report` when it is in both files and, when it changed, its `markdown` (headed `#### name`) and `view`, shaped as a part's. Refuses gzip. |
 | `start()` | Installs `console_error_panic_hook`; initialization also calls it automatically. |
 
-Questions use `to_presented_dict()` with `diameter` and `depth` added when present. `open`
+**Removed in 0.3.0.** `engine.writePmi` is replaced by `edit`. The free
+`acceptDefaults(analysisJson, answersJson)` still supplies preview defaults after removal of
+`engine.acceptDefaults`. `exportAnswers` was removed under P11. `checkEdits` validates an edit
+list and `rematchAnswers` remains available for external project state.
+
+`engine.snapshot(0.05)` requests a measured mesh deviation of at most 0.05 mm.
+The optional argument is named `max_deviation_mm` in the generated declarations;
+`undefined`/`null` preserves the default mesh bytes. Non-positive/non-finite values
+or an unverifiable face throw. The mesh remains `pmi-assist-mesh` version 2 with
+additional `max_deviation_mm` and `achieved_deviation_mm` keys only when requested;
+readers should ignore unknown keys. The reported value is sampled on emitted
+triangles, not a continuous error certificate; see [mesh tolerance](mesh-tolerance.md).
+
+Questions use `to_presented_dict()` with `diameter` and `depth` added when present. Each has a
+`label`: a short name fit for a row or a message ("Other notes", "Coating", "Datum C", "6× Ø6.6
+holes position"), with no question mark or input hint; show `prompt` where the question is
+asked. A question
+with a default has `source` beside `basis`, the rule behind the default
+([rule-sources.md](rule-sources.md#rule-ids)). When a datum moves, a general dimension is
+re-planned under a new id (`location:holes:1-9` becomes `location:holes:3-9`); the review takes
+the answer given to the row as it was as the new row's, in its terms, and lists each move in
+`followed` (`{from, to, value}`), which the package's host applies to the answers it shows. A
+file's stored answers are resumed under the new id the same way (`resume.followed`, `[old, new]`
+pairs, as `resume.migrated`). `open`
 is the list of ids returned by `rules::open_questions`. `intent` is `api::preview(...).to_dict()`;
+`sources` maps the ID of each answer that is its question's default to that default's source;
 `problems` comes from `problems::problems`. Native front ends can use `api::review` directly.
 
 Defaults and their reasons remain in `questions`, and unanswered ids remain in `open`.
-They contribute no PMI to review or `writePmi` until their values are supplied in answers;
+They contribute no PMI to review or an edit until their values are supplied (answers, or fills);
 in particular, an unanswered general tolerance is absent from `intent.part`, so a drawing
 can continue reporting `general_tolerance_missing`. Existing file datums remain available.
 The shared #16 settling path still records its automatic ±/plain answers in `state.auto`;
 it does not accept datum or general-tolerance suggestions. Diagnostic `problems` continues
 to inspect the proposed scheme. These are behaviour changes with no signature changes.
 
-For an explicit bulk acceptance, store `JSON.parse(engine.acceptDefaults(answersJson))`
-as the editor's ordinary answers (or use the free function). The call returns answers only;
-it does not mutate the session or write PMI. Defaults that reveal further questions are
-accepted until no more defaults can be added. Repeating the call is idempotent. Feed the
-result to `review`, `settle` (as `state.answers`, with `state.auto = []` to mark the bulk
-result as manual) and `writePmi`: accepted items are answered,
-editable, absent from `open`, and drawn/written through the existing paths. Accepting
-`part.general_tolerance` puts it in `intent.part.general_tolerance`, clearing the condition
-for `general_tolerance_missing`. A required question without a default, such as material,
-still needs an answer. These two exports are additive; existing signatures are unchanged.
+The free `acceptDefaults(analysisJson, answersJson)` returns a preview answer map. Defaults
+that reveal further questions are included until it reaches a fixed point. To write
+suggestions the caller approved, name their rows in the edit list.
+
+```js
+const edited = JSON.parse(engine.edit(JSON.stringify({
+  fill: { 'part.material': 'steel' },
+  accept_suggestions: ['part.general_tolerance'],
+})));
+```
 
 Answered items that await an unanswered datum frame remain omitted from PMI. Review's
 `problems` (also returned by serve) includes an additive warning with
@@ -98,29 +194,41 @@ names both the answer and frame. This covers hole positions, explicit ± hole lo
 Accepting or answering the missing datums removes the warning and enables the control.
 Preview items retain their `default` field for API stability; it is always `false`.
 
-An optional project is written through `writer::write_bytes_with` as an `AttributeSet` with
+`problems` also states each sealed interior void (an analysis `interior_voids` feature
+whose record has `volume_method: "closed_shell"`) as a fact: `severity: "info"`,
+`code: "interior_void"`, `feature` (its feature ID), `faces` (its faces), `about: ""` and
+`estimated_volume` (the kernel's shell volume, mm³), with the message "Closed internal
+cavity ⌀d × l long: no opening to the outside; can't be drilled, tapped or moulded as
+modelled." A cylinder closed by caps square to its axis adds `diameter` and `length` (mm);
+any other void quotes the volume in the message instead. A grid-sampled chamber behind
+openings (`six_axis_grid`) is not sealed and is not stated. No answer changes it and no
+question is asked about a void. The same list reaches serve (`questions`), Python
+`problems` and both WASM `review`s; revision diffs leave `info` problems out, as before.
+
+An optional project passed to `edit` is written as an `AttributeSet` with
 `name: "draftwright editor project"`, `on: None`, one text item with that same name and the
 supplied base64 text, and `description`/`general_property` both `None`. The editor's check is
 preserved exactly: nonempty ASCII alphanumerics or `+`, `/`, `=` only (no decoding or JSON
-validation). Omit the argument for no project attribute. Rewriting a resumed part replaces
-previous extras, so resupply the project on every write that should retain it.
+validation). Supplying the argument replaces the project for this part. A plain edit keeps the existing project.
 
 A payload (`{name, value}`) is stored the same way under its own `name`, as base64 of the
 value's compact UTF-8 JSON; for `name: "draftwright editor project"` that is exactly the
 item the editor's `readProject` and draftwright-mcp's `project::read` match, so files written
 either way read either way. A name must not be empty, `pmi-assist answers` or
 `specify-core original`. Either argument also stores a `specify-core original` attribute,
-`{schema: 1, sha256, header, from}`, from which `original()` gives back the part: it takes out
-every instance numbered `from` or more, restores the `FILE_SCHEMA` statement, and returns the
-bytes only if they hash to `sha256`. Rewriting a file that records its original carries the
-record forward, so `original()` remains the part first opened. `writePmi` without a project or
-payload drops what the opened file carried: the written file has no project, payload or
-original record, so resupply the project or payload on every write that should keep them.
-The core sets no payload size limit (`carried` leaves limits to callers); `writePmi` refuses
-payload JSON over 8 MiB, its JSON input limit. A part that came with PMI or presentation the
-writer replaced, or a file written without a project or payload, gives `undefined`. Core
-callers use `specify_core::carried::{attributes, payload, original}` with
-`writer::write_bytes_with`.
+`{schema: 1, sha256, header, description, from}`, from which `original()` gives back the
+part: it takes out every instance numbered `from` or more, restores the `FILE_SCHEMA` and
+`FILE_DESCRIPTION` statements, and returns the bytes only if they hash to `sha256`. The
+original `FILE_DESCRIPTION` (`description`) is recorded since the v0.4.8 pin, whose writes add
+the PMI recommended-practice reference to it. A record from an earlier write has none, and
+gains it when that file is rewritten. Readers that restore only `FILE_SCHEMA` (the editor's
+`originalOf` and draftwright-mcp's legacy fallback) no longer recover a v0.4.8 write's part
+exactly; both use `original()` first. Rewriting a file that records its original carries the
+record forward, so `original()` remains the part first opened. A plain edit keeps the stored
+payload and original record. The WASM edit API limits JSON payload arguments to 8 MiB.
+`original()` returns `undefined` when the original cannot be reconstructed and verified.
+Core callers can use `specify_pmi::carried::{attributes, payload, original}`.
+
 
 ## Assemblies
 
@@ -134,16 +242,22 @@ const parts = JSON.parse(IntentEngine.parts('assembly.step', bytes));
 const engine = IntentEngine.openPart('assembly.step', bytes, parts[1].part);
 ```
 
-The part is analysed as `specify-core analyse --part K` analyses it: in its own frame, with
+The part is analysed as `specify-pmi analyse --part K` analyses it: in its own frame, with
 its mates against the file's other parts (read from the same bytes), and its snapshot, review,
-`acceptDefaults`, `settle`, `evidence` and `rematchAnswers` are that part's. `writePmi` writes
-into the original file as `specify-core write` does for an analysis of that part: the part's
-PMI, stored answers and any project or payload go on that part's product definition (once,
-however often it is placed); every other part, every placement and what earlier writes put on
-other parts are kept byte for byte, so parts are written one at a time, each from a session on
-the file the previous write returned. `parts()` then shows each written part as `written`.
-`payload(name)` reads the payload written on the opened part (another part's payload of the
-same name is not this part's); `original()` gives back the whole file as first opened.
+`settle`, `evidence` and `rematchAnswers` are that part’s. `edit` applies one list to the
+selected part’s definition. The returned bytes contain the whole assembly, with every other
+part and placement preserved. Open those bytes before applying another edit list. The part
+list’s `written` field records an embedded answers payload. PMI-only edits under P11 may
+leave it false. `payload(name)` reads the selected part’s payload and `original()` can
+reconstruct the whole file as first opened.
+
+**BOM and process.** The snapshot exposes the part’s BOM row under `analysis.bom`. Fill
+`bom.*` fields explicitly, or name them in `accept_suggestions` to approve the file’s BOM
+proposals. A BOM edit numbers every part of the file. See [BOM](bom.md).
+`part.process`, how the
+part is made, is asked of every made part, last ([process](process.md)); a part whose make/buy
+is `bought` (answered or in the file, not guessed) is asked no process, and the
+assembly product none.
 
 ## Answers saved outside the STEP
 
@@ -153,9 +267,15 @@ A project that keeps its answers itself (not only in the STEP it exports) should
 setting aside answers by a list of answer kinds. The result is `resume::Resumed`, as
 `analysis.resume` reports answers stored in a STEP:
 
-- With evidence whose face count and fingerprint match the part, feature answers move to
+- With evidence whose face count and fingerprint match the part (schema 3 Quiddity `geometry`
+  fingerprints, or legacy schema 1/2 hashes), feature answers move to
   a unique same-family feature containing their saved faces (`migrated` lists old/new IDs),
   exactly as on reopening a STEP (docs/design.md, "Saved answers across kernel upgrades").
+  On reopening a STEP whose stored answers do not match the part and cannot be recovered,
+  `analysis.resume.answers` is `{}`, every saved answer is listed in `analysis.resume.unresolved`
+  (and kept in the file across saves until answered again, blocking `acceptDefaults`, `settle` and
+  `accept_suggestions`), and `analysis.resume_warning` plus `review().problems`
+  (`code: "saved_answers_not_reused"`) report that the saved answers were not reused.
 - Without evidence (a project saved before it kept evidence), the answers are trusted by
   ID: a feature answer is kept when the part has a feature with that ID, a datum when its
   faces exist on the part, and the rest are in `unresolved`. `unverified` says the match was
@@ -181,7 +301,9 @@ without it, so its answers are matched by feature ID.
 
 Refusals throw **strings**, preserving the editor's existing error transport: malformed JSON
 starts with `Invalid answers:`, `Invalid analysis:` or `Invalid state:`; rule and STEP errors
-name what could not be read or specified. Unknown answer/feature/face IDs, invalid choice or
+name what could not be read or specified. A refusal to write a BOM into a file with no assembly
+structure (a `bom.*` entry in an edit list) contains the code
+`bom_no_assembly:`; match the code, not the prose after it, which may change. Unknown answer/feature/face IDs, invalid choice or
 note types, and contradictory choices refuse explicitly. Text answers (`part.material`,
 `part.coating`, `part.heat_treatment`) preserve the core rules' Python-compatible truthiness
 and JSON values: `null` or `""` clears an answer, and non-string values remain accepted.
@@ -233,14 +355,15 @@ Install wasm-pack 0.15.0 and the WASM target:
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo install wasm-pack --version 0.15.0 --locked
-wasm-pack build crates/specify-core-wasm --target web --profile wasm-release --locked
+wasm-pack build crates/specify-pmi-wasm --target web --profile wasm-release --locked
 python3 tools/check_wasm_api.py
 python3 tools/wasm_size.py
 python3 tools/check_quiddity_pin.py
 python3 -m unittest discover -s tools -p 'test_*.py'
-cargo build --locked --release -p specify-core-wasm --example parity_reference
+cargo build --locked --release -p specify-pmi-wasm --example parity_reference
 node scripts/wasm-parity.mjs
 node scripts/wasm-hostile.mjs
+node scripts/wasm-limits.mjs
 ```
 
 The root `[profile.wasm-release]` inherits release with `lto = true`, `codegen-units = 1`
@@ -257,9 +380,9 @@ on 2026-10-16:
 | Raw, optimized | 10,197,823 | 9.73 |
 | gzip, level 9 | 3,157,943 | 3.01 |
 | Brotli, quality 11 | 2,148,100 | 2.05 |
-| Raw ceiling | 15,000,000 | 14.31 |
+| Raw ceiling | 26,214,400 | 25.00 |
 
-These measure `specify_core_wasm_bg.wasm`, excluding the small JS/TypeScript/metadata files.
+These measure `specify_pmi_wasm_bg.wasm`, excluding the small JS/TypeScript/metadata files.
 CI and releases print current measurements and the remaining size headroom; sizes can change
 with compiler or dependency updates. The committed baseline and ceiling are in
 `tools/wasm-size-budget.json` (see safeguards below).
@@ -312,13 +435,13 @@ Choice values and interpreted text use the same canonical thread answer and STEP
 
 ### Reviewed WASM API
 
-`crates/specify-core-wasm/api.d.ts` is the reviewed snapshot of wasm-pack's
-`pkg/specify_core_wasm.d.ts`. `tools/check_wasm_api.py` removes generated comments (including
+`crates/specify-pmi-wasm/api.d.ts` is the reviewed snapshot of wasm-pack's
+`pkg/specify_pmi_wasm.d.ts`. `tools/check_wasm_api.py` removes generated comments (including
 version noise), normalizes whitespace and sorts declarations and class/interface members.
 It retains the public signatures and initialization types. After an intentional API change:
 
 ```sh
-wasm-pack build crates/specify-core-wasm --target web --profile wasm-release --locked
+wasm-pack build crates/specify-pmi-wasm --target web --profile wasm-release --locked
 python3 tools/check_wasm_api.py --update
 ```
 
@@ -332,7 +455,7 @@ the comparison commit (default `HEAD`).
 
 ### WASM size ceiling
 
-`python3 tools/wasm_size.py` measures the optimized `specify_core_wasm_bg.wasm`: raw bytes,
+`python3 tools/wasm_size.py` measures the optimized `specify_pmi_wasm_bg.wasm`: raw bytes,
 gzip at level 9, and Brotli at quality 11. It uses Node's built-in zlib, already needed for
 parity, with no extra Python packages. Both workflows fail if **raw optimized bytes** exceed
 `ceiling_bytes` in `tools/wasm-size-budget.json`; equality passes. Every run prints all three
@@ -344,6 +467,17 @@ The initial ceiling is approximately 15% above the measured baseline, rounded up
 maintainer raised it by 10% to 12,980,000 bytes, after PR #57's revision-report work measured
 11,807,493 bytes in CI (7,493 over). On 2026-10-31 the maintainer raised it to 15,000,000 bytes,
 when `pmiScene` (PR #83) measured 12,903,620 bytes, 76,380 below the old ceiling.
+On 2026-11-09 the maintainer raised it to 16,500,000 bytes, after the deviation-checked mesher
+for #162 (PR #164) added 182 KB and measured 15,002,152 bytes (2,152 over).
+On 2026-11-22 it was raised to 17,000,000 bytes, approved by Paul, 2026-11-22, for the 0.3.0
+feature set: the integrated stack (feature table, edit writer, carry, WASM edits, #228, panel)
+measured 16,568,361 bytes (68,361 over).
+On 2026-11-24 it was raised to 18,000,000 bytes, approved by Paul, at 0.3.0-rc.2, which
+measured 16,988,345 bytes on Linux CI (11,655 under).
+On 2026-11-27 it was raised to 20,000,000 bytes, approved by Paul, for Quiddity 0.6.0 and the
+Save read cache, which together measured 17,923,913 bytes (76,087 under).
+On 2026-12-15 Paul raised it to 26,214,400 bytes (25 MiB), when quiddity 0.7.3-rc.1 (PR #456)
+measured 20,043,206 bytes in CI (43,206 over).
 Raising it requires a deliberate, reviewed JSON edit; the size checker never
 updates the budget automatically. When rebaselining, record the three measurements and
 tool versions together and explain the increase in the changelog.
@@ -353,7 +487,7 @@ tool versions together and explain the increase in the changelog.
 The editor passes STEP files between Specify's browser package and Draftwright's drawing
 package. Different quiddity kernels can number the same faces differently.
 `python3 tools/check_quiddity_pin.py` reads **both** `haecceity` and `quiddity` pins from the
-root `Cargo.toml` and compares them with `pzfreo/draftwright-rust`'s latest published release.
+root `Cargo.toml` and compares them with `pzfreo/draftwright`'s latest published release.
 Prereleases count; drafts do not. Tags and abbreviated revisions are resolved to commits,
 so a full rev and a tag at that same commit match. Internal disagreement between the two
 kernel crates also warns. The check prints each package's pins and the matching commit.
@@ -371,16 +505,15 @@ without `--release` only reads GitHub and never edits a release.
 
 Keep the editor's local build until a tagged release actually contains these assets. Download
 and checksum a pinned archive in the editor's dependency/update step, copy `pkg/` into its
-served WASM directory, and change imports from `dw_intent.js` to `specify_core_wasm.js` (and
-any explicit WASM URL from `dw_intent_bg.wasm` to `specify_core_wasm_bg.wasm`). Keep the same
+served WASM directory, and change imports from `dw_intent.js` to `specify_pmi_wasm.js` (and
+any explicit WASM URL from `dw_intent_bg.wasm` to `specify_pmi_wasm_bg.wasm`). Keep the same
 initialization, `IntentEngine`, JSON calls and optional project argument. Then remove
 `crates/intent`, its copied writer, workspace membership and its WASM build from editor CI.
 The editor's separate drawing engine and its WASM build remain independently managed.
 
 For #65, `snapshot().analysis.characteristics` exposes the file's stable inspection numbers,
-including default part textures and resumed PMI. `diff` carries number history in its returned
-`report.answers`; preserve the opaque `_specify_characteristic_numbers` member when passing
-those answers to the revised part's `writePmi`. It is geometry-checked and consumed on write.
+including default part textures and resumed PMI. `diff` reads each file's numbers from its
+own PMI and returns no answers (ADR P11).
 Numberless files omit the list. See [characteristic numbers](characteristic-numbers.md).
 
 `diff` also returns `report.pmi.items`, with `pmiScene` ids, numbers and statuses for
@@ -391,6 +524,11 @@ semantic-only requirements with no graphic. Missing sides and part-level support
 use empty arrays. `old_id` appears on paired changed/renumbered items only when
 it differs from `id`; use `old_id ?? id` to ghost the old callout. Renumbering
 semantics and characteristic-number matching are unchanged.
+
+A thread's own `thread manufacturing` note folds into its thread item when owner
+id, face anchors and drawing wording match. Manufacturing-only edits still change
+that item, with drawing wording in `old` / `new`; other notes remain separate.
+The optional scenes retain both semantic records. See the [shared fold rule](diff.md#pmi-requirements).
 
 Pass an optional seventh argument `true` to `diff` to include
 `report.pmi.scenes: {old: PmiScene, new: PmiScene}` (also in each matched assembly
@@ -409,7 +547,7 @@ The old `stored` / `existing` PMI lists
 are deprecated for one release. See [PMI requirement comparison](diff.md#pmi-requirements).
 
 For #77, dimension entries in `snapshot().analysis.characteristics` also expose optional
-stored `origin` and `source`, including nominal-only general dimensions. `writePmi` writes
+stored `origin` and `source`, including nominal-only general dimensions. `edit` writes
 the same per-dimension UDAs as native. See [dimension origin and source](pmi-origin.md).
 
 ## PMI scenes
@@ -417,10 +555,13 @@ the same per-dimension UDAs as native. See [dimension origin and source](pmi-ori
 `JSON.parse(engine.pmiScene(JSON.stringify(answers)))` returns the PMI for the current
 answers on the already-open part. `openPart` uses the same API, in the part's own frame.
 The session caches the source STEP and semantic PMI; answering does not reload geometry.
-Pass the editor's full `{answers, auto?, gdt?}` review state instead of just answers when
-available: `auto` identifies the questions whose values are unreviewed automatic defaults.
-An explicitly supplied value is `answered`, even when it equals a question's default.
-Unanswered suggestions produce no PMI, just as in `review` and `writePmi`.
+The editor's full `{answers, auto?, gdt?}` review state may be passed instead of just answers.
+An item's `status` is the feature table's state of the requirement it belongs to (ADR P11):
+`stated` when the file has it, `gap` when it is planned for an open gap, `decided_none` when it
+was decided none. Who wrote an item, and whether a value was answered or accepted
+automatically, is not shown, and item ids do not depend on either: a requirement keeps its id
+from the preview to the written file. Unanswered suggestions produce no PMI, just as in
+`review` and `edit`.
 
 Both calls return a JSON string. The generated declarations export `PmiScene`,
 `PmiSceneItem`, `PmiSceneItems`, `PmiSceneGraphic`, `PmiSceneTextPlacement`,
@@ -435,11 +576,12 @@ scene structure and presentation metadata are typed. The result is:
   presentation: /* haecceity.presentation/1 document */,
   specify: {
     [itemId: string]: {
-      status: 'answered' | 'default' | 'general' | 'existing';
+      status: 'stated' | 'gap' | 'decided_none';
       question?: string; // extra.N for a face-picked extra
       number?: number;   // characteristic number, as the STEP writer allocates it
       notation?: string; // this requirement's own semantic note wording
-      origin?: 'requirement' | 'general_tolerance' | 'imported';
+      general?: true;    // a dimension the general tolerance governs
+      basic?: true;      // a basic dimension
       source?: {schema: number; faces: string; support: number[]; parameter: string};
     }
   }
@@ -464,6 +606,20 @@ control frames and reserves label ink during saved-view packing.
 Feature-on scene and written STEP presentation output therefore changes. Datum-feature
 graphics also appear under their datum ids.
 These fields survive a live review that adds PMI beside a file's existing callouts.
+An answer to a row the file states that is not the file's value is drawn as Save writes the
+change (applied in memory): its new requirement has status `gap` (unsaved) and the number
+Save keeps for it, and the file's item it replaces is not drawn.
+For a part with no PMI presentation of its own (millimetres or inches), the requirements drawn
+for the answers Save writes (all but `suggested`) are Save's own plan of them (#348): their
+notation and numbers are the ones Save writes, laid out as Save lays them out, so each is drawn
+where the saved file draws it. Everything else shown (suggestions, answers Save holds back and
+their general dimensions, a notes block of the suggested part settings) is drawn beside them, with
+no number, laid out around them without moving them. The scene's `placement_warnings` (an array,
+on such a part) names each item no spot clear of them was found for: it is drawn at the best spot
+available, possibly over another. A file with its own PMI presentation (foreign callouts or source
+placements) has no `placement_warnings` and is drawn as before; it can differ from the file Save
+writes, because the writer places new callouts around the file's existing ones, which that layout
+does not see.
 Pattern sizes, locations and tolerances include `6×` in the name and first cell;
 datum labels carry only their letter. `presentation.unlinked` retains graphics with no semantic
 item. Render text as DOM text. Face anchors are `{face: meshIndex}`, including named STEP
@@ -507,16 +663,16 @@ NIST CTC-01's graphics. For `/diff`, request `report.pmi.scenes` from `diff` ins
 changes link to those exact scenes by `id`, optional `old_id` and characteristic
 `number`, with per-side face anchors for focus.
 
-Native Rust exposes `specify_core::pmi_scene::{Scene, pmi_scene}`. Construct `Scene::new`
+Native Rust exposes `specify_pmi::pmi_scene::{Scene, pmi_scene}`. Construct `Scene::new`
 once with a `LoadedPart`, then call `scene` with cached analysis and answers, or
 `scene_with_state` with `tolerancing::State`. Omit answers for the file's stored PMI.
-Python exposes `specify_core.pmi_scene` and `specify_core.api.pmi_scene`: paths and
+Python exposes `specify_pmi.pmi_scene` and `specify_pmi.api.pmi_scene`: paths and
 `LoadedPart` handles accept answers or review state; raw `bytes` are view-only. Its
-packaged schemas are `specify_core/schema/haecceity.pmi-1.json` and
-`specify_core/schema/haecceity.presentation-1.json`.
+packaged schemas are `specify_pmi/schema/haecceity.pmi-1.json` and
+`specify_pmi/schema/haecceity.presentation-1.json`.
 
 Scene export uses haecceity's serialise-only `json` feature in native, WASM and Python.
-`json-import` is not enabled. The Python package ships the v0.4.4 schemas as data; its
+`json-import` is not enabled. The Python package ships the v0.4.8 schemas as data; its
 smoke tests validate exports with Python's `jsonschema`, keeping schemas and import
 validation code out of the WASM binary.
 
@@ -527,30 +683,57 @@ Haecceity v0.4.4 adds optional `polyline_roles`, parallel to
 with x along `x_axis` and y along `normal × x_axis`. Hosts can fit and centre their
 own font in that box. File graphics omit roles/boxes unless known. These additive
 fields keep schema `/1`; strict `deny_unknown_fields` consumers must update their
-types. Specify passes both through unchanged. Native, WASM and Python builds pin the released v0.4.4 tag; no local path
-patch is needed.
+types. Specify passes both through unchanged. Native, WASM and Python builds pin the same release tag
+`v0.5.5`; no local path patch is needed.
 
 In the role array, `text` includes explicit ISO glyph strokes already represented
 in cell strings (⌖, ⌀, Ⓜ). Remove those when replacing whole cells with host-font
 text. Standalone finish marks and leader scope rings remain `symbol` geometry.
 
-Assembly `diff` answers use `{partName: answerMap}`. `acceptDefaults` returns the answer map as JSON; in JavaScript use
-`JSON.stringify({[partName]: JSON.parse(engine.acceptDefaults("{}"))})` (and add the other
-parts' maps). No `answers` or `parts` envelope is accepted. Validation follows assembly
-routing; an invalid nested answer reports both part name and question id. Single-part
-answer validation and JSON size limits remain in force. See [diff](diff.md#assemblies).
+Assembly `diff` compares the requirements in each file’s PMI. Use `carry` to transfer
+requirements and decisions. See [assembly comparisons](diff.md#assemblies).
 
-## Resuming answers beside foreign PMI
+## Reopening PMI and stored decisions
 
-Writes store supplied answers even when the part already contains foreign PMI. Reopening
-returns them in `resume.answers`, while unmarked foreign PMI stays in `existing` and keeps
-its questions answered. Writing edited answers replaces Specify's provenance-marked items
-and preserves foreign entity bytes. Specify's characteristic numbers survive these edits.
-Mixed parts use Add after selective removal of Specify's items; older Add-mode files with
-no stored answers continue to open as existing PMI. See [writing modes](design.md).
+The reopened feature table reads requirements directly from the file, regardless of their
+origin. Stored answers record decisions that leave no PMI. A save applies the edit list to
+the selected part, preserving the entity bytes and numbers of the other requirements.
 
-Mixed-file rewrites require a writer implementing `pmi_scope`. Older writers, including
-0.1.7 and the archived Python engine, can read the saved answers without honoring that
-scope; their replacement rules do not guarantee preservation of foreign PMI. Use the
-scoped writer for these rewrites. Existing 0.1.7 Add-mode files without saved answers keep
-their existing-PMI opening behavior in this engine.
+With v0.4.8, native/CLI, Python and WASM write reports expose these optional keys,
+omitted when empty:
+
+- `geometry_carrier_exemptions`: `{part, condition, aspect, feature}` records, with
+  STEP entity ids and conditions `shared-carrier-controlled-pair`,
+  `shared-carrier-datum-target-support`, `kept-carrier-datum-member`,
+  `kept-carrier-independent-feature`, `kept-carrier-datum-feature` or
+  `kept-carrier-datum-composite`.
+- `preserved_normalizations`: `{id, normalization}` records for original entities
+  Add retained instead of normalizing. Values are `legacy-text-rechunking`,
+  `kept-usage-factoring`, `functional-sar-isolation`, `functional-sar-unwrapping`
+  and `legacy-endpoint-retirement`.
+- `presentation_warnings`: strings naming callout placement or glyph diagnostics.
+- `retained_shared`: ids of auxiliary support Replace kept because PMI it cannot
+  read still uses it (v0.4.7); datum links are rebound only to equal replacements.
+- `saved_view_findings`: `{kind, part?, ids, entity, detail}` kernel findings about
+  the default AP242 Notes saved view (v0.4.8), for example why it was not written
+  (edition-1 Add, notes on several planes or with several text orientations).
+
+`PmiSceneGraphic.leader` is an optional model-space leader tip in millimetres.
+The packaged v0.4.8 presentation schema includes it; neither packaged schema changed from v0.4.6.
+Specify passes the field through but does not yet accept a source-presentation companion.
+Add preserves original entities in the kernel. It can add a separate datum feature
+on a kept carrier; an upgrade requiring original-entity repairs instead fails with
+ids and repair details. Specify never automatically retries a refused Add with Replace.
+
+## Reopening a file
+
+The file is the only copy (ADR P11; [answers](answers.md#reopening-a-file-the-file-is-the-only-copy)):
+its PMI is the state, whoever wrote it. `snapshot().analysis` has `existing` (the file's whole
+PMI, Specify's own included, each item with its full `text`, `text_only` and planner-named
+fields) and `table`, the feature table: each feature-and-kind `stated`, `gap` (with Specify's
+suggestion) or `decided_none`. A stated row is not asked; `review` asks the gaps.
+`resume.answers` holds only the stored answers that leave no PMI behind: decided none, choices
+that are not requirements, and hole locations left general (listed in `_specify.no_pmi`; a
+general size on datum faces that a file saved before #339 listed there reopens open). A stored answer the file no longer bears out is listed once in
+`resume.dropped_answers`. There are no conflicts, no `_specify.keep`, and no `resume.present`
+or `resume.foreign` (0.2.x); changing what the file states is an explicit edit.

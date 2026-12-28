@@ -13,7 +13,7 @@ Pairs of revisions of one small part (`<case>.old.step.gz`, `<case>.new.step.gz`
 | `plate_thickened` | the plate 10 → 12 thick; its pattern holes are symmetric repeats |
 | `whole_part_moved` | the whole part turned and moved, nothing else |
 
-The `complex_*` pairs are made by `complex.py` (build123d; specify-core-rust #56): a 100 × 80 × 10
+The `complex_*` pairs are made by `complex.py` (build123d; specify-pmi #56): a 100 × 80 × 10
 plate with 4 × Ø6 holes on a Ø60 circle, a pocket, two chamfers and a boss underneath (each
 `.old`), changed in ways that read badly before, each `.new`:
 
@@ -110,3 +110,62 @@ the one-block sweep; bare geometry uses accepted defaults to supply notes.
 revision reproducer (`spindle_pmi_before/after.step.gz`), copied byte for byte.
 They cover answered diff scenes retaining stale file semantic ids and a thread
 manufacturing note incorrectly paired with a newly numbered location dimension.
+
+`plate_split` is the v0.1.8 git-workflow regression: a 100 × 60 × 10 box with
+Ø8 through holes at x = ±30. The new revision cuts a 6 × 60 × 4 box centred
+at (0, 0, -5), splitting old bottom face 4 into new faces 4 and 8. These are
+the supplied workflow plates, gzipped with mtime 0; `plate_split.py` reproduces
+the build123d construction. They check that an orphaned datum cannot become an
+accepted default and that saved evidence detects stale face numbering.
+
+`block_face_pushed` (specify-pmi #180, made with build123d 0.13 / OpenCascade 8.0, Apache-2.0
+with this repository) is a 60 × 40 block standing on z = 0, 20 high, its top face then pushed 5 mm
+(25 high). Sharp corners and no hole, fillet or other feature, so no feature explains the change:
+
+```python
+from build123d import Box, Pos, export_step
+def part(height):
+    return Pos(0, 0, height / 2) * Box(60, 40, height)
+export_step(part(20), "block_face_pushed.old.step"); export_step(part(25), "block_face_pushed.new.step")
+```
+
+`plate_side_pushed` (#180, same tools and licence) is a 60 × 60 × 10 plate on the origin with four
+Ø6 through holes at (15, 15), (15, 45), (45, 15) and (45, 45), whose +X side face is then pushed
+5 mm (65 wide). The holes anchor the match, so an alignment is found (the aligned branch of the
+report's `other_faces`):
+
+```python
+from build123d import Align, Box, Cylinder, Pos, export_step
+MIN = (Align.MIN, Align.MIN, Align.MIN)
+def plate(width):
+    p = Box(width, 60, 10, align=MIN)
+    for x, y in [(15, 15), (15, 45), (45, 15), (45, 45)]:
+        p = p - Pos(x, y, 0) * Cylinder(3, 10, align=(Align.CENTER, Align.CENTER, Align.MIN))
+    return p
+export_step(plate(60), "plate_side_pushed.old.step"); export_step(plate(65), "plate_side_pushed.new.step")
+```
+
+`boss_shortened` (#181, same tools and licence) is made by `top_filleted_boss.py` (build123d
+0.11.0, run with an output directory): a 120 × 120 × 10 base with a Ø65 boss whose top edge has
+an R3 fillet, shortened from 13 to 8 mm high with the same fillet. Up to quiddity 0.5.2 the
+shorter boss dropped its fillet and cap from its height (13 → 5); 0.5.3 measures both (13 → 8).
+
+`symmetric_tie` and `pair_after_removal` (with their `.answers.json`) are the maintainer's
+synthetic step-flow scenarios `symmetric` and `remove` (build123d plates, gzipped with no name
+or mtime). `symmetric_tie`: a 100 × 60 × 10 plate with Ø6 holes at (30, 30), datum B and H7,
+and (70, 30), which moves to (75, 30); the old plate fits the new one turned 180° about Z as
+well as it lies. `pair_after_removal`: the Ø8 hole at (80, 15) is removed, so the Ø5 pair's
+faces 8, 9 become 7, 8.
+
+`enclosure_pmi` is text-to-cad's electronics enclosure base (MIT; source, commit and licence in
+`LICENSE-enclosure`), each revision written with
+Specify PMI (the old file carries its answers and number history): rev2 opens the four
+mounting holes from Ø3 to Ø3.4 and adds a Ø8 cable entry in the +X wall. The new file was
+written without the old file's number history, so its flatness and finish are numbered #25 and
+#26 where the old file had #22 and #23.
+
+`hole_nudged`, `pocket_moved` and `slot_slid` are made by `small_moves.py` (build123d 0.11.0):
+a plate with two unequal anchor holes and one feature moved, a Ø5 hole by 0.1 mm, a pocket by
+3 mm and a through slot by 4 mm, all in X. The pocket and slot pairs leave too few anchors for an
+alignment, so their moves are found in the parts' own frames. `pocket_pin` (the same script) cuts a
+Ø0.5 hole through the pocket's floor: the pocket's faces stay, so it has not moved.

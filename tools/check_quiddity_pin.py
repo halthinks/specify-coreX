@@ -14,13 +14,19 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SIBLING = "pzfreo/draftwright-rust"
-KERNEL = "pzfreo/quiddity-rust"
-REQUIRED_TAG = "v0.4.4"
+SIBLING = "pzfreo/draftwright"
+KERNEL = "pzfreo/quiddity"
+# Its name before the 2026-11-03 rename; GitHub redirects it, and released siblings still use it.
+FORMER_KERNEL = "pzfreo/quiddity-rust"
+# Which kernel release Specify ships on is the release manager's decision, made at release time:
+# pull-request and push CI accept any pin (a candidate's rev, a tag). Only a release requires that
+# both kernel crates are pinned to one quiddity release tag (--require-release-tag, run by
+# release-check.yml), so a release is never cut from a rev pin by accident.
+RELEASE_TAG = re.compile(r"v\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?")
 
 
 def api(path):
-    headers = {"Accept": "application/vnd.github+json", "User-Agent": "specify-core-quiddity-pin-check"}
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "specify-pmi-quiddity-pin-check"}
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -43,16 +49,16 @@ def latest_release(repo):
     return max(releases, key=lambda release: release["published_at"])["tag_name"]
 
 
-def pins(manifest):
+def pins(manifest, sources=(KERNEL,)):
     result = {}
     workspace = manifest.get("workspace", {}).get("dependencies", {})
     for name in ("haecceity", "quiddity"):
         dependency = manifest["dependencies"][name]
         if not isinstance(dependency, dict):
-            raise ValueError(f"{name} must be pinned to a quiddity-rust tag or rev")
+            raise ValueError(f"{name} must be pinned to a pzfreo/quiddity tag or rev")
         if dependency.get("workspace"):
             dependency = workspace[name]
-        if dependency.get("git", "").removesuffix(".git").rstrip("/") != f"https://github.com/{KERNEL}":
+        if dependency.get("git", "").removesuffix(".git").rstrip("/") not in {f"https://github.com/{s}" for s in sources}:
             raise ValueError(f"{name} is not sourced from {KERNEL}")
         fields = [key for key in ("tag", "rev") if key in dependency]
         if len(fields) != 1:
@@ -61,14 +67,23 @@ def pins(manifest):
     return result
 
 
-def check_wasm_pin(local, manifest=ROOT / "crates/specify-core-wasm/Cargo.toml"):
-    """The WASM kernel must follow the root pin (v0.4.4 for this release)."""
+def check_wasm_pin(local, manifest=ROOT / "crates/specify-pmi-wasm/Cargo.toml"):
+    """The WASM kernel must follow the root source and exact tag or revision pin."""
     dependency = tomllib.loads(manifest.read_text())["dependencies"]["haecceity"]
     kind, value = local["haecceity"]
     if (dependency.get("git", "").removesuffix(".git").rstrip("/") != f"https://github.com/{KERNEL}"
             or dependency.get(kind) != value
             or any(key in dependency for key in ("tag", "rev") if key != kind)):
         raise ValueError("WASM haecceity must use the same source and pin as the root crate")
+
+
+def check_release_pin(local):
+    """A release ships on one quiddity release tag: both kernel crates pinned to the same tag."""
+    if len(set(local.values())) != 1:
+        raise ValueError(f"the kernel crates are pinned differently: {describe(local)}")
+    kind, value = next(iter(local.values()))
+    if kind != "tag" or not RELEASE_TAG.fullmatch(value):
+        raise ValueError(f"a release needs the kernel pinned to a quiddity release tag, not {kind} {value}")
 
 
 def resolve(pin):
@@ -111,24 +126,35 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, default=ROOT / "Cargo.toml")
     parser.add_argument("--release", help="on mismatch append a Kernel note to this Specify release with gh release edit")
-    parser.add_argument("--repository", default=os.environ.get("GH_REPO", "pzfreo/specify-core"))
+    parser.add_argument("--repository", default=os.environ.get("GH_REPO", "pzfreo/specify-pmi"))
+    parser.add_argument("--require-release-tag", action="store_true",
+                        help="fail unless both kernel crates (and the WASM crate) use one quiddity release tag; offline")
     args = parser.parse_args()
+    if args.require_release_tag:
+        try:
+            local = pins(tomllib.loads(args.manifest.read_text()))
+            check_release_pin(local)
+            if args.manifest.resolve() == (ROOT / "Cargo.toml").resolve():
+                check_wasm_pin(local)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"::error::Kernel pin: {error}")
+            return 1
+        print(f"Kernel pinned to a release tag: {describe(local)}")
+        return 0
     try:
         local = pins(tomllib.loads(args.manifest.read_text()))
-        if any(pin != ("tag", REQUIRED_TAG) for pin in local.values()):
-            warning(f"Expected both kernel crates pinned to {REQUIRED_TAG}: {describe(local)}")
         if args.manifest.resolve() == (ROOT / "Cargo.toml").resolve():
             check_wasm_pin(local)
         tag = latest_release(SIBLING)
         contents = api(f"{SIBLING}/contents/Cargo.toml?ref={urllib.parse.quote(tag, safe='')}")
-        sibling = pins(tomllib.loads(base64.b64decode(contents["content"]).decode()))
-        print(f"specify-core-rust: {describe(local)}")
+        sibling = pins(tomllib.loads(base64.b64decode(contents["content"]).decode()), (KERNEL, FORMER_KERNEL))
+        print(f"specify-pmi: {describe(local)}")
         print(f"{SIBLING}@{tag}: {describe(sibling)}")
         matches, resolved = compare(local, sibling)
         if matches:
             print(f"Quiddity pins match: {next(iter(resolved.values()))} (haecceity and quiddity in both packages).")
         else:
-            note = f"Kernel note: specify-core-rust uses {describe(local)}; {SIBLING}@{tag} uses {describe(sibling)}. Different kernels may number STEP faces differently."
+            note = f"Kernel note: specify-pmi uses {describe(local)}; {SIBLING}@{tag} uses {describe(sibling)}. Different kernels may number STEP faces differently."
             warning(note)
             if args.release:
                 append_note(args.release, args.repository, note)

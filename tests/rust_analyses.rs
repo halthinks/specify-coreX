@@ -8,21 +8,21 @@
 //!
 //! Feature ids differ between engines by design (defining against constituent faces, upstream
 //! need U2), so these analyses are not compared with Python's entry by entry; that the chain
-//! runs on them is what is checked. The pin's tapped hole is such a hole (its faces lack the
-//! floor), and the plate's general dimensions run over the plane levels the Rust analysis
-//! gives.
+//! runs on them is what is checked. The pin's hole now owns its planar floor (#216),
+//! while thread requirements and written thread supports remain exactly its bore cylinders.
+//! The plate's general dimensions run over the plane levels the Rust analysis gives.
 
 mod common;
 
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
-use specify_core::existing::{part_settings, read_existing};
-use specify_core::features::{describe_faces, recognise};
-use specify_core::mates::{contacts, mates};
-use specify_core::part::{LoadedPart, load_all};
-use specify_core::rules::{Error, Intent, apply_with_defaults, questions};
-use specify_core::writer::write_parts;
+use specify_pmi::existing::{part_settings, read_existing};
+use specify_pmi::features::{describe_faces, recognise};
+use specify_pmi::mates::{contacts, mates};
+use specify_pmi::part::{LoadedPart, load_all};
+use specify_pmi::rules::{Error, Intent, apply_with_defaults, questions};
+use specify_pmi::writer::write_parts;
 
 /// specify-core's analysis of `loaded` (Python's `api.analyse`), from the Rust engine.
 fn analyse(loaded: &LoadedPart, all: &[LoadedPart]) -> Value {
@@ -55,6 +55,13 @@ fn analyse(loaded: &LoadedPart, all: &[LoadedPart]) -> Value {
         serde_json::to_value(read_existing(loaded).unwrap()).unwrap(),
     );
     analysis.insert("part".into(), Value::Object(part_settings(loaded).unwrap()));
+    // The plan is read from the part like the rest (an analysis without one is refused).
+    let live = specify_pmi::api::analyse(loaded).unwrap();
+    for key in ["dimensioning", "dimensioning_stated"] {
+        if let Some(v) = live.get(key) {
+            analysis.insert(key.into(), v.clone());
+        }
+    }
     Value::Object(analysis)
 }
 
@@ -70,7 +77,7 @@ fn synthetic_parts() -> Vec<PathBuf> {
 
 fn temp() -> PathBuf {
     let dir = std::env::temp_dir()
-        .join("specify-core-rust-analyses")
+        .join("specify-pmi-analyses")
         .join(std::process::id().to_string());
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -111,7 +118,7 @@ fn write_file(path: &Path, dir: &Path) -> Vec<String> {
             assert!(!report.written.is_empty(), "{name}: nothing written");
             // Every file written passes the EXPRESS check (test_conformance.py, as kept).
             let doc = haecceity::p21::Document::parse(std::fs::read(&out).unwrap()).unwrap();
-            let violations = haecceity::express::validate_document(doc.graph());
+            let violations = haecceity::express::validate_document(&doc);
             let rules = haecceity::express_rules::check_all(&doc);
             if !violations.is_empty() || !rules.is_empty() {
                 problems.push(format!("{name}: {violations:?} {rules:?}"));
@@ -138,10 +145,11 @@ fn the_rules_and_the_writer_run_on_rust_analyses() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-/// The pin's tapped hole as the Rust engine recognises it: its defining faces only, the bore
-/// without the floor (U2), and still a tapped hole with its thread written.
+/// #216 gives the pin hole its planar floor, but a thread belongs exactly to the
+/// bore cylinder faces, both in the requirement and the written AP242 thread.
 #[test]
-fn a_hole_without_its_floor_is_tapped_and_written() {
+fn a_hole_with_its_floor_keeps_the_thread_on_bore_faces_only() {
+    use haecceity::{p21::Document, pmi, step::read_part_definitions};
     let dir = temp().join("pin");
     std::fs::create_dir_all(&dir).unwrap();
     let path = common::fixtures().join("parts").join("pin.step");
@@ -153,25 +161,44 @@ fn a_hole_without_its_floor_is_tapped_and_written() {
         .iter()
         .find(|f| f["family"] == "holes")
         .unwrap();
-    let faces = hole["faces"].as_array().unwrap();
-    assert!(
-        faces
-            .iter()
-            .all(|f| analysis["faces"][f.as_u64().unwrap() as usize]["kind"] == "cylinder")
-    );
+    assert_eq!(hole["id"], "holes:3.5");
+    assert_eq!(hole["faces"], json!([3, 5]));
+    let bore: Vec<_> = hole["faces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| analysis["faces"][f.as_u64().unwrap() as usize]["kind"] == "cylinder")
+        .cloned()
+        .collect();
+    assert_eq!(bore, [json!(3)]);
+    assert_eq!(analysis["faces"][5]["kind"], "plane");
     let i = intent(&analysis).unwrap();
-    assert!(
-        i.requirements
-            .iter()
-            .any(|r| r["kind"] == "thread" && r["side"] == "internal")
-    );
-    let report = write_parts(&[(&parts[0], &i, None)], &dir.join("pin.step")).unwrap();
+    let threads: Vec<_> = i
+        .requirements
+        .iter()
+        .filter(|r| r["kind"] == "thread" && r["side"] == "internal")
+        .collect();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0]["faces"], json!(bore));
+    assert!(!threads[0]["faces"].as_array().unwrap().contains(&json!(5)));
+    let output = dir.join("pin.step");
+    let report = write_parts(&[(&parts[0], &i, None)], &output).unwrap();
     assert!(
         report
             .written
             .iter()
             .any(|w| w.starts_with("internal thread M5x0.8-6H on holes:"))
     );
+    let bytes = std::fs::read(output).unwrap();
+    let definitions = read_part_definitions(&bytes).unwrap();
+    let model = pmi::read(&Document::parse(bytes).unwrap(), &definitions).unwrap();
+    let written = &model.parts[0];
+    assert_eq!(written.threads.len(), 1);
+    let pmi::Feature::Items(anchors) = &written.features[written.threads[0].feature.0] else {
+        panic!("one bore support")
+    };
+    assert_eq!(anchors, &[pmi::Anchor::Face(pmi::FaceIndex(3))]);
+    assert!(!anchors.contains(&pmi::Anchor::Face(pmi::FaceIndex(5))));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -196,7 +223,7 @@ fn general_dimensions_run_over_the_plates_plane_levels() {
         .map(|g| g["distance"].as_f64().unwrap())
         .collect();
     distances.sort_by(f64::total_cmp);
-    assert_eq!(distances, [10.0, 60.0, 100.0], "{:?}", i.general);
+    common::assert_near_msg(&distances, [10.0, 60.0, 100.0], format!("{:?}", i.general));
     for g in lengths {
         let faces = g["faces"].as_array().unwrap();
         let reference = g["reference"].as_array().unwrap();
@@ -210,61 +237,54 @@ fn general_dimensions_run_over_the_plates_plane_levels() {
     }
 }
 
-/// Both modelled-thread corpus inputs retain recognition and complete the writer path.
-/// Exact tap-drill defaults also ask for full-thread depth on ambiguous small bores.
+/// Both modelled-thread corpus inputs retain recognition, and their interview and intent.
+/// Exact tap-drill defaults also ask for full-thread depth on ambiguous small bores. Writing
+/// and resuming them is the corpus pass's (`tests/corpus_pass.rs`).
 #[test]
 fn modelled_thread_parts_still_analyse_interview_and_write() {
     let Some(corpus) = common::corpus_dir() else {
         eprintln!("skipped: no corpus (set QUIDDITY_CORPUS or SPECIFY_CORPUS)");
         return;
     };
-    let dir = std::env::temp_dir()
-        .join("specify-core-modelled-threads")
-        .join(std::process::id().to_string());
-    std::fs::create_dir_all(&dir).unwrap();
     // #75 replaces cgb243's member offsets with shared pattern origins/pitches
     // and Basic bolt circles, and consolidates General rows. Recognition
     // remains unchanged. Exact tap defaults add three depth questions,
     // replace the general bore-size rows, and resolve their conflicting proposal.
-    // Exact unsupported proposals stay visible.
-    for (
-        file,
-        count,
-        freeforms,
-        question_count,
-        requirements,
-        general,
-        datums,
-        written,
-        not_written,
-    ) in [
+    // Exact unsupported proposals stay visible. Each ordinary question count includes
+    // part.process (docs/process.md) and the two optional drawing choices, part.units and
+    // part.standard. The additional measurements are counted separately
+    // because general dimensions are rows (Paul, 2026-11-21).
+    for (file, count, freeforms, question_count, requirements, general, datums) in [
         (
             "cadgenbench_inputs/cgb243.step.gz",
             4,
             66,
-            42,
-            56,
-            44,
+            // stage23 recognises holes 57.333 and 58.332 as one set: one function and one
+            // position question for both. The two drawing choices add two questions.
+            43,
+            // 0.7.0-rc.3 plans no depth for hole 128.220's unknown bottom (was a refused row);
+            // stage23's set of 57.58.332.333 states its thread and position once (55 → 53).
+            53,
+            // 0.5.5 removes the two supporting-cap locations. stage23: 203.212, 221.230.235
+            // and 334 are conveyed by the hole contracts that join their stations (D8); the
+            // three lengths between chamfer faces go (chamfers are their own rows); the
+            // overall length 245–215 is planned (42 → 37).
+            37,
             3,
-            62,
-            &[
-                "shared planner dim:hole:128.220/bore.depth: bottom is unknown; bore extent is not an established blind drilling depth",
-            ][..],
         ),
         (
             "cadgenbench/threaded_connector_109.step",
             1,
             4,
-            18,
+            // No datum.B.control: nothing cites the shoulder, so it is not proposed as B.
+            20,
             0,
-            17,
-            2,
-            6,
-            &[][..],
+            16, // 0.5.5 makes the connector's cap supporting evidence.
+            1,  // A alone: the uncited shoulder is not B; its 16 general rows are unchanged.
         ),
     ] {
         let path = corpus.join(file);
-        let analysis = specify_core::api::analyse_file(&path, None).unwrap();
+        let analysis = specify_pmi::api::analyse_file(&path, None).unwrap();
         let features = analysis["features"].as_array().unwrap();
         assert_eq!(
             features
@@ -287,7 +307,8 @@ fn modelled_thread_parts_still_analyse_interview_and_write() {
             "corpus/{}",
             file.trim_end_matches(".gz").trim_end_matches(".step")
         );
-        let captured = common::case(&case_name).artifact("analysis").unwrap();
+        // The frozen capture, not its live re-analysis (which would compare live with live).
+        let captured = common::case(&case_name).captured("analysis").unwrap();
         let claimed: std::collections::BTreeSet<_> = features
             .iter()
             .filter(|f| f["family"] == "modelled_threads")
@@ -320,42 +341,28 @@ fn modelled_thread_parts_still_analyse_interview_and_write() {
         }
         let roundtrip: Value = serde_json::from_str(&analysis.to_string()).unwrap();
         let qs = questions(&roundtrip, &Map::new()).unwrap();
-        assert_eq!(qs.len(), question_count, "{file}: interview changed");
+        let standalone = qs
+            .iter()
+            .filter(|q| q.id.starts_with("length:planes:") || q.id.starts_with("location:holes:"))
+            .count();
+        // 0.5.5 omits the two supporting-cap lengths in CGB243 and the one
+        // in the threaded connector. stage23 (CGB243, 34 → 29): the three D8-conveyed
+        // lengths and the three between chamfer faces go, the overall 245–215 comes.
+        assert_eq!(standalone, if count == 4 { 29 } else { 8 }, "{file}");
+        // Fillet rows wait for quiddity 0.5.6 radius groups (Paul, 2026-11-22).
+        assert_eq!(
+            qs.len() - standalone,
+            question_count,
+            "{file}: ordinary questions"
+        );
         let applied = intent(&roundtrip).unwrap();
         assert_eq!(applied.requirements.len(), requirements, "{file}");
         assert_eq!(applied.general.len(), general, "{file}");
         assert_eq!(applied.datums.len(), datums, "{file}");
-        let loaded = specify_core::part::load(&path, None).unwrap();
-        let answers = json!({"part.material": "steel"});
-        let output = dir.join(format!(
-            "{}.step",
-            path.file_stem().unwrap().to_string_lossy()
-        ));
-        let report = write_parts(&[(&loaded, &applied, answers.as_object())], &output).unwrap();
-        // Besides the one line counting the dimensions under the general tolerance (#63).
-        let lines = report
-            .written
-            .iter()
-            .filter(|l| !l.ends_with("under the general tolerance"))
-            .count();
-        assert_eq!(lines, written, "{file}");
-        assert_eq!(
-            report.not_written, not_written,
-            "{file}: exact unresolved proposals"
-        );
-        let resumed = specify_core::part::load(&output, None).unwrap();
-        assert_eq!(
-            specify_core::resume::answers_for(&resumed).unwrap(),
-            answers.as_object().cloned(),
-            "{file}"
-        );
         println!(
-            "{file}: {count} measured threads, {freeforms} freeforms, {} questions, {} requirements, {} written, {} not written; answers resume",
+            "{file}: {count} measured threads, {freeforms} freeforms, {} questions, {} requirements",
             qs.len(),
             applied.requirements.len(),
-            report.written.len(),
-            report.not_written.len()
         );
     }
-    std::fs::remove_dir_all(&dir).unwrap();
 }

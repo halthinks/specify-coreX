@@ -1,7 +1,7 @@
 //! For #87: only names authored into STEP are persistent face identities.
 use haecceity::p21::{Attribute, Document, Edit, RawEntity};
 use serde_json::{Map, Value, json};
-use specify_core::{api, features, part, resume, revision, writer};
+use specify_pmi::{api, features, part, resume, writer};
 use std::path::Path;
 
 fn load(name: &str) -> part::LoadedPart {
@@ -21,6 +21,16 @@ fn pair() -> (part::LoadedPart, part::LoadedPart) {
 }
 fn object(value: Value) -> Map<String, Value> {
     value.as_object().unwrap().clone()
+}
+// An answers file saved with *p*'s face evidence.
+fn with_evidence(p: &part::LoadedPart, mut expected: Map<String, Value>) -> Map<String, Value> {
+    expected.insert(
+        "_specify".into(),
+        json!({
+            "evidence": resume::evidence(p).unwrap(), "unresolved": {},
+        }),
+    );
+    expected
 }
 fn face(p: &part::LoadedPart, feature: &str, number: usize) -> usize {
     let name = format!("f:named_plate.{feature}.{number};M:named_plate.body");
@@ -65,10 +75,8 @@ fn renamed(p: &part::LoadedPart, replacements: &[(usize, &str)]) -> part::Loaded
 fn embedded(p: &part::LoadedPart, payload: &Value) -> part::LoadedPart {
     // Use the actual attribute-set writer to carry old evidence into the new revision.
     let doc = Document::parse(p.bytes.to_vec()).unwrap();
-    let model = haecceity::pmi::PartPmi {
-        attributes: vec![resume::attribute_set(payload)],
-        ..Default::default()
-    };
+    let mut model = haecceity::pmi::PartPmi::default();
+    model.attributes = vec![resume::attribute_set(payload)];
     let (edit, _) = haecceity::pmi::write(
         &doc,
         std::slice::from_ref(&p.definition),
@@ -117,7 +125,9 @@ fn haecceity_names_are_indexed_optional_and_flow_into_analysis() {
             .iter()
             .all(|f| f.get("name").is_none())
     );
-    assert_eq!(resume::evidence(&p).unwrap()["schema"], 2);
+    assert_eq!(resume::evidence(&p).unwrap()["schema"], 3);
+    assert!(resume::evidence(&p).unwrap().get("face_names").is_none());
+    assert!(resume::evidence(&p).unwrap()["geometry"].is_object());
 }
 
 #[test]
@@ -135,9 +145,6 @@ fn rebuilt_names_carry_fit_datum_multi_face_tolerance_and_extra() {
     assert!(out.unresolved.is_empty(), "{out:?}");
     assert_eq!(out.answers, answers(&new));
     assert!(!out.migrated.is_empty());
-    let report = revision::diff(&old, &new, &before).unwrap();
-    assert!(report.unresolved.is_empty(), "{:?}", report.unresolved);
-    assert_eq!(report.answers, answers(&new));
 }
 
 #[test]
@@ -165,9 +172,6 @@ fn missing_and_duplicate_names_refuse_even_when_geometry_is_identical() {
             !out.answers
                 .contains_key(&format!("hole.function:holes:{hole}"))
         );
-        let report = revision::diff(&old, &changed, &a).unwrap();
-        assert_eq!(report.unresolved.len(), 1);
-        assert!(report.unresolved[0].reason.contains(reason));
         let back = embedded(&changed, &resume::payload(&old, &a).unwrap());
         let resumed = api::analyse(&back).unwrap();
         assert!(
@@ -207,7 +211,6 @@ fn mixed_support_uses_names_and_geometric_correspondence_per_face() {
     let out = rematch(&new, &a, &evidence);
     assert!(out.unresolved.is_empty(), "{out:?}");
     assert_eq!(out.answers, expected);
-    assert_eq!(revision::diff(&old, &new, &a).unwrap().answers, expected);
 }
 
 #[test]
@@ -220,7 +223,8 @@ fn schema_three_stored_answers_round_trip_and_resume_on_a_rebuild() {
     assert_eq!(resume::stored(&back.bytes)[&0], object(payload));
     assert_eq!(
         api::analyse(&back).unwrap()["resume"]["answers"],
-        json!(answers(&new))
+        // ADR P11: stored are the answers that leave no PMI behind.
+        json!(specify_pmi::feature_table::storable(&answers(&new)))
     );
     // Exercise the normal writer, not just an attribute-only embed.
     let a = object(
@@ -235,7 +239,11 @@ fn schema_three_stored_answers_round_trip_and_resume_on_a_rebuild() {
     .0;
     let back = part::load_bytes("written.step", bytes).unwrap();
     assert_eq!(resume::stored(&back.bytes)[&0]["schema"], 3);
-    assert_eq!(api::analyse(&back).unwrap()["resume"]["answers"], json!(a));
+    // ADR P11: stored are the answers that leave no PMI behind.
+    assert_eq!(
+        api::analyse(&back).unwrap()["resume"]["answers"],
+        json!(specify_pmi::feature_table::storable(&a))
+    );
 }
 
 #[test]
@@ -266,16 +274,21 @@ fn future_geometry_format_leaves_only_unnamed_supports_open() {
 }
 
 #[test]
-fn unnamed_revision_keeps_pre87_payload_and_current_presentation_bytes() {
-    use sha2::{Digest, Sha256};
+fn unnamed_revision_writes_schema_three_quiddity_geometry_and_keeps_presentation_bytes() {
     let p = load("hole_moved.old.step.gz");
     let a = object(json!({"part.material":"steel"}));
-    // Captured from the pre-#87 engine on this unchanged fixture. Schema 2 is
-    // intentionally still written when there are no STEP face names.
-    let expected = r#"{"schema":2,"answers":{"part.material":"steel"},"part":0,"face_count":11,"faces":"20524ed166f82e0a134620c6a45f95e2936d1893658acdf6f1e0e8d23a2600a5"}"#;
+    // Unnamed parts now write schema 3 with Quiddity's own versioned geometric fingerprints
+    // instead of Specify's SHA-256 face hash, with no face_names.
+    let payload = resume::payload(&p, &a).unwrap();
+    assert_eq!(payload["schema"], 3);
+    assert_eq!(payload["answers"], json!(a));
+    assert_eq!(payload["part"], 0);
+    assert_eq!(payload["face_count"], 11);
+    assert!(payload.get("faces").is_none());
+    assert!(payload.get("face_names").is_none());
     assert_eq!(
-        specify_core::pyjson::dumps_compact(&resume::payload(&p, &a).unwrap()),
-        expected
+        payload["geometry"]["fingerprint_version"],
+        quiddity::correspondence::FINGERPRINT_VERSION
     );
     let written = writer::write_bytes(
         &p,
@@ -284,16 +297,57 @@ fn unnamed_revision_keeps_pre87_payload_and_current_presentation_bytes() {
     )
     .unwrap()
     .0;
-    let sha: String = Sha256::digest(&written)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    // v0.4.1 regenerates the GENERAL NOTES graphic and generated plane views.
-    // The schema-2 payload assertion above remains byte-identical to pre-#87.
+    // What the presentation byte pin protected, asserted structurally (no output hashes):
+    // the payload stored is schema 3 with Quiddity geometry and without face names, the
+    // input's entities are unchanged, and the written presentation has v0.4.1's GENERAL NOTES
+    // block, #198's Notes saved view and material, and #193's RP 4.1 FILE_DESCRIPTION
+    // reference and `note` curve-set name.
+    let stored = resume::stored(&written)
+        .remove(&0)
+        .expect("a stored payload");
+    assert_eq!(stored["schema"], 3);
+    // ADR P11: stored are the answers that leave no PMI (the material is stated).
     assert_eq!(
-        sha,
-        "780b5c9b1867f02478ba8c46b8936b2cf15b4996aabffe7e156148b2e020e03d"
+        stored["answers"],
+        json!(specify_pmi::feature_table::storable(&a))
     );
+    assert_eq!(stored["part"], 0);
+    assert_eq!(stored["face_count"], 11);
+    assert!(stored.get("faces").is_none());
+    assert!(stored.get("face_names").is_none());
+    assert_eq!(stored["geometry"], payload["geometry"]);
+    let (before, after) = (
+        Document::parse(p.bytes.to_vec()).unwrap(),
+        Document::parse(written.clone()).unwrap(),
+    );
+    for id in before.ids() {
+        assert_eq!(
+            before.span(id).map(|s| &before.bytes()[s]),
+            after.span(id).map(|s| &after.bytes()[s]),
+            "#{id}"
+        );
+    }
+    let text = String::from_utf8(written.clone()).unwrap();
+    assert!(text.contains(
+        "'CAx-IF Rec.Pracs.---Representation and Presentation of Product Manufacturing \
+         Information (PMI)---4.1---"
+    ));
+    assert!(text.contains("DRAUGHTING_MODEL('Notes'"));
+    assert!(text.contains("DEFAULT_MODEL_GEOMETRIC_VIEW('Notes'"));
+    assert!(text.contains("TESSELLATED_CURVE_SET('note'"));
+    let reopened = part::load_bytes("pre87.step", written.clone()).unwrap();
+    assert_eq!(
+        specify_pmi::existing::part_settings(&reopened).unwrap()["material"],
+        "steel"
+    );
+    let defs = haecceity::step::read_part_definitions(&written).unwrap();
+    let read = haecceity::pmi::read(&after, &defs).unwrap();
+    let drawn = haecceity::presentation::notes::notes_block(
+        &haecceity::presentation::notes::general_notes(&read.parts[0]),
+    )
+    .cells
+    .join("\n");
+    assert!(drawn.starts_with("GENERAL NOTES\n"), "{drawn}");
 }
 
 #[test]
@@ -328,10 +382,6 @@ fn shared_source_names_are_unnamed_and_new_unique_bindings_still_work() {
     let out = rematch(&new, &before, &evidence);
     assert!(out.unresolved.is_empty(), "{out:?}");
     assert_eq!(out.answers, expected);
-    assert_eq!(
-        revision::diff(&old, &new, &before).unwrap().answers,
-        expected
-    );
     // Writing answers on the shared faces succeeds and resumes by geometry.
     let bytes = writer::write_bytes(
         &old,
@@ -343,12 +393,13 @@ fn shared_source_names_are_unnamed_and_new_unique_bindings_still_work() {
     let back = part::load_bytes("shared.step", bytes).unwrap();
     assert_eq!(
         api::analyse(&back).unwrap()["resume"]["answers"],
-        json!(before)
+        // ADR P11: stored are the answers that leave no PMI behind.
+        json!(specify_pmi::feature_table::storable(&before))
     );
 }
 
 #[test]
-fn shared_or_incidentally_unique_generic_labels_keep_schema_two() {
+fn shared_or_incidentally_unique_generic_labels_write_unnamed_schema_three() {
     let (p, _) = pair();
     // Even a namespace label is unusable when it occurs several times. Numeric
     // class labels and CAD's generic names are not authored identities, even once.
@@ -367,9 +418,9 @@ fn shared_or_incidentally_unique_generic_labels_keep_schema_two() {
             .collect();
         let generic = renamed(&p, &labels);
         let evidence = resume::evidence(&generic).unwrap();
-        assert_eq!(evidence["schema"], 2);
+        assert_eq!(evidence["schema"], 3);
         assert!(evidence.get("face_names").is_none());
-        assert!(evidence.get("geometry").is_none());
+        assert!(evidence["geometry"].is_object());
         let analysis = api::analyse(&generic).unwrap();
         assert!(
             analysis["faces"]
@@ -383,4 +434,20 @@ fn shared_or_incidentally_unique_generic_labels_keep_schema_two() {
         assert_eq!(out.answers, a);
         assert!(out.unresolved.is_empty());
     }
+}
+
+#[test]
+fn sidecar_write_refuses_contradictory_names_even_with_the_same_geometric_fingerprint() {
+    let (old, _) = pair();
+    let given = answers(&old);
+    let saved = with_evidence(&old, given.clone());
+    let hole = face(&old, "body_make_cylinder1", 1);
+    let changed = renamed(&old, &[(hole, "")]);
+    assert_eq!(
+        resume::fingerprint(&old).unwrap(),
+        resume::fingerprint(&changed).unwrap()
+    );
+    let intent = api::preview(&api::analyse(&changed).unwrap(), &given).unwrap();
+    let error = writer::write_bytes(&changed, &intent, Some(&saved)).unwrap_err();
+    assert!(error.to_string().contains("stale answers"), "{error}");
 }

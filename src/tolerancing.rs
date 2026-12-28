@@ -54,10 +54,19 @@ fn is_hole_or_diameter(id: &str) -> bool {
     id.starts_with("hole.function:") || id.starts_with("diameter.fit:")
 }
 
+fn saved_unresolved(question: &Value) -> bool {
+    question.get("default").is_none_or(Value::is_null)
+        && question["reason"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("saved answer ") || r.starts_with("carried answer "))
+}
+
 /// A question's default as the editor applies it: ± locating where Specify's own is position
 /// tolerances. `question` is a presented question (`api::review`'s `questions`).
 pub fn editor_default(question: &Value) -> Value {
-    if question["id"] == LOCATING {
+    if saved_unresolved(question) {
+        Value::Null
+    } else if question["id"] == LOCATING && !question["default"].is_null() {
         Value::String(PLUS_MINUS.into())
     } else {
         question.get("default").cloned().unwrap_or(Value::Null)
@@ -74,11 +83,20 @@ pub fn default_path_answers(
         let Some(id) = question["id"].as_str() else {
             continue;
         };
-        if answers.contains_key(id) {
+        if answers.contains_key(id)
+            || crate::answer_file::blocked(answers, id)
+            || saved_unresolved(question)
+        {
             continue;
         }
         if id == LOCATING {
-            added.insert(id.into(), editor_default(question));
+            if !question["default"].is_null() {
+                added.insert(id.into(), editor_default(question));
+            }
+        } else if id.starts_with("hole.function:") && question["default"].is_null() {
+            // A hole with no default is one whose "general" Save cannot write (no dimensions
+            // planned): it stays open.
+            continue;
         } else if is_hole_or_diameter(id) {
             let default = text(question.get("default"));
             if !FACT_OPTIONS
@@ -240,6 +258,113 @@ pub fn settle(analysis: &Value, state: &State) -> api::Result<(Value, State)> {
     Ok((review, state))
 }
 
+// The general tolerance's linear deviations (ISO 2768-1 or a ± figure), as the planner's
+// General rows and the tolerance questions read them.
+
+/// ISO 2768-1 permissible deviations (±mm) for linear dimensions, by class, for nominal sizes
+/// up to each bound in [`BOUNDS`] (over 0.5 mm); None where the class sets none.
+pub const ISO_2768: [(char, [Option<f64>; 8]); 4] = [
+    (
+        'f',
+        [
+            Some(0.05),
+            Some(0.05),
+            Some(0.1),
+            Some(0.15),
+            Some(0.2),
+            Some(0.3),
+            Some(0.5),
+            None,
+        ],
+    ),
+    (
+        'm',
+        [
+            Some(0.1),
+            Some(0.1),
+            Some(0.2),
+            Some(0.3),
+            Some(0.5),
+            Some(0.8),
+            Some(1.2),
+            Some(2.0),
+        ],
+    ),
+    (
+        'c',
+        [
+            Some(0.2),
+            Some(0.3),
+            Some(0.5),
+            Some(0.8),
+            Some(1.2),
+            Some(2.0),
+            Some(3.0),
+            Some(4.0),
+        ],
+    ),
+    (
+        'v',
+        [
+            None,
+            Some(0.5),
+            Some(1.0),
+            Some(1.5),
+            Some(2.5),
+            Some(4.0),
+            Some(6.0),
+            Some(8.0),
+        ],
+    ),
+];
+
+/// The upper bound of each range of nominal sizes, mm.
+pub const BOUNDS: [f64; 8] = [3.0, 6.0, 30.0, 120.0, 400.0, 1000.0, 2000.0, 4000.0];
+
+/// A ± general tolerance figure (`±0.3 mm`, `±0.3 mm or ±0.3 %`, with a parenthesised
+/// note after it): millimetres and, if given, the percentage of the nominal, the greater of
+/// which applies. None for anything else, an ISO 2768 class among them.
+pub fn plus_minus(general: &str) -> Option<(f64, Option<f64>)> {
+    static FIGURE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"^±([0-9]+(?:\.[0-9]+)?) mm(?: or ±([0-9]+(?:\.[0-9]+)?) %)?(?: \([^()]*\))?$",
+        )
+        .expect("a valid pattern")
+    });
+    let caps = FIGURE.captures(general)?;
+    let mm: f64 = caps[1].parse().ok()?;
+    let percent = match caps.get(2) {
+        Some(p) => Some(p.as_str().parse().ok()?),
+        None => None,
+    };
+    (mm > 0.0 && percent.is_none_or(|p: f64| p > 0.0)).then_some((mm, percent))
+}
+
+/// The ± `general` (e.g. `ISO 2768-m`, or a ± figure) allows `nominal`; None where the class
+/// sets none.
+pub fn deviation(general: &str, nominal: f64) -> Option<f64> {
+    if let Some((mm, percent)) = plus_minus(general) {
+        return Some(percent.map_or(mm, |p| mm.max(nominal * p / 100.0)));
+    }
+    let text = crate::pyfmt::strip(general);
+    let class = text.rsplit('-').next().unwrap_or(text).to_lowercase();
+    let mut chars = class.chars();
+    let letter = chars.next()?;
+    // A combined designation keeps the same ISO 2768-1 linear table. Specify
+    // has no ISO 2768-2 tables, so the geometric class adds no invented defaults.
+    if !matches!(chars.next(), None | Some('h' | 'k' | 'l')) || chars.next().is_some() {
+        return None;
+    };
+    let (_, row) = ISO_2768.iter().find(|(c, _)| *c == letter)?;
+    // BOUNDS is a nonempty constant table.
+    if !(0.5 <= nominal && nominal <= BOUNDS[BOUNDS.len() - 1]) {
+        return None;
+    }
+    // bisect_left: the first range whose bound is at least the nominal size.
+    // nominal is bounded by the last BOUNDS entry; every constant row has BOUNDS.len() entries.
+    row[BOUNDS.partition_point(|&b| b < nominal)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +442,7 @@ mod tests {
             json!({"id": "hole.function:b", "default": "tapped:M6"}),
             json!({"id": "diameter.fit:c", "default": "knurl:straight"}),
             json!({"id": "diameter.fit:d", "default": null}),
+            json!({"id": "hole.function:e", "default": null}),
             json!({"id": "part.material", "default": null}),
         ];
         let added = default_path_answers(&questions, &map(json!({"hole.function:a": "fit:H7"})));

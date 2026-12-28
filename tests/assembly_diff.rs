@@ -4,9 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use serde_json::{Map, Value, json};
-use specify_core::part::load_all;
-use specify_core::revision::assembly;
+use serde_json::Value;
+use specify_pmi::part::load_all;
+use specify_pmi::revision::assembly;
 
 fn fixture(which: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
@@ -16,13 +16,13 @@ fn fixture(which: &str) -> PathBuf {
 
 fn dir(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
-        "specify-core-assembly-{name}-{}",
+        "specify-pmi-assembly-{name}-{}",
         std::process::id()
     ))
 }
 
 fn diff(out: &Path, extra: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_specify-core"))
+    Command::new(env!("CARGO_BIN_EXE_specify-pmi"))
         .arg("diff")
         .args([fixture("old"), fixture("new")])
         .args(["--title", "gramil_assembly.step", "-o"])
@@ -42,7 +42,7 @@ fn the_parts_pair_by_name_and_only_the_two_changed_parts_are_changed() {
         load_all(&fixture("old")).unwrap(),
         load_all(&fixture("new")).unwrap(),
     );
-    let a = assembly::diff(&old, &new, &Map::new()).unwrap();
+    let a = assembly::diff(&old, &new).unwrap();
     assert_eq!(a.parts.len(), 12);
     let changed: Vec<&str> = a
         .parts
@@ -116,49 +116,12 @@ fn the_command_line_writes_the_parts_table_each_changed_part_and_the_picture() {
     assert_eq!(md.matches("](model.png)").count(), 1, "one picture");
     let png = std::fs::read(out.join("model.png")).unwrap();
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 1824);
     let report = json_file(out.join("report.json"));
     assert_eq!(report["parts"].as_array().unwrap().len(), 12);
     assert_eq!(report["parts"][1]["report"]["verdict"], "ok");
-    assert_eq!(json_file(out.join("answers.json")), json!({}));
-}
-
-#[test]
-fn an_assembly_s_answers_are_given_and_carried_by_part_name() {
-    let out = dir("answers");
-    std::fs::create_dir_all(&out).unwrap();
-    let given = out.join("in.json");
-    let write = |v: Value| std::fs::write(&given, v.to_string()).unwrap();
-    let path = given.to_str().unwrap();
-
-    write(json!({"GRM-04 drive plate": {"part.material": "6061-T6"}}));
-    let run = diff(&out, &["--answers", path]);
-    assert!(
-        run.status.success(),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    assert_eq!(
-        json_file(out.join("answers.json")),
-        json!({"GRM-04 drive plate": {"part.material": "6061-T6"}})
-    );
-
-    write(json!({"nope": {}}));
-    let run = diff(&out, &["--answers", path]);
-    assert_eq!(run.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&run.stderr);
-    assert!(
-        stderr.contains("invalid answer: ") && stderr.contains("has no part named \"nope\""),
-        "{stderr}"
-    );
-
-    write(json!({"part.material": "6061-T6"}));
-    let run = diff(&out, &["--answers", path]);
-    assert_eq!(run.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&run.stderr).contains(
-            "invalid answer: assembly requirements use {part name: {question id: value}}"
-        )
-    );
+    // Diff reads the files' PMI only and writes no answers (ADR P11).
+    assert!(!out.join("answers.json").exists());
 }
 
 #[test]
@@ -192,12 +155,7 @@ fn variant(name: &str, edit: impl Fn(&str) -> String) -> PathBuf {
 }
 
 fn compared(old: &Path, new: &Path) -> assembly::Assembly {
-    assembly::diff(
-        &load_all(old).unwrap(),
-        &load_all(new).unwrap(),
-        &Map::new(),
-    )
-    .unwrap()
+    assembly::diff(&load_all(old).unwrap(), &load_all(new).unwrap()).unwrap()
 }
 
 fn statuses(a: &assembly::Assembly) -> Vec<(&str, &str)> {
@@ -289,6 +247,27 @@ fn a_part_turned_round_in_its_own_frame_is_moved_not_unchanged() {
     let a = compared(&fixture("old"), &fixture("new"));
     assert_eq!(statuses(&a), [("plate", "moved"), ("block", "unchanged")]);
     assert_eq!(a.summary, "1 part moved (plate), 1 unchanged.");
+    // The square block fits turned 90° as well as it lies: its tie is said, though it has no
+    // section of its own.
+    let md = a.markdown("plate_turned.step", None, None);
+    assert!(
+        md.contains(
+            "**block** (unchanged): Matched in the file's frame; a 90° turn about Z fits equally."
+        ),
+        "{md}"
+    );
+}
+
+fn decode_png(png: &[u8]) -> (usize, usize, Vec<[i32; 3]>) {
+    let decoder = png::Decoder::new(std::io::Cursor::new(png));
+    let mut reader = decoder.read_info().unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    let pixels = buf[..info.buffer_size()]
+        .chunks(3)
+        .map(|p| [p[0] as i32, p[1] as i32, p[2] as i32])
+        .collect();
+    (info.width as usize, info.height as usize, pixels)
 }
 
 #[test]
@@ -301,81 +280,205 @@ fn a_renamed_part_s_ghost_does_not_tint_the_part_in_its_place() {
         )
     });
     let (old, new) = (load_all(&base).unwrap(), load_all(&renamed).unwrap());
-    let a = assembly::diff(&old, &new, &Map::new()).unwrap();
-    let png = a.picture(&old, &new, 300);
-    let decoder = png::Decoder::new(std::io::Cursor::new(png));
-    let mut reader = decoder.read_info().unwrap();
-    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut buf).unwrap();
-    let pixels: Vec<[i32; 3]> = buf[..info.buffer_size()]
-        .chunks(3)
-        .map(|p| [p[0] as i32, p[1] as i32, p[2] as i32])
+    let a = assembly::diff(&old, &new).unwrap();
+    let (w, _h, pixels) = decode_png(&a.picture(&old, &new, 300));
+    let panel = (w - w / 76) / 2;
+    let after: Vec<[i32; 3]> = pixels
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| i % w >= w - panel)
+        .map(|(_, p)| p)
         .collect();
-    // The added plate green, the pins grey: nothing red, orange or brown.
-    let green = pixels.iter().filter(|p| p[1] > p[0] + 60).count();
-    let reddish = pixels.iter().filter(|p| p[0] > p[1] + 30).count();
-    assert!(
-        green > pixels.len() / 10,
-        "{green} green of {}",
-        pixels.len()
-    );
+    // In After, the added plate is green and the pins grey: nothing red, orange or brown.
+    let green = after.iter().filter(|p| p[1] > p[0] + 60).count();
+    let reddish = after.iter().filter(|p| p[0] > p[1] + 30).count();
+    assert!(green > after.len() / 10, "{green} green of {}", after.len());
     assert_eq!(reddish, 0);
 }
 
 #[test]
-fn a_single_part_s_answers_are_its_part_s_when_it_becomes_an_assembly() {
-    let out = dir("single-answers");
-    std::fs::create_dir_all(&out).unwrap();
-    let text = std::fs::read_to_string(part_fixture("plate.step")).unwrap();
-    let old = out.join("plate.step");
-    std::fs::write(
-        &old,
-        text.replace("PRODUCT('COMPOUND','COMPOUND'", "PRODUCT('plate','plate'"),
-    )
-    .unwrap();
-    let given = out.join("in.json");
-    std::fs::write(&given, json!({"part.material": "6061-T6"}).to_string()).unwrap();
-    let run = Command::new(env!("CARGO_BIN_EXE_specify-core"))
-        .arg("diff")
-        .args([&old, &part_fixture("assembly.step")])
-        .arg("--answers")
-        .arg(&given)
-        .arg("-o")
-        .arg(&out)
-        .output()
-        .unwrap();
+fn an_assembly_with_one_part_removed_and_one_added_colours_each_on_its_panel() {
+    // Old: plate + pin at (-30, 0, 5) (left side of panel).
+    let old_path = variant("one-removed-old", |t| {
+        let i = t.find("#1267 = CONTEXT").unwrap();
+        let j = i + t[i..].find("ENDSEC;").unwrap();
+        format!("{}{}", &t[..i], &t[j..])
+    });
+    // New: plate + peg at (30, 0, 5) (right side of panel).
+    let new_path = variant("one-added-new", |t| {
+        let i = t.find("#1261 = CONTEXT").unwrap();
+        let j = i + t[i..].find("#1267 = CONTEXT").unwrap();
+        format!("{}{}", &t[..i], &t[j..]).replace("PRODUCT('pin','pin'", "PRODUCT('peg','peg'")
+    });
+    let (old, new) = (load_all(&old_path).unwrap(), load_all(&new_path).unwrap());
+    let a = assembly::diff(&old, &new).unwrap();
+    assert_eq!(
+        statuses(&a),
+        [("plate", "unchanged"), ("peg", "added"), ("pin", "removed"),]
+    );
+    let (w, h, pixels) = decode_png(&a.picture(&old, &new, 600));
+    let panel = (w - w / 76) / 2;
+    let right_x = w - panel;
+    let (mut before_left_red, mut before_right_reddish, mut before_green) =
+        (0usize, 0usize, 0usize);
+    let (mut after_opaque_red, mut after_left_green, mut after_right_green) =
+        (0usize, 0usize, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            let p = pixels[y * w + x];
+            let opaque_red = p[0] > 4 * p[1] && p[1] <= 42 && p[0] > 90;
+            let reddish = p[0] > p[1] + 20;
+            let green = p[1] > p[0] + 60 && p[1] > p[2] + 40;
+            let orange = p[0] > p[1] + 30 && p[1] > p[2] + 30;
+            assert!(!orange, "no changed/moved orange at {x},{y}: {p:?}");
+            if x < panel {
+                before_green += usize::from(green);
+                if x < panel / 2 {
+                    before_left_red += usize::from(opaque_red);
+                } else {
+                    before_right_reddish += usize::from(reddish);
+                }
+            } else if x >= right_x {
+                after_opaque_red += usize::from(opaque_red);
+                if x < right_x + panel / 2 {
+                    after_left_green += usize::from(green);
+                } else {
+                    after_right_green += usize::from(green);
+                }
+            }
+        }
+    }
     assert!(
-        run.status.success(),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
+        before_left_red > 500 && before_left_red > after_opaque_red * 4,
+        "removed pin solid red in Before: before={before_left_red}, after={after_opaque_red}"
     );
     assert_eq!(
-        json_file(out.join("answers.json")),
-        json!({"plate": {"part.material": "6061-T6"}})
+        before_right_reddish, 0,
+        "unchanged plate stays grey in Before"
+    );
+    assert_eq!(before_green, 0, "added peg absent in Before");
+    assert_eq!(after_left_green, 0);
+    assert!(
+        after_right_green > 50,
+        "added peg green in After: {after_right_green}"
     );
 }
 
 #[test]
-fn per_part_accepted_defaults_are_valid_and_errors_name_the_part_and_id() {
-    let old = load_all(&fixture("old")).unwrap();
-    let new = load_all(&fixture("new")).unwrap();
-    let mut given = Map::new();
-    for part in &old {
-        let analysis = specify_core::api::analyse(part).unwrap();
-        let defaults = specify_core::rules::with_all_defaults(&analysis, &Map::new()).unwrap();
-        given.insert(part.name.clone(), json!(defaults));
+fn a_moved_part_is_red_in_before_only_at_its_gone_placement() {
+    let base = part_fixture("assembly.step");
+    let moved = variant("moved-picture", |t| {
+        t.replace(
+            "#24 = CARTESIAN_POINT('',(30.,0.,5.));",
+            "#24 = CARTESIAN_POINT('',(40.,0.,5.));",
+        )
+    });
+    let (old, new) = (load_all(&base).unwrap(), load_all(&moved).unwrap());
+    let a = assembly::diff(&old, &new).unwrap();
+    assert_eq!(statuses(&a), [("plate", "unchanged"), ("pin", "moved")]);
+    assert_eq!(a.parts[1].gone, [1]);
+    let (w, h, pixels) = decode_png(&a.picture(&old, &new, 600));
+    let panel = (w - w / 76) / 2;
+    let right_x = w - panel;
+    let (mut before_left_reddish, mut before_right_red, mut before_orange) =
+        (0usize, 0usize, 0usize);
+    let (mut after_opaque_red, mut after_orange) = (0usize, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            let p = pixels[y * w + x];
+            let opaque_red = p[0] > 4 * p[1] && p[1] <= 42 && p[0] > 90;
+            let reddish = p[0] > p[1] + 20;
+            let orange = p[0] > p[1] + 30 && p[1] > p[2] + 30;
+            if x < panel {
+                before_orange += usize::from(orange);
+                if x < panel / 2 {
+                    before_left_reddish += usize::from(reddish);
+                } else {
+                    before_right_red += usize::from(opaque_red);
+                }
+            } else if x >= right_x {
+                after_opaque_red += usize::from(opaque_red);
+                after_orange += usize::from(orange);
+            }
+        }
     }
-    assert_eq!(assembly::diff(&old, &new, &given).unwrap().parts.len(), 12);
-    given["GRM-02 shaft"]
-        .as_object_mut()
-        .unwrap()
-        .insert("part.nope".into(), json!("bad"));
-    let error = assembly::diff(&old, &new, &given)
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(
-        error.contains("GRM-02 shaft") && error.contains("part.nope"),
-        "{error}"
+    assert_eq!(
+        before_left_reddish, 0,
+        "unmoved pin placement stays grey in Before"
     );
+    assert!(
+        before_right_red > 500 && before_right_red > after_opaque_red * 4,
+        "moved pin's gone placement is solid red in Before: before={before_right_red}, after={after_opaque_red}"
+    );
+    assert_eq!(before_orange, 0);
+    assert!(
+        after_orange > 100,
+        "moved pin is orange in After: {after_orange}"
+    );
+}
+
+/// A part whose requirements changed and that also lost a placement is `changed`, which does not
+/// say so: Before still shows the placement that went.
+#[test]
+fn a_placement_lost_by_a_part_with_only_pmi_changes_is_red_in_before() {
+    let base = part_fixture("assembly.step");
+    let moved = variant("pmi-and-moved-picture", |t| {
+        t.replace(
+            "#24 = CARTESIAN_POINT('',(30.,0.,5.));",
+            "#24 = CARTESIAN_POINT('',(40.,0.,5.));",
+        )
+    });
+    let (old, new) = (load_all(&base).unwrap(), load_all(&moved).unwrap());
+    let mut a = assembly::diff(&old, &new).unwrap();
+    // As the comparison leaves a part whose PMI changed.
+    a.parts[1].status = "changed";
+    a.parts[1].gone.clear();
+    let (w, h, pixels) = decode_png(&a.picture(&old, &new, 600));
+    let panel = (w - w / 76) / 2;
+    let red = |from: usize, to: usize| {
+        (0..h)
+            .flat_map(|y| (from..to).map(move |x| y * w + x))
+            .filter(|&i| pixels[i][0] > pixels[i][1] + 20)
+            .count()
+    };
+    assert_eq!(red(0, panel / 2), 0, "the pin still in its place is grey");
+    assert!(red(panel / 2, panel) > 500, "the lost placement is red");
+}
+
+/// A requirement changed in one part, with no geometry changed, reaches the assembly's verdict.
+#[test]
+fn a_requirement_changed_in_one_part_makes_the_assembly_decide() {
+    use specify_pmi::{api, writer};
+    let base = load_all(&part_fixture("assembly.step")).unwrap();
+    let pin = base.len() - 1;
+    let with = |material: &str| {
+        let answers = serde_json::json!({ "part.material": material });
+        let answers = answers.as_object().unwrap().clone();
+        let analysis = api::analyse(&base[pin]).unwrap();
+        let intent = api::apply(&analysis, &answers, true).unwrap();
+        let bytes = writer::write_bytes(&base[pin], &intent, Some(&answers)).unwrap();
+        let path = dir(&format!("material-{material}")).with_extension("step");
+        std::fs::write(&path, bytes.0).unwrap();
+        let parts = load_all(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        parts
+    };
+    let (steel, brass) = (with("steel"), with("brass"));
+    let same = assembly::diff(&steel, &steel).unwrap();
+    assert_eq!(same.verdict, "ok");
+    let added = assembly::diff(&base, &steel).unwrap();
+    assert_eq!(added.verdict, "ok", "{}", added.summary);
+    let changed = assembly::diff(&steel, &brass).unwrap();
+    let marks: Vec<_> = changed
+        .parts
+        .iter()
+        .map(|p| {
+            (
+                p.status,
+                p.revised.as_ref().map(|r| r.verdict.as_str()).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(marks, [("unchanged", "ok"), ("changed", "decide")]);
+    assert_eq!(changed.verdict, "decide", "{}", changed.summary);
 }

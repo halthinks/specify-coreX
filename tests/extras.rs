@@ -1,6 +1,6 @@
 //! Requirements a person adds where nothing asked: the added-requirement tests of
 //! specify-core's `tests/test_locating_problems_extras.py` (its locating and problems tests
-//! are in `tests/problems.rs`), on the oracle's captured analysis of the plate.
+//! are in `tests/problems.rs`), on the captured analysis of the plate.
 //!
 //! `test_added_requirements_are_written_and_read_back`'s write is the writer's (stage 3); the
 //! requirements it asserts are here.
@@ -8,8 +8,8 @@
 mod common;
 
 use serde_json::{Map, Value, json};
-use specify_core::problems::problems;
-use specify_core::rules::{Error, LOCATING, Question, apply_with_defaults, questions};
+use specify_pmi::problems::problems;
+use specify_pmi::rules::{Error, LOCATING, Question, apply_with_defaults, questions};
 
 fn plate() -> Value {
     common::case("parts/plate")
@@ -186,6 +186,27 @@ fn an_added_requirement_that_does_not_suit_its_faces_is_refused() {
         (
             json!({"faces": top, "kind": "roundness", "value": "0.1"}),
             "not one of",
+        ),
+        // A line element (#426) is a straightness's, with two distinct ends and no ⌀ zone.
+        (
+            json!({"faces": top, "kind": "flatness", "value": "0.1",
+                   "line": {"from": [0, 0, 0], "to": [1, 0, 0]}}),
+            "only a straightness",
+        ),
+        (
+            json!({"faces": top, "kind": "straightness", "value": "0.1",
+                   "line": {"from": [0, 0, 0], "to": [0, 0, 0]}}),
+            "two distinct ends",
+        ),
+        (
+            json!({"faces": top, "kind": "straightness", "value": "0.1",
+                   "line": {"from": [0, 0]}}),
+            "two distinct ends",
+        ),
+        (
+            json!({"faces": top, "kind": "straightness", "value": "0.1", "diametral": true,
+                   "line": {"from": [0, 0, 0], "to": [1, 0, 0]}}),
+            "no ⌀ zone",
         ),
     ] {
         match questions(&plate, &answers(json!({"extra.1": extra}))) {

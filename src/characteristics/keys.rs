@@ -3,11 +3,17 @@
 use haecceity::pmi::ThreadSide;
 use quiddity::dimensioning::{Kind, PatternRole, Required};
 
+/// The spelling of a variant of a haecceity or quiddity type this build does not know.
+pub(super) const UNRECOGNISED: &str = "Unrecognised";
+
 pub(super) fn thread_side(side: ThreadSide) -> &'static str {
     // Retain schema 1's short, public type names, now independent of Rust variant names.
     match side {
         ThreadSide::Internal => "Internal",
         ThreadSide::External => "External",
+        // A side this build does not know has no storage spelling: it is marked, never mapped
+        // to a known one.
+        _ => UNRECOGNISED,
     }
 }
 
@@ -16,21 +22,24 @@ pub(super) fn planner(required: &Required) -> String {
         // The role is the planner's stated measurement name, e.g. bore.depth. Faces
         // already identify the feature; arena IDs, nominal values and tolerance do not.
         Kind::Size { role, .. } => format!("measure={role}"),
-        Kind::Location { axis, .. } => format!(
+        // A location along an inclined plane's normal (no principal axis) is `axis=normal`.
+        Kind::Location { .. } => format!(
             "axis={}",
-            match axis {
-                0 => "x",
-                1 => "y",
-                2 => "z",
-                _ => "unknown",
+            match required.kind.axis() {
+                Some(0) => "x",
+                Some(1) => "y",
+                Some(2) => "z",
+                _ => "normal",
             }
         ),
+        _ => format!("measure={}", UNRECOGNISED.to_lowercase()),
     };
     let pattern = match required.pattern {
         None => "",
         Some(PatternRole::FirstMember) => ";pattern=first",
         Some(PatternRole::Centre) => ";pattern=centre",
         Some(PatternRole::Pitch { .. }) => ";pattern=pitch",
+        Some(_) => ";pattern=unrecognised",
     };
     format!("{measurement}{pattern}")
 }
@@ -166,19 +175,14 @@ mod tests {
             r.pattern = Some(pattern);
             assert_eq!(planner(&r), text);
         }
-        let support = quiddity::dimensioning::Support {
-            feature: "plane:4".into(),
-            faces: vec![4],
-            body: None,
-            at: [0.; 3],
-            plane: true,
-        };
+        let support =
+            quiddity::dimensioning::Support::new("plane:4".into(), vec![4], [0.; 3], true);
         r.pattern = None;
         for (axis, text) in [(0, "axis=x"), (1, "axis=y"), (2, "axis=z")] {
             r.kind = Kind::Location {
                 from: support.clone(),
                 to: support.clone(),
-                axis,
+                direction: quiddity::dimensioning::axis_direction(axis),
             };
             assert_eq!(planner(&r), text);
         }

@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD;
 use regex::bytes::{NoExpand, Regex};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use specify_core::{api, carried, features::Feature, part, resume, writer};
+use specify_pmi::{api, carried, features::Feature, part, resume, writer};
 use std::path::{Path, PathBuf};
 
 fn fixture(name: &str) -> PathBuf {
@@ -50,8 +50,9 @@ fn ftc10() -> (part::LoadedPart, Value, Map<String, Value>, Value) {
 #[test]
 fn answers_with_their_evidence_migrate_as_answers_stored_in_the_step_do() {
     let (loaded, analysis, answers, evidence) = ftc10();
-    // What a caller keeps now is what alpha.6 stored: the schema 2 fingerprint is the same.
-    assert_eq!(resume::evidence(&loaded).unwrap(), evidence);
+    // Old schema 2 evidence from alpha.6 still verifies; newly generated evidence is schema 3.
+    assert!(resume::evidence_matches(&loaded, &evidence).unwrap());
+    assert_eq!(resume::evidence(&loaded).unwrap()["schema"], 3);
     let out = resume::rematch_answers(
         &loaded,
         &features(&analysis),
@@ -60,8 +61,17 @@ fn answers_with_their_evidence_migrate_as_answers_stored_in_the_step_do() {
         None,
     )
     .unwrap();
-    let value = serde_json::to_value(&out).unwrap();
-    // Exactly the report the file's own stored answers give on opening.
+    let mut value = serde_json::to_value(&out).unwrap();
+    // Exactly the report the file's own stored answers give on opening. ADR P11: of those,
+    // only the answers that leave no PMI resume; the file states the rest.
+    value["answers"] = json!(specify_pmi::feature_table::storable(&out.answers));
+    // D11 (#126): the one stored answer whose requirement the file no longer has is reported
+    // once, beside its warning, rather than dropped silently.
+    value["dropped_answers"] = json!([{
+        "id": "hole.function:hole_patterns.rectangle:115.116.118.119.121.122.124.125",
+        "value": "general",
+        "reason": "no requirement for this answer in the file; the question is open again",
+    }]);
     assert_eq!(value, analysis["resume"]);
     // #100 tip cones add six moves to the two schema-6 pattern moves.
     let base = json!({"answers": answers, "features": serde_json::from_slice::<Value>(
@@ -69,8 +79,64 @@ fn answers_with_their_evidence_migrate_as_answers_stored_in_the_step_do() {
     common::upgrade::check(&loaded, &base, &analysis, common::upgrade::FTC10);
     assert_eq!(out.migrated.len(), 8);
     assert!(out.unresolved.is_empty() && out.unverified.is_none());
+    // The migrated answers still complete the legacy interview. Each standalone
+    // length or location has its own open gap because the suggestion writes PMI.
+    // Quiddity 0.5.5 publishes three further levels on FTC-10's transverse axes,
+    // so the migrated answers still leave their newly measurable spans open too.
+    // Quiddity 0.7.0 plans the step levels itself: the floors of the patterned holes' steps
+    // (114.117.120.123, 131.133.135.137, 139.141.143.145) are measured by their step depths.
+    // quiddity 8f87ce25 (rc.4) locates the two rounded X ends (their tangent stations) as
+    // the overall length and from C, and states each station once: 24.31.97 from A, 165 from
+    // B and 206 from C are each conveyed by a hole's location on the same station and class
+    // ("same physical span and tolerance class; stated once"). No saved answer is on any of
+    // these rows, so the answers above bind as before; only the open rows and their (plan)
+    // order change.
     let review = api::review(&analysis, &out.answers).unwrap();
-    assert_eq!(review["open"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        review["open"],
+        json!([
+            "length:planes:36.40.109.128-64.66.126.127",
+            "location:holes:115.116-121.122-0",
+            "location:holes:115.116-124.125-2",
+            "length:planes:64.66.126.127-113",
+            "location:holes:113-115.116.118.119.121.122.124.125",
+            "length:planes:107-113",
+            "length:planes:111-113",
+            "length:planes:113-129",
+            "length:planes:113-162",
+            "length:planes:113-166",
+            "length:planes:113-167",
+            "length:planes:113-168",
+            "length:planes:113-170",
+            "length:planes:113-186",
+            "length:planes:113-187",
+            "length:planes:113-203",
+            "length:planes:113-205",
+            "length:planes:113-212",
+            "length:planes:23-113",
+            "length:planes:110.112-172",
+            "length:planes:164-172",
+            "length:planes:172-184.185",
+            "length:planes:20.22.207-172",
+            "length:planes:172-210",
+            "length:planes:108.211-213",
+            "length:planes:163-213",
+            "length:planes:169.171-213",
+            "length:planes:173-213",
+            "length:planes:204-213",
+            "length:planes:209-213",
+            "length:planes:21-213",
+            "length:planes:30-213",
+            // The holes whose function the file's sizes state have their General sizes asked
+            // (#451; #450 listed them unapproved). The twin patterns' row takes the first twin's
+            // id, which follows quiddity's tie-break: 194 since 0.7.4, 188 in 0.7.3. No answer is
+            // lost (8 migrate, none unresolved).
+            "hole.general_sizes:hole_patterns.linear:130.132.134.136.138.140.142.144.146.147.148.149",
+            "hole.general_sizes:hole_patterns.linear:194.195.196.197.198.199",
+            "hole.general_sizes:holes:174.175",
+            "hole.general_sizes:holes:176.177",
+        ])
+    );
 }
 
 /// Whether `id` is an answer on a feature or a datum (and the datum's settings).
@@ -97,43 +163,43 @@ fn left_open(out: &resume::Resumed, answers: &Map<String, Value>, why: &str) {
 }
 
 // A legacy project, saved without evidence, is trusted by feature ID (the maintainer's
-// decision, #35): answers on IDs this part has are kept. #100 cone claims change six more
-// IDs in addition to the two schema-6 pattern moves: all eight stay unresolved without evidence.
+// decision, #35): exact IDs stay, and unique same-family ID-face supersets now carry.
+// #100's six cone moves and the two schema-6 pattern moves remain explicitly unverified.
 #[test]
 fn without_evidence_answers_are_matched_by_feature_id() {
     let (loaded, analysis, answers, _) = ftc10();
     let out = resume::rematch_answers(&loaded, &features(&analysis), &answers, None, None).unwrap();
-    assert!(out.migrated.is_empty());
+    // The unique same-family ID-face-superset fallback now carries all eight
+    // FTC-10 moves, including #100's cones. The values and answer order stay exact.
+    let renamed = |id: &str| {
+        let Some((question, feature)) = id.split_once(':') else {
+            return id.to_string();
+        };
+        common::upgrade::FTC10
+            .iter()
+            .find(|(old, _)| *old == feature)
+            .map_or_else(|| id.into(), |(_, new)| format!("{question}:{new}"))
+    };
+    let expected: Map<String, Value> = answers
+        .iter()
+        .map(|(id, value)| (renamed(id), value.clone()))
+        .collect();
+    let moves: Vec<_> = answers
+        .keys()
+        .filter(|id| renamed(id) != **id)
+        .map(|id| (id.clone(), renamed(id)))
+        .collect();
+    assert_eq!(moves.len(), 8);
+    assert_eq!(out.migrated, moves);
+    assert!(out.unresolved.is_empty());
+    assert_eq!(out.answers, expected);
+    assert_eq!(
+        out.answers.keys().collect::<Vec<_>>(),
+        expected.keys().collect::<Vec<_>>()
+    );
     let why = out.unverified.as_deref().unwrap();
     assert!(why.contains("no saved face fingerprint"), "{why}");
     assert!(why.contains("matched by feature ID"), "{why}");
-    assert_eq!(out.unresolved.len(), 8);
-    let moved: Vec<_> = analysis["resume"]["migrated"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|pair| pair[0].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        out.unresolved
-            .iter()
-            .map(|u| u.id.as_str())
-            .collect::<Vec<_>>(),
-        moved
-    );
-    for unresolved in &out.unresolved {
-        assert_eq!(unresolved.answer, answers[&unresolved.id]);
-        assert!(unresolved.reason.contains("no feature with the saved ID"));
-        assert!(!unresolved.automatic);
-    }
-    // Every other answer is kept as it was, in order, feature answers included; nothing is
-    // dropped.
-    let kept: Vec<_> = answers
-        .keys()
-        .filter(|id| !out.unresolved.iter().any(|u| &u.id == *id))
-        .collect();
-    assert_eq!(out.answers.keys().collect::<Vec<_>>(), kept);
-    assert!(kept.iter().any(|id| id.starts_with("hole.")));
     // The kept answers are valid for this part: a review takes them.
     api::review(&analysis, &out.answers).unwrap();
 }
@@ -215,7 +281,7 @@ fn automatic_answers_are_marked_and_their_ids_follow_migration() {
     }
     assert_eq!(migrated.automatic.as_ref().unwrap(), &expected);
 
-    let unmatched = resume::rematch_answers(
+    let id_only = resume::rematch_answers(
         &loaded,
         &features(&analysis),
         &answers,
@@ -223,34 +289,41 @@ fn automatic_answers_are_marked_and_their_ids_follow_migration() {
         Some(&automatic),
     )
     .unwrap();
-    // #100 leaves six further answers unresolved by ID. Only the original two pattern
-    // answers were marked automatic; the newly moved bore/row answers remain manual.
-    assert_eq!(unmatched.unresolved.len(), 8);
-    assert_eq!(
-        unmatched.unresolved.iter().filter(|u| u.automatic).count(),
-        2
-    );
+    // The requested fallback carries these same eight unique support supersets
+    // without evidence, and their automatic IDs follow the accepted migrations.
+    assert_eq!(id_only.migrated, migrated.migrated);
+    assert_eq!(id_only.migrated.len(), 8);
+    assert_eq!(id_only.answers, migrated.answers);
+    assert!(id_only.unresolved.is_empty());
+    assert!(id_only.unverified.is_some());
+    assert_eq!(id_only.automatic.as_ref().unwrap(), &expected);
+
+    // Unsupported answers still retain both their original values and automatic
+    // status. Serialization marks only the automatic refusal, as before.
+    let mut stale = answers.clone();
+    stale.insert("hole.function:holes:999".into(), json!("tapped:M2"));
+    stale.insert("hole.position:holes:999".into(), json!("0.05"));
+    let mut automatic = automatic;
+    automatic.push("hole.function:holes:999".into());
+    let unmatched = resume::rematch_answers(
+        &loaded,
+        &features(&analysis),
+        &stale,
+        None,
+        Some(&automatic),
+    )
+    .unwrap();
+    assert_eq!(unmatched.unresolved.len(), 2);
+    assert_eq!(unmatched.unresolved[0].id, "hole.function:holes:999");
+    assert_eq!(unmatched.unresolved[1].id, "hole.position:holes:999");
     for u in &unmatched.unresolved {
-        assert_eq!(u.automatic, moved.contains(&u.id));
+        assert_eq!(u.answer, stale[&u.id]);
+        assert_eq!(u.automatic, u.id == "hole.function:holes:999");
     }
     let value = serde_json::to_value(&unmatched).unwrap();
-    for u in value["unresolved"].as_array().unwrap() {
-        assert_eq!(
-            u.get("automatic"),
-            moved
-                .iter()
-                .any(|id| u["id"] == *id)
-                .then_some(&json!(true))
-        );
-    }
-    // The automatic answers kept by ID stay automatic; the unresolved ones are left out.
-    let kept: Vec<String> = automatic
-        .iter()
-        .filter(|id| unmatched.answers.contains_key(*id))
-        .cloned()
-        .collect();
-    assert!(kept.iter().all(|id| !moved.contains(id)));
-    assert_eq!(unmatched.automatic.unwrap(), kept);
+    assert_eq!(value["unresolved"][0]["automatic"], true);
+    assert!(value["unresolved"][1].get("automatic").is_none());
+    assert_eq!(unmatched.automatic.as_ref().unwrap(), &expected);
 }
 
 // Without evidence a datum is kept when its faces exist on the part; one on a face the part
@@ -329,10 +402,18 @@ fn a_pre_alpha_browser_export_resumes_its_answers() {
     );
     let (analysis, warnings) = api::analyse_reporting(&loaded).unwrap();
     let resume = &analysis["resume"];
-    assert_eq!(resume["answers"], expected);
+    // ADR P11: stored are the answers that leave no PMI behind.
+    assert_eq!(
+        resume["answers"],
+        json!(specify_pmi::feature_table::storable(
+            expected.as_object().unwrap()
+        ))
+    );
     assert!(resume["unresolved"].is_null(), "{resume}");
     assert!(resume["unverified"].as_str().unwrap().contains("schema 1"));
-    assert_eq!(analysis["existing"], json!([]));
+    // ADR P9: the file's PMI is read on reopening; what its answers do not explain (the
+    // browser's basic locations, merged as that build merged them) is `existing`, not `[]`.
+    assert!(resume.get("conflicts").is_none(), "{resume}");
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     let resumed = resume["answers"].as_object().unwrap();
     let review = api::review(&analysis, resumed).unwrap();
@@ -351,13 +432,19 @@ fn a_pre_alpha_browser_export_resumes_its_answers() {
         "{codes:?}"
     );
 
-    // Rewriting replaces its PMI (it is the writer's own) and stores schema 2, which verifies.
+    // Rewriting replaces its PMI (it is the writer's own) and stores schema 3, which verifies.
     let intent = api::preview(&analysis, resumed).unwrap();
     let (bytes, _) = writer::write_bytes(&loaded, &intent, Some(resumed)).unwrap();
     let back = part::load_bytes("again.step", bytes).unwrap();
-    assert_eq!(resume::stored(&back.bytes)[&0]["schema"], json!(2));
+    assert_eq!(resume::stored(&back.bytes)[&0]["schema"], json!(3));
     let again = &api::analyse(&back).unwrap()["resume"];
-    assert_eq!(again["answers"], expected);
+    // ADR P11: stored are the answers that leave no PMI behind.
+    assert_eq!(
+        again["answers"],
+        json!(specify_pmi::feature_table::storable(
+            expected.as_object().unwrap()
+        ))
+    );
     assert!(again["unverified"].is_null() && again["unresolved"].is_null());
 }
 
@@ -451,33 +538,46 @@ fn the_carried_project_is_read_by_the_editors_reader_and_gives_back_the_original
     let extra = carried::attributes(&source, PROJECT, &project).unwrap();
     let written = write(&loaded, &json!({"part.material": "steel"}), &extra);
 
-    // The editor and draftwright-mcp read what is written today, and recover the part.
+    // The editor and draftwright-mcp read what is written today, and recover the part: both
+    // take the engine's original first (the editor's `carried`, draftwright-mcp's
+    // `project::original`), which gives back the source exactly.
     assert_eq!(editor_read(&written), Some(project.clone()));
-    assert_eq!(
-        sha256(&editor_original(&written, &project).unwrap()),
-        sha256(&source)
-    );
-    // And so does the engine.
     assert_eq!(carried::payload(&written, PROJECT), Some(project.clone()));
     assert_eq!(carried::original(&written), Some(source.clone()));
+    // Their legacy fallback restores only the schema statement. haecceity 0.4.8 (#193) adds the
+    // PMI recommended-practice reference to FILE_DESCRIPTION, so that fallback gives back the
+    // source except for that one statement, and everything else exactly.
+    let legacy = editor_original(&written, &project).unwrap();
+    let description = Regex::new(r"FILE_DESCRIPTION\s*\([\s\S]*?\)\s*;").unwrap();
+    let written_description = description.find(&legacy).unwrap().as_bytes().to_vec();
+    assert!(
+        String::from_utf8_lossy(&written_description)
+            .contains("CAx-IF Rec.Pracs.---Representation and Presentation of Product Manufacturing Information (PMI)---4.1")
+    );
+    let source_description = description.find(&source).unwrap().as_bytes().to_vec();
+    assert_ne!(written_description, source_description);
+    assert_eq!(
+        sha256(&description.replace(&legacy, NoExpand(&source_description))),
+        sha256(&source)
+    );
     let back = part::load_bytes("plate.step", written.clone()).unwrap();
     assert_eq!(
         resume::answers_for(&back).unwrap().map(Value::Object),
-        Some(json!({"part.material": "steel"}))
+        // ADR P11: stored are the answers that leave no PMI behind.
+        Some(Value::Object(specify_pmi::feature_table::storable(
+            json!({"part.material": "steel"}).as_object().unwrap()
+        )))
     );
 
     // A file the editor wrote (its base64, no original recorded) reads the same.
     let encoded = STANDARD.encode(project.to_string());
-    let editor_only = vec![haecceity::pmi::AttributeSet {
-        name: PROJECT.into(),
-        on: None,
-        items: vec![(
-            PROJECT.into(),
-            haecceity::pmi::AttributeValue::Text(encoded),
-        )],
-        description: None,
-        general_property: None,
-    }];
+    let mut editor_set = haecceity::pmi::AttributeSet::default();
+    editor_set.name = PROJECT.into();
+    editor_set.items = vec![(
+        PROJECT.into(),
+        haecceity::pmi::AttributeValue::Text(encoded),
+    )];
+    let editor_only = vec![editor_set];
     let old = write(&loaded, &json!({"part.material": "steel"}), &editor_only);
     assert_eq!(carried::payload(&old, PROJECT), Some(project));
     assert_eq!(carried::original(&old), None);
@@ -525,6 +625,25 @@ fn rewriting_a_written_file_keeps_its_first_original() {
     );
 }
 
+// A file Specify 0.1.12 wrote (haecceity v0.4.7, `carried-original-0.1.12.step.gz`, written
+// from parts/plate.step with payload "an app") records its original without a FILE_DESCRIPTION.
+// Rewriting it with haecceity 0.4.8, which adds the PMI recommended-practice reference to
+// FILE_DESCRIPTION (#193), still gives back that first original.
+#[test]
+fn a_pre_048_original_survives_a_rewrite_that_changes_file_description() {
+    let source = std::fs::read(fixture("parts/plate.step")).unwrap();
+    let old = part::load(&fixture("carried-original-0.1.12.step.gz"), None).unwrap();
+    let old_bytes = old.bytes.to_vec();
+    assert!(!String::from_utf8_lossy(&old_bytes).contains("CAx-IF Rec.Pracs."));
+    assert_eq!(carried::original(&old_bytes), Some(source.clone()));
+    let value = json!({"revision": 2});
+    let extra = carried::attributes(&old_bytes, "an app", &value).unwrap();
+    let rewritten = write(&old, &json!({"part.material": "brass"}), &extra);
+    assert!(String::from_utf8_lossy(&rewritten).contains("CAx-IF Rec.Pracs."));
+    assert_eq!(carried::payload(&rewritten, "an app"), Some(value));
+    assert_eq!(carried::original(&rewritten), Some(source));
+}
+
 // Only an item the writer stores, in a user defined attribute, is the payload: an item of the
 // same name elsewhere in the file is not.
 #[test]
@@ -558,4 +677,177 @@ fn a_payload_must_have_a_name_of_its_own() {
         );
     }
     assert!(carried::attributes_encoded(&source, PROJECT, "not base64!").is_err());
+}
+
+#[test]
+fn a_dropped_carry_stays_blocked_across_default_paths() {
+    let new = part::load(&fixture("revisions/plate_split.new.step.gz"), None).unwrap();
+    let analysis = api::analyse(&new).unwrap();
+    // An answers file carried with its datum dropped, as an earlier `diff` wrote one (diff no
+    // longer writes answers: ADR P11).
+    let reason = &"face 4 has no match in the new part".to_string();
+    let carried = object(json!({"part.material":"6061-T6", "_specify": {
+        "evidence": specify_pmi::resume::evidence(&new).unwrap(),
+        "unresolved": {"datum.A": reason},
+    }}));
+    for defaults in [false, true] {
+        let error = api::apply(&analysis, &carried, defaults).unwrap_err();
+        assert!(
+            error.to_string().contains(&format!(
+                "datum.A (carried answer could not be applied: {reason})"
+            )),
+            "{error}"
+        );
+    }
+    let qs = api::questions(&analysis, &carried).unwrap();
+    let blocked = qs.iter().find(|q| q.id == "datum.A").unwrap();
+    assert_eq!(blocked.default, None);
+    assert_eq!(blocked.attention, "required");
+    assert_eq!(
+        blocked.reason,
+        format!("carried answer could not be applied: {reason}")
+    );
+    let review = api::review(&analysis, &carried).unwrap();
+    let shown = review["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["id"] == "datum.A")
+        .unwrap();
+    assert_eq!(shown["default"], json!(null));
+    assert_eq!(shown["reason"], blocked.reason);
+    assert!(!specify_pmi::rules::with_defaults(&qs, &carried).contains_key("datum.A"));
+    assert!(specify_pmi::rules::with_all_defaults(&analysis, &carried).is_err());
+    let mut explicit = carried.clone();
+    explicit.insert("datum.A".into(), json!([4, 8]));
+    api::apply(&analysis, &explicit, true).unwrap();
+    let accepted = specify_pmi::rules::with_all_defaults(&analysis, &explicit).unwrap();
+    assert_eq!(accepted["datum.A"], json!([4, 8]));
+}
+
+#[test]
+fn dropped_answers_of_every_class_block_and_explicit_answers_clear_them() {
+    let loaded = part::load(&fixture("parts/plate.step"), None).unwrap();
+    let analysis = api::analyse(&loaded).unwrap();
+    for reason in [
+        "face 4 has no match in the new part",
+        "several faces match",
+        "unmatched feature",
+    ] {
+        let mut answers =
+            object(json!({"part.material":"steel", "_specify":{"unresolved":{"datum.A":reason}}}));
+        let error = api::apply(&analysis, &answers, true).unwrap_err();
+        assert!(error.to_string().contains(reason));
+        answers.insert("datum.A".into(), json!([4]));
+        api::apply(&analysis, &answers, true).unwrap();
+    }
+}
+
+#[test]
+fn writer_checks_answer_evidence_against_geometry_even_with_a_fresh_intent() {
+    let old = part::load(&fixture("revisions/plate_split.old.step.gz"), None).unwrap();
+    let new = part::load(&fixture("revisions/plate_split.new.step.gz"), None).unwrap();
+    let given = object(json!({"part.material":"6061-T6", "datum.A":[4]}));
+    // Answers saved with the old geometry's evidence.
+    let mut answers = given.clone();
+    answers.insert(
+        "_specify".into(),
+        json!({"evidence": specify_pmi::resume::evidence(&old).unwrap(), "unresolved": {}}),
+    );
+    let intent = api::apply(&api::analyse(&old).unwrap(), &answers, true).unwrap();
+    writer::write_bytes(&old, &intent, Some(&answers)).unwrap();
+    let fresh = api::apply(&api::analyse(&new).unwrap(), &given, true).unwrap();
+    let error = writer::write_bytes(&new, &fresh, Some(&answers)).unwrap_err();
+    assert!(matches!(error, writer::WriteError::Invalid(_)));
+    assert!(error.to_string().contains("stale answers"), "{error}");
+    assert!(error.to_string().contains("another revision"), "{error}");
+}
+
+#[test]
+fn same_face_count_still_requires_the_saved_fingerprint_and_metadata_must_be_valid() {
+    let old = part::load(&fixture("revisions/plate_thickened.old.step.gz"), None).unwrap();
+    let new = part::load(&fixture("revisions/plate_thickened.new.step.gz"), None).unwrap();
+    assert_eq!(old.binding.face_count, new.binding.face_count);
+    let given = object(json!({"part.material":"steel", "datum.A":[4]}));
+    // Answers saved with the old geometry's evidence.
+    let mut saved = given.clone();
+    saved.insert(
+        "_specify".into(),
+        json!({"evidence": specify_pmi::resume::evidence(&old).unwrap(), "unresolved": {}}),
+    );
+    let intent = api::apply(&api::analyse(&new).unwrap(), &given, true).unwrap();
+    let error = writer::write_bytes(&new, &intent, Some(&saved)).unwrap_err();
+    assert!(error.to_string().contains("stale answers"), "{error}");
+    for meta in [
+        json!(null),
+        json!({"unresolved":[]}),
+        json!({"unresolved":{"datum.A":null}}),
+        json!({"evidence":{}}),
+        json!({"evidence":{"schema":99,"face_count":8,"faces":"bad"}}),
+    ] {
+        let mut malformed = given.clone();
+        malformed.insert("_specify".into(), meta);
+        assert!(api::apply(&api::analyse(&old).unwrap(), &malformed, true).is_err());
+    }
+}
+
+#[test]
+fn editor_rematching_keeps_embedded_evidence_and_carry_blocks() {
+    let old = part::load(&fixture("revisions/plate_split.old.step.gz"), None).unwrap();
+    let new = part::load(&fixture("revisions/plate_split.new.step.gz"), None).unwrap();
+    let analysis = api::analyse(&new).unwrap();
+    let given = object(json!({"part.material":"steel", "datum.A":[4]}));
+    // Answers saved with the old geometry's evidence.
+    let mut saved = given.clone();
+    saved.insert(
+        "_specify".into(),
+        json!({"evidence": specify_pmi::resume::evidence(&old).unwrap(), "unresolved": {}}),
+    );
+    let resumed = resume::rematch_answers(&new, &features(&analysis), &saved, None, None).unwrap();
+    assert!(!resumed.answers.contains_key("datum.A"));
+    assert_eq!(
+        resumed.answers["_specify"]["evidence"],
+        resume::evidence(&new).unwrap()
+    );
+    assert!(api::apply(&analysis, &resumed.answers, true).is_err());
+    let blocked =
+        object(json!({"_specify":{"unresolved":{"part.locating":"its feature was unmatched"}}}));
+    let (_, state) = specify_pmi::tolerancing::settle(
+        &analysis,
+        &specify_pmi::tolerancing::State {
+            answers: blocked,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!state.answers.contains_key("part.locating"));
+}
+
+// A saved project (answers held outside the STEP) keeps the schema 1 evidence of the pre-alpha
+// browser writer: not reproduced under this kernel, it is read as the file's own copy is, answers
+// matched by feature ID with the reason given, not left open as another part's would be.
+#[test]
+fn schema_1_evidence_held_outside_the_file_matches_answers_by_id() {
+    let loaded = part::load(&fixture("legacy-schema1/legacy_specify.step"), None).unwrap();
+    let stored = resume::stored(&loaded.bytes).remove(&0).unwrap();
+    let evidence =
+        json!({"schema": 1, "face_count": stored["face_count"], "faces": stored["faces"]});
+    let analysis = api::analyse(&loaded).unwrap();
+    let answers = object(json!({"part.material": "6082-T6", "hole.function:holes:9": "fit:H7"}));
+    let out = resume::rematch_answers(
+        &loaded,
+        &features(&analysis),
+        &answers,
+        Some(&evidence),
+        None,
+    )
+    .unwrap();
+    assert_eq!(out.answers, answers);
+    assert!(out.unresolved.is_empty(), "{:?}", out.unresolved);
+    assert!(out.unverified.unwrap().contains("schema 1"));
+    // Another part's evidence (a different face count) still holds feature answers open.
+    let other = json!({"schema": 1, "face_count": 1, "faces": stored["faces"]});
+    let held = resume::rematch_answers(&loaded, &features(&analysis), &answers, Some(&other), None)
+        .unwrap();
+    assert!(!held.unresolved.is_empty());
 }

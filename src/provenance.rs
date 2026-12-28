@@ -1,19 +1,20 @@
 //! Specify's STEP-only authorship contract; see docs/pmi-provenance.md.
 use haecceity::p21::{Attribute, Document, Edit, RawEntity};
 use haecceity::pmi::{PartPmi, PartProvenance};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const MARKER: &str = "specify-core:written:v1";
+const CALLER_ATTRIBUTE: &str = "specify-pmi:caller-attribute:v1";
 
 fn string(a: Option<&Attribute>, expected: &str) -> bool {
     matches!(a, Some(Attribute::String(s)) if s == expected)
 }
 
-fn description_target(entity: &RawEntity) -> Option<u64> {
+fn description_target_with(entity: &RawEntity, marker: &str) -> Option<u64> {
     match entity {
         RawEntity::Simple {
             name, attributes, ..
-        } if name == "DESCRIPTION_ATTRIBUTE" && string(attributes.first(), MARKER) => {
+        } if name == "DESCRIPTION_ATTRIBUTE" && string(attributes.first(), marker) => {
             match attributes.get(1) {
                 Some(Attribute::EntityRef(id)) => Some(*id),
                 _ => None,
@@ -21,6 +22,27 @@ fn description_target(entity: &RawEntity) -> Option<u64> {
         }
         _ => None,
     }
+}
+
+fn description_target(entity: &RawEntity) -> Option<u64> {
+    description_target_with(entity, MARKER)
+        .or_else(|| description_target_with(entity, CALLER_ATTRIBUTE))
+}
+
+/// Whether Specify wrote anything in `doc`: any item carries its marker.
+pub(crate) fn any(doc: &Document) -> bool {
+    doc.iter()
+        .any(|(_, e)| description_target_with(e, MARKER).is_some())
+}
+
+pub(crate) fn caller_attribute(doc: &Document, ids: &[u64]) -> bool {
+    ids.iter().any(|&id| {
+        doc.referrers(id).iter().any(|r| {
+            doc.get(*r)
+                .and_then(|e| description_target_with(e, CALLER_ATTRIBUTE))
+                == Some(id)
+        })
+    })
 }
 
 /// A description attached to this exact representation/link, never to a shared owner.
@@ -41,6 +63,13 @@ pub fn dimension(doc: &Document, ids: &[u64]) -> bool {
 /// transfer authorship to a foreign requirement.
 pub fn marked(doc: &Document, ids: &[u64], kind: &str) -> bool {
     ids.iter().any(|&id| {
+        if kind == "feature"
+            && let Some(RawEntity::Complex { parts, .. }) = doc.get(id)
+        {
+            return parts
+                .iter()
+                .any(|p| p.name == "SHAPE_ASPECT" && string(p.attributes.get(1), MARKER));
+        }
         let Some(RawEntity::Simple {
             name, attributes, ..
         }) = doc.get(id)
@@ -92,10 +121,25 @@ fn property_helper(doc: &Document, id: u64, attributes: &[Attribute]) -> bool {
 
 /// Annotate only newly emitted semantic roots. In particular, preserve all UDA vocabulary,
 /// material names, surface-condition parameters and thread parameter helper definitions.
-pub fn mark_new(before: &Document, after: &Document) -> Edit {
+pub fn mark_new(before: &Document, after: &Document, caller_links: &BTreeSet<u64>) -> Edit {
     let mut edit = Edit::new();
-    for (&id, entity) in &after.graph().entities {
+    for (id, entity) in after.iter() {
         if before.get(id).is_some() {
+            continue;
+        }
+        if let RawEntity::Complex { parts, .. } = entity {
+            if parts
+                .iter()
+                .any(|p| p.name == "SHAPE_ASPECT" && string(p.attributes.get(1), ""))
+            {
+                let mut record = entity.clone();
+                if let RawEntity::Complex { parts, .. } = &mut record {
+                    for p in parts.iter_mut().filter(|p| p.name == "SHAPE_ASPECT") {
+                        p.attributes[1] = Attribute::String(MARKER.into());
+                    }
+                }
+                edit.replace(id, record);
+            }
             continue;
         }
         let RawEntity::Simple {
@@ -111,9 +155,14 @@ pub fn mark_new(before: &Document, after: &Document) -> Edit {
                         if name == "PROPERTY_DEFINITION"
                             && !property_helper(after, *root, attributes)));
         if name == "SHAPE_DIMENSION_REPRESENTATION" || property_link {
+            let marker = if caller_links.contains(&id) {
+                CALLER_ATTRIBUTE
+            } else {
+                MARKER
+            };
             edit.add(haecceity::p21::simple(
                 "DESCRIPTION_ATTRIBUTE",
-                vec![Attribute::String(MARKER.into()), Attribute::EntityRef(id)],
+                vec![Attribute::String(marker.into()), Attribute::EntityRef(id)],
             ));
         }
         let slot = match name.as_str() {
@@ -144,7 +193,7 @@ pub fn mark_new(before: &Document, after: &Document) -> Edit {
 pub fn before_replace(doc: &Document, parts: &[PartProvenance]) -> Edit {
     let targets: BTreeSet<_> = parts.iter().flat_map(PartProvenance::all).collect();
     let mut edit = Edit::new();
-    for (&id, entity) in &doc.graph().entities {
+    for (id, entity) in doc.iter() {
         if description_target(entity).is_some_and(|target| targets.contains(&target)) {
             edit.remove(id);
         }
@@ -180,19 +229,57 @@ pub fn all(p: &PartPmi, prov: &PartProvenance, doc: &Document) -> bool {
         && p.decimal_places.is_none()
 }
 
-/// Remove only marked requirements of resumed Add-mode parts. Unmarked requirements and
-/// their complete forward dependencies are protected, including shared features/datums.
-/// The kernel planner handles helpers and presentation; any foreign edit is refused.
-pub(crate) fn without_owned(
+/// Whether `name` is an identifier or description record whose described items
+/// (`item`, its second attribute) are all in `seeds`. An `ID_ATTRIBUTE` or
+/// `DESCRIPTION_ATTRIBUTE` names one item. A UUID record is a concrete subtype of the abstract
+/// `uuid_attribute` (`V4_UUID_ATTRIBUTE`, `V5_UUID_ATTRIBUTE`) naming a typed set of items,
+/// `UUID_SET_ITEM((#727))` (#413).
+fn describes_only(name: &str, item: Option<&Attribute>, seeds: &BTreeSet<u64>) -> bool {
+    match name {
+        "ID_ATTRIBUTE" | "DESCRIPTION_ATTRIBUTE" => {
+            matches!(item, Some(Attribute::EntityRef(target)) if seeds.contains(target))
+        }
+        _ if haecceity::express::is_a(&name.to_ascii_lowercase(), "uuid_attribute") => {
+            fn refs(a: &Attribute, out: &mut Vec<u64>) {
+                match a {
+                    Attribute::EntityRef(id) => out.push(*id),
+                    Attribute::List(items) => items.iter().for_each(|i| refs(i, out)),
+                    Attribute::Typed { value, .. } => refs(value, out),
+                    _ => {}
+                }
+            }
+            let mut targets = Vec::new();
+            if let Some(item) = item {
+                refs(item, &mut targets);
+            }
+            !targets.is_empty() && targets.iter().all(|t| seeds.contains(t))
+        }
+        _ => false,
+    }
+}
+
+/// `doc` with Specify's marked items of `parts` removed, but those `keep` names for each part
+/// (by haecceity collection and index), and with the items `give_way` names removed whether
+/// marked or not. Unmarked requirements and their complete forward dependencies are
+/// protected, including shared features/datums; any foreign edit is refused. The writer keeps
+/// every requirement and gives way only its own bookkeeping (ADR P11).
+pub(crate) fn without_owned_except(
     doc: &Document,
     read: &haecceity::pmi::PmiRead,
     parts: &[usize],
+    keep: &BTreeMap<usize, BTreeSet<(String, usize)>>,
+    give_way: &BTreeMap<usize, BTreeSet<(String, usize)>>,
 ) -> Result<Vec<u8>, String> {
     let mut seeds = BTreeSet::new();
     let mut protected = BTreeSet::new();
+    let none = BTreeSet::new();
     for &part in parts {
         let p = &read.parts[part];
         let prov = &read.provenance.parts[part];
+        let kept = keep.get(&part).unwrap_or(&none);
+        let yields = give_way.get(&part).unwrap_or(&none);
+        let kept_at = |collection: &str, i: usize| kept.contains(&(collection.to_string(), i));
+        let yields_at = |collection: &str, i: usize| yields.contains(&(collection.to_string(), i));
         let mut classified = BTreeSet::<u64>::new();
         let mut classify = |ids: &[u64], owned: bool| {
             classified.extend(ids);
@@ -202,26 +289,45 @@ pub(crate) fn without_owned(
                 protected.extend(ids);
             }
         };
-        for ids in &prov.dimensions {
-            classify(ids, dimension(doc, ids));
+        for (i, ids) in prov.dimensions.iter().enumerate() {
+            classify(
+                ids,
+                yields_at("dimensions", i) || (!kept_at("dimensions", i) && dimension(doc, ids)),
+            );
         }
         for (i, ids) in prov.tolerances.iter().enumerate() {
-            classify(ids, p.tolerances[i].description.as_deref() == Some(MARKER));
+            classify(
+                ids,
+                yields_at("tolerances", i)
+                    || (!kept_at("tolerances", i)
+                        && p.tolerances[i].description.as_deref() == Some(MARKER)),
+            );
         }
-        for (items, kind) in [
-            (&prov.features, "feature"),
-            (&prov.datums, "datum"),
-            (&prov.general, "general"),
-            (&prov.threads, "thread"),
-            (&prov.knurls, "knurl"),
-            (&prov.surface_textures, "surface texture"),
-            (&prov.attributes, "attribute"),
+        for (items, kind, collection) in [
+            (&prov.features, "feature", "features"),
+            (&prov.datums, "datum", "datums"),
+            (&prov.general, "general", "general"),
+            (&prov.threads, "thread", "threads"),
+            (&prov.knurls, "knurl", "knurls"),
+            (
+                &prov.surface_textures,
+                "surface texture",
+                "surface_textures",
+            ),
+            (&prov.attributes, "attribute", "attributes"),
         ] {
-            for ids in items {
-                classify(ids, marked(doc, ids, kind));
+            for (i, ids) in items.iter().enumerate() {
+                classify(
+                    ids,
+                    yields_at(collection, i) || (!kept_at(collection, i) && marked(doc, ids, kind)),
+                );
             }
         }
-        classify(&prov.material, marked(doc, &prov.material, "material"));
+        classify(
+            &prov.material,
+            yields_at("material", 0)
+                || (!kept_at("material", 0) && marked(doc, &prov.material, "material")),
+        );
         protected.extend(prov.all().into_iter().filter(|id| !classified.contains(id)));
         protected.extend(prov.geometry.iter().flatten());
     }
@@ -232,15 +338,50 @@ pub(crate) fn without_owned(
         }
     }
     let mut pending: Vec<_> = protected.iter().copied().collect();
-    while let Some(id) = pending.pop() {
-        if let Some(e) = doc.get(id) {
-            haecceity::p21::visit_attributes(e, &mut |a| {
-                if let Attribute::EntityRef(target) = a
-                    && protected.insert(*target)
-                {
-                    pending.push(*target);
+    loop {
+        while let Some(id) = pending.pop() {
+            if let Some(e) = doc.get(id) {
+                haecceity::p21::visit_attributes(e, &mut |a| {
+                    if let Attribute::EntityRef(target) = a
+                        && protected.insert(*target)
+                    {
+                        pending.push(*target);
+                    }
+                });
+            }
+        }
+        // A carrier's geometry is attached through inverse GISU/composition links.
+        // Forward references alone protect the aspect but would delete its face
+        // support when a foreign control uses a Specify-authored shared carrier.
+        for prov in &read.provenance.parts {
+            for ids in &prov.features {
+                let used = ids.iter().any(|id| {
+                    protected.contains(id)
+                        && match doc.get(*id) {
+                            Some(RawEntity::Simple { name, .. }) => matches!(
+                                name.as_str(),
+                                "SHAPE_ASPECT"
+                                    | "DATUM_FEATURE"
+                                    | "COMPOSITE_SHAPE_ASPECT"
+                                    | "COMPOSITE_GROUP_SHAPE_ASPECT"
+                            ),
+                            Some(RawEntity::Complex { parts, .. }) => {
+                                parts.iter().any(|p| p.name == "SHAPE_ASPECT")
+                            }
+                            _ => false,
+                        }
+                });
+                if used {
+                    for &id in ids {
+                        if protected.insert(id) {
+                            pending.push(id);
+                        }
+                    }
                 }
-            });
+            }
+        }
+        if pending.is_empty() {
+            break;
         }
     }
     seeds.retain(|id| !protected.contains(id));
@@ -251,13 +392,13 @@ pub(crate) fn without_owned(
     // their exact target, and may join removal only when that target is already a seed.
     loop {
         let mut extra = Vec::new();
-        for (&id, e) in &doc.graph().entities {
+        for (id, e) in doc.iter() {
             if let RawEntity::Simple {
                 name, attributes, ..
             } = e
-                && (matches!(name.as_str(), "ID_ATTRIBUTE" | "UUID_ATTRIBUTE")
-                    || description_target(e).is_some())
-                && matches!(attributes.get(1), Some(Attribute::EntityRef(target)) if seeds.contains(target))
+                // Any description of a removed record goes with it, whatever it says (another
+                // tool's marker on Specify's number record included).
+                && describes_only(name, attributes.get(1), &seeds)
                 && !seeds.contains(&id)
                 && !protected.contains(&id)
             {
@@ -302,4 +443,102 @@ pub(crate) fn without_owned(
     let mut edit = Edit::new();
     plan.into_edit(&mut edit);
     doc.apply(&edit).map(|w| w.bytes).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(data: &str) -> Document {
+        Document::parse(
+            format!(
+                "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n\
+                 FILE_NAME('','',(''),(''),'','','');\n\
+                 FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\nENDSEC;\n\
+                 DATA;\n#1=PRODUCT_DEFINITION_SHAPE('','',$);\n{data}ENDSEC;\nEND-ISO-10303-21;\n"
+            )
+            .into_bytes(),
+        )
+        .unwrap()
+    }
+
+    /// #413: a UUID record describes its items as a concrete subtype naming a typed set
+    /// (`V5_UUID_ATTRIBUTE('…',UUID_SET_ITEM((#2)))`, as the CAx-IF trace sample writes them):
+    /// it goes with its items when all of them go, and not otherwise. A plain identifier
+    /// still names one item.
+    #[test]
+    fn a_uuid_record_goes_with_the_items_its_set_names() {
+        let d = doc(
+            "#2=PROPERTY_DEFINITION('','',#1);\n#3=PROPERTY_DEFINITION('','',#1);\n\
+                     #4=V5_UUID_ATTRIBUTE('a3076b1a-df43-589e-b963-0739ecd4be59',UUID_SET_ITEM((#2)));\n\
+                     #5=V4_UUID_ATTRIBUTE('7db84e42-9794-4f2e-b587-568483dab2c5',UUID_SET_ITEM((#2,#3)));\n\
+                     #6=ID_ATTRIBUTE('40',#2);\n",
+        );
+        let attribute = |id: u64| match d.get(id) {
+            Some(RawEntity::Simple {
+                name, attributes, ..
+            }) => (name.clone(), attributes.get(1).cloned()),
+            other => panic!("#{id}: {other:?}"),
+        };
+        let goes = |id: u64, seeds: &[u64]| {
+            let (name, item) = attribute(id);
+            describes_only(&name, item.as_ref(), &seeds.iter().copied().collect())
+        };
+        assert!(goes(4, &[2]));
+        assert!(!goes(4, &[3]));
+        assert!(!goes(5, &[2]), "one of its two items stays");
+        assert!(goes(5, &[2, 3]));
+        assert!(goes(6, &[2]));
+        assert!(!goes(6, &[3]));
+    }
+
+    /// A datum feature of size (CAx-IF PMI RP 4.1) written as one complex instance: its
+    /// inherited SHAPE_ASPECT description takes the marker like any complex carrier, and its
+    /// size's representation gains the marker description like any dimension's (#339).
+    const SIZE: &str = "#2=(DATUM_FEATURE()DIMENSIONAL_SIZE(#2,'diameter')\
+        DIMENSIONAL_SIZE_WITH_DATUM_FEATURE()SHAPE_ASPECT('','',#1,.T.));\n\
+        #3=SHAPE_DIMENSION_REPRESENTATION('',(),$);\n\
+        #4=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#2,#3);\n";
+
+    #[test]
+    fn a_new_dimensional_size_with_datum_feature_is_marked_as_feature_and_dimension() {
+        let before = doc("");
+        let after = doc(SIZE);
+        let edit = mark_new(&before, &after, &BTreeSet::new());
+        let marked_doc = Document::parse(after.apply(&edit).unwrap().bytes).unwrap();
+        assert!(marked(&marked_doc, &[2], "feature"));
+        assert!(dimension(&marked_doc, &[3]));
+        let Some(RawEntity::Complex { parts, .. }) = marked_doc.get(2) else {
+            panic!("{:?}", marked_doc.get(2));
+        };
+        // Only the SHAPE_ASPECT description changes; the size and its applies_to stay.
+        let names: Vec<_> = parts.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "DATUM_FEATURE",
+                "DIMENSIONAL_SIZE",
+                "DIMENSIONAL_SIZE_WITH_DATUM_FEATURE",
+                "SHAPE_ASPECT"
+            ]
+        );
+        assert_eq!(
+            parts[1].attributes,
+            [
+                Attribute::EntityRef(2),
+                Attribute::String("diameter".into())
+            ]
+        );
+        // Marking again adds nothing: a resumed write keeps its bytes.
+        assert!(mark_new(&marked_doc, &marked_doc, &BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn a_kept_dimensional_size_with_datum_feature_is_not_claimed() {
+        let source = doc(SIZE);
+        let edit = mark_new(&source, &source, &BTreeSet::new());
+        assert!(edit.is_empty());
+        assert!(!marked(&source, &[2], "feature"));
+        assert!(!dimension(&source, &[3]));
+    }
 }

@@ -14,11 +14,11 @@ use haecceity::p21::Document;
 use haecceity::pmi;
 use haecceity::step::read_part_definitions;
 use serde_json::{Map, Value, json};
-use specify_core::api;
-use specify_core::choices;
-use specify_core::part::load;
-use specify_core::rules::{Question, apply_with_defaults, questions};
-use specify_core::standards;
+use specify_pmi::api;
+use specify_pmi::choices;
+use specify_pmi::part::load;
+use specify_pmi::rules::{Question, apply_with_defaults, questions};
+use specify_pmi::standards;
 
 fn spindle() -> PathBuf {
     common::fixtures().join("spindle.step")
@@ -67,12 +67,12 @@ fn written_threads(analysis: &Value, qid: &str, answer: &str, name: &str) -> Vec
     given.insert(qid.into(), json!(answer));
     let intent = apply_with_defaults(analysis, &given, true).expect("an intent");
     let dir = std::env::temp_dir()
-        .join("specify-core-thread-choices")
+        .join("specify-pmi-thread-choices")
         .join(std::process::id().to_string());
     std::fs::create_dir_all(&dir).unwrap();
     let out = dir.join(format!("{name}.step"));
     let loaded = load(&spindle(), None).unwrap();
-    let report = api::write(&loaded, &intent, &out, None).expect("written");
+    let report = common::whole_intent::write(&loaded, &intent, &out, None).expect("written");
     assert!(
         report
             .written
@@ -161,7 +161,7 @@ fn choosing_a_thread_writes_what_typing_it_writes() {
     assert_eq!(thread["pitch"], 1.25);
     assert_eq!(thread["spec"], "M10x1.25");
     assert_eq!(thread["class"], "6g");
-    assert_eq!(thread["nominal"], 10.0);
+    common::assert_near(&thread["nominal"], 10.0);
 }
 
 #[test]

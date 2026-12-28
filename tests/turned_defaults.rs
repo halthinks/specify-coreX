@@ -2,14 +2,14 @@
 mod common;
 
 use serde_json::{Map, Value, json};
-use specify_core::api;
-use specify_core::problems::problems;
-use specify_core::rules::records::Ctx;
-use specify_core::rules::{DatumKind, Question, datum_kind, preview, questions, with_all_defaults};
+use specify_pmi::api;
+use specify_pmi::problems::problems;
+use specify_pmi::rules::records::Ctx;
+use specify_pmi::rules::{DatumKind, Question, datum_kind, preview, questions, with_all_defaults};
 
 // These tests verify the proposed datum scheme and its dependent geometry after acceptance.
 // #20 keeps suggestions out of preview; tests/default_suggestions.rs guards that distinction.
-fn accepted_preview(a: &Value, answers: &Map<String, Value>) -> specify_core::rules::Intent {
+fn accepted_preview(a: &Value, answers: &Map<String, Value>) -> specify_pmi::rules::Intent {
     preview(a, &with_all_defaults(a, answers).unwrap()).unwrap()
 }
 
@@ -25,14 +25,17 @@ fn q<'a>(qs: &'a [Question], id: &str) -> &'a Question {
         .unwrap_or_else(|| panic!("missing {id}"))
 }
 
-fn check(a: &Value, axis: &[i64], shoulder: &[i64], hole: Option<&str>) {
+/// `cited`: whether a position the defaults propose is measured from the shoulder (an
+/// off-axis hole, from A|B). Only then is B proposed in position mode: a datum is identified
+/// only where a tolerance refers to it. In ± mode the shoulder is a measurement origin.
+fn check(a: &Value, axis: &[i64], shoulder: &[i64], hole: Option<&str>, cited: bool) {
     let ctx = Ctx::new(a).unwrap();
     let defaults = ctx.default_datums().unwrap();
     assert_eq!(defaults, &(axis.to_vec(), shoulder.to_vec(), vec![]));
     assert_eq!(datum_kind(axis, &ctx.faces).unwrap(), DatumKind::Axis);
     assert_eq!(datum_kind(shoulder, &ctx.faces).unwrap(), DatumKind::Plane);
     // The same seats are measurement origins in ± mode, including parts with no hole.
-    let plus_minus = json!({"part.locating": specify_core::rules::LOCATING[1]})
+    let plus_minus = json!({"part.locating": specify_pmi::rules::LOCATING[1]})
         .as_object()
         .unwrap()
         .clone();
@@ -55,9 +58,20 @@ fn check(a: &Value, axis: &[i64], shoulder: &[i64], hole: Option<&str>) {
             Some("A")
         );
         assert_eq!(q(&qs, "datum.A").default, Some(json!(axis)));
-        assert_eq!(q(&qs, "datum.B").default, Some(json!(shoulder)));
         assert!(q(&qs, "datum.A").basis.contains("plain turned seat"));
-        assert!(q(&qs, "datum.B").basis.contains("perpendicular to A"));
+        if cited {
+            assert_eq!(q(&qs, "datum.B").default, Some(json!(shoulder)));
+            assert!(q(&qs, "datum.B").basis.contains("perpendicular to A"));
+        } else {
+            assert_eq!(q(&qs, "datum.B").default, Some(json!([])));
+            assert!(q(&qs, "datum.B").basis.contains("No tolerance refers"));
+            assert!(!problems(a, &Map::new()).unwrap().iter().any(|p| {
+                p["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("No geometric tolerance refers")
+            }));
+        }
         assert!(!qs.iter().any(|q| q.id == "datum.A.flatness"));
         let intent = accepted_preview(a, &Map::new());
         let pos = intent
@@ -80,51 +94,43 @@ fn check(a: &Value, axis: &[i64], shoulder: &[i64], hole: Option<&str>) {
 
 #[test]
 fn real_turned_analyses_choose_an_axis_and_perpendicular_face() {
+    // string_post's holes:5 is off the axis, positioned from A|B; the thumbwheel's only hole
+    // is coaxial, positioned from A alone.
     check(
         &captured("gramel/string_post"),
         &[0],
         &[8],
         Some("holes:17.19"),
+        true,
     );
     check(
         &captured("gramel/GRM-03_thumbwheel_drive_screw"),
         &[6],
         &[0],
         Some("holes:12.13"),
+        false,
     );
-    check(&captured("gramel/GRM-05_depth_lock_bolt"), &[0], &[2], None);
+    check(
+        &captured("gramel/GRM-05_depth_lock_bolt"),
+        &[0],
+        &[2],
+        None,
+        false,
+    );
 }
 
+// Whether a part is turned (one principal axis, dominating the lateral planes) is quiddity's
+// (`datums::candidates`, `turned`); without it the datums are planes.
 #[test]
 fn turned_detection_rejects_different_principal_axes_and_prismatic_bodies() {
-    let a = captured("gramel/string_post");
-    for alteration in ["offset", "direction", "block", "no_steps"] {
-        let mut a = a.clone();
-        if alteration == "no_steps" {
-            a["features"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|f| f["family"] != "turned_steps");
-        } else {
-            for f in a["faces"].as_array_mut().unwrap() {
-                if f["id"] == 9 && alteration == "offset" {
-                    f["origin"] = json!([1, 0, 0]);
-                }
-                if f["id"] == 9 && alteration == "direction" {
-                    f["direction"] = json!([1, 0, 0]);
-                }
-                if f["id"] == 11 && alteration == "block" {
-                    f["area"] = json!(10000);
-                }
-            }
-        }
-        let ctx = Ctx::new(&a).unwrap();
-        assert_eq!(
-            datum_kind(&ctx.default_datums().unwrap().0, &ctx.faces).unwrap(),
-            DatumKind::Plane,
-            "{alteration}"
-        );
-    }
+    let mut a = captured("gramel/string_post");
+    assert!(!a["datum_candidates"]["turned"].is_null());
+    a["datum_candidates"]["turned"] = Value::Null;
+    let ctx = Ctx::new(&a).unwrap();
+    assert_eq!(
+        datum_kind(&ctx.default_datums().unwrap().0, &ctx.faces).unwrap(),
+        DatumKind::Plane
+    );
 }
 
 #[test]
@@ -164,11 +170,13 @@ fn offset_parallel_and_cross_holes_are_not_treated_as_coaxial() {
     for direction in [false, true] {
         let mut a = a.clone();
         for face in a["faces"].as_array_mut().unwrap() {
+            // The coaxial test reads the face's exact axis (haecceity's), not its rounded
+            // direction and origin.
             if face["id"] == 17 {
                 if direction {
-                    face["direction"] = json!([0, 1, 0]);
+                    face["axis"]["direction"] = json!([0, 1, 0]);
                 } else {
-                    face["origin"] = json!([1, 0, 0]);
+                    face["axis"]["point"] = json!([1, 0, 0]);
                 }
             }
         }
@@ -238,11 +246,14 @@ fn live_corpus_turned_datums() {
         "gramel/GRM-05_depth_lock_bolt",
     ] {
         let a = api::analyse_file(&root.join(format!("{name}.step")), None).unwrap();
-        // The same assertions run against the actual kernel recognition, not just the capture.
+        // The same assertions run against actual recognition. Quiddity #216 adds the
+        // planar floors (19 and 13) to these hole IDs; datum expectations stay exact.
         match name {
-            "gramel/string_post" => check(&a, &[0], &[8], Some("holes:17")),
-            "gramel/GRM-03_thumbwheel_drive_screw" => check(&a, &[6], &[0], Some("holes:12")),
-            _ => check(&a, &[0], &[2], None),
+            "gramel/string_post" => check(&a, &[0], &[8], Some("holes:17.19"), true),
+            "gramel/GRM-03_thumbwheel_drive_screw" => {
+                check(&a, &[6], &[0], Some("holes:12.13"), false)
+            }
+            _ => check(&a, &[0], &[2], None, false),
         }
     }
 }
@@ -274,25 +285,32 @@ fn an_axial_hole_needs_no_shoulder_but_removing_a_still_leaves_holes_unlocated()
     }
 }
 
+// Which split faces make one seat and the seats' total-area order are quiddity's
+// (`datums::candidates`); Specify takes the first seat whole, and A needs no plane.
 #[test]
 fn cylinder_ties_use_total_seat_area_and_a_needs_no_plane() {
-    use specify_core::rules::{Faces, default_datums};
+    use specify_pmi::rules::{DatumCandidates, Faces, default_datums};
     let faces = Faces::from_values(&[
         json!({"id": 0, "kind": "cylinder", "direction": [0,0,1], "origin": [0,0,0], "radius": 5, "area": 10}),
         json!({"id": 1, "kind": "cylinder", "direction": [0,0,-1], "origin": [0,0,5], "radius": 5, "area": 10}),
         json!({"id": 2, "kind": "cylinder", "direction": [0,0,1], "origin": [20,0,0], "radius": 5, "area": 15}),
     ]).unwrap();
+    let candidates: DatumCandidates = serde_json::from_value(json!({"axes": [
+        {"faces": [0, 1], "direction": [0, 0, 1]},
+        {"faces": [2], "direction": [0, 0, 1]}
+    ]}))
+    .unwrap();
     assert_eq!(
-        default_datums(&faces, true).unwrap(),
+        default_datums(&candidates, &faces, true).unwrap(),
         (vec![0, 1], vec![], vec![])
     );
 }
 
 fn thumbwheel_answers() -> Map<String, Value> {
-    // Keep the reviewer's supplied map verbatim. The pinned kernel names the M2 bore
-    // holes:12, rather than holes:14; its default is already tapped:M2.
+    // The reviewer's supplied map, less its stale "hole.function:holes:14": tapped:M2. The
+    // pinned kernel names the M2 bore holes:12.13, whose default is already tapped:M2, and an
+    // id naming nothing the part has now refuses the whole list (D11, #126).
     json!({
-        "hole.function:holes:14": "tapped:M2",
         "diameter.fit:turned_steps:6": "thread:M3",
         "diameter.fit:turned_steps:3": "knurl:straight"
     })
@@ -308,12 +326,14 @@ fn check_thumbwheel(a: &Value) {
         ctx.default_datums_with(&given).unwrap(),
         (vec![2], vec![0], vec![])
     );
-    assert_eq!(ctx.faces.at(2).unwrap().radius().unwrap(), 2.5);
+    common::assert_near(ctx.faces.at(2).unwrap().radius().unwrap(), 2.5);
     // The Ø5 × 3 seat has ~47 mm², versus ~9 mm² for the Ø6 × 0.5 collar.
     assert!(ctx.faces.at(2).unwrap().area().unwrap() > ctx.faces.at(9).unwrap().area().unwrap());
     let qs = questions(a, &given).unwrap();
     assert_eq!(q(&qs, "datum.A").default, Some(json!([2])));
-    assert_eq!(q(&qs, "datum.B").default, Some(json!([0])));
+    // The shoulder is the candidate B, but its only position (the coaxial M2) is from A
+    // alone, so nothing cites it and it is not proposed.
+    assert_eq!(q(&qs, "datum.B").default, Some(json!([])));
     assert!(!qs.iter().any(|q| q.id == "diameter.runout:turned_steps:2"));
     assert_eq!(
         q(&qs, "diameter.runout:turned_steps:3").frame.as_deref(),
@@ -321,7 +341,7 @@ fn check_thumbwheel(a: &Value) {
     );
     let intent = accepted_preview(a, &given);
     assert_eq!(intent.datums[0]["faces"], json!([2]));
-    assert_eq!(intent.datums[1]["faces"], json!([0]));
+    assert_eq!(intent.datums.len(), 1);
     assert!(
         intent
             .requirements
@@ -358,10 +378,10 @@ fn check_thumbwheel(a: &Value) {
 }
 
 #[test]
-fn thumbwheel_uses_the_plain_five_mm_seat_and_its_shoulder() {
+fn thumbwheel_uses_the_plain_five_mm_seat_and_proposes_no_uncited_shoulder() {
     check_thumbwheel(&captured("gramel/GRM-03_thumbwheel_drive_screw"));
     if let Some(root) = common::corpus_dir() {
-        let loaded = specify_core::part::load(
+        let loaded = specify_pmi::part::load(
             &root.join("gramel/GRM-03_thumbwheel_drive_screw.step"),
             None,
         )
@@ -369,8 +389,8 @@ fn thumbwheel_uses_the_plain_five_mm_seat_and_its_shoulder() {
         let a = api::analyse(&loaded).unwrap();
         check_thumbwheel(&a);
         let intent = preview(&a, &thumbwheel_answers()).unwrap();
-        let (bytes, _) = specify_core::writer::write_bytes(&loaded, &intent, None).unwrap();
-        let reread = specify_core::part::load_bytes("thumbwheel.step", bytes).unwrap();
+        let (bytes, _) = specify_pmi::writer::write_bytes(&loaded, &intent, None).unwrap();
+        let reread = specify_pmi::part::load_bytes("thumbwheel.step", bytes).unwrap();
         let mut a = api::analyse(&reread).unwrap();
         for kind in ["external thread", "knurl"] {
             assert!(
@@ -485,14 +505,21 @@ fn interrupted_shaft_uses_main_axis_and_end_seat_instead_of_window_walls() {
         ctx.default_datums().unwrap(),
         &(vec![0], vec![7, 11], vec![])
     );
-    assert_eq!(ctx.faces.at(0).unwrap().radius().unwrap(), 4.0);
+    common::assert_near(ctx.faces.at(0).unwrap().radius().unwrap(), 4.0);
     let qs = questions(&a, &Map::new()).unwrap();
     assert_eq!(q(&qs, "datum.A").default, Some(json!([0])));
-    assert_eq!(q(&qs, "datum.B").default, Some(json!([7, 11])));
+    // Every position is from A alone, so the end seat, the candidate B, is not proposed
+    // until something cites it; a person who gives it has it.
+    assert_eq!(q(&qs, "datum.B").default, Some(json!([])));
     assert_eq!(q(&qs, "datum.C").default, Some(json!([])));
     let intent = accepted_preview(&a, &Map::new());
     assert_eq!(intent.datums[0]["faces"], json!([0]));
-    assert_eq!(intent.datums[1]["faces"], json!([7, 11]));
+    assert_eq!(intent.datums.len(), 1);
+    let chosen = json!({"datum.B": [7, 11]}).as_object().unwrap().clone();
+    assert_eq!(
+        accepted_preview(&a, &chosen).datums[1]["faces"],
+        json!([7, 11])
+    );
     assert!(
         intent
             .requirements
@@ -508,16 +535,27 @@ fn interrupted_shaft_uses_main_axis_and_end_seat_instead_of_window_walls() {
         }
     }
     assert_eq!(Ctx::new(&a).unwrap().default_datums().unwrap().1, [7, 11]);
-    // If the only perpendicular face is a window end it can be used as a fallback.
-    // Retain lateral faces and all feature references, changing unused axial planes to
-    // unresolved surfaces to exercise the rule independently of recognition changes.
-    for f in a["faces"].as_array_mut().unwrap() {
-        if [3, 7, 9, 11, 13, 16].iter().any(|id| f["id"] == *id) {
-            f["kind"] = json!("other");
-        }
-    }
+    // If the only perpendicular face is a window end it can be used as a fallback. Leave
+    // quiddity's candidates without the other axial planes, to exercise the rule
+    // independently of recognition changes.
+    let planes = a["datum_candidates"]["planes"].as_array().unwrap().clone();
+    let without = |kept: &[i64]| -> Value {
+        Value::Array(
+            planes
+                .iter()
+                .filter(|g| {
+                    g["faces"].as_array().unwrap().iter().all(|f| {
+                        let f = f.as_i64().unwrap();
+                        kept.contains(&f) || ![3, 7, 9, 11, 13, 16].contains(&f)
+                    })
+                })
+                .cloned()
+                .collect(),
+        )
+    };
+    a["datum_candidates"]["planes"] = without(&[]);
     assert_eq!(Ctx::new(&a).unwrap().default_datums().unwrap().1, [5]);
     // Two recess walls alone do not identify a unique locating seat.
-    a["faces"][3]["kind"] = json!("plane");
+    a["datum_candidates"]["planes"] = without(&[3]);
     assert!(Ctx::new(&a).unwrap().default_datums().unwrap().1.is_empty());
 }

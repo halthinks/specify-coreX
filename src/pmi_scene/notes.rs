@@ -30,14 +30,10 @@ pub(super) fn multiple_blocks(scene: &Value) -> bool {
 // Material is a scalar in haecceity.pmi/1, without a PartIdentifiers slot. Specify's
 // companion uses its interview key as an alias for that scalar (never a new PMI row),
 // so `semantic_ids` still lists only the PMI document's own ids.
-pub(super) fn material(
-    scene: &mut Value,
-    semantic: &Semantic,
-    answers: Option<&Map<String, Value>>,
-) {
+pub(super) fn material(scene: &mut Value, semantic: &Semantic) {
     if let Some(material) = &semantic.pmi.material {
         scene["specify"][MATERIAL] = json!({
-            "status": if answers.is_some_and(|a| a.contains_key(MATERIAL)) { "answered" } else { "existing" },
+            "status": super::STATED,
             "question": MATERIAL,
             "notation": format!("MATERIAL: {}", material.id)
         });
@@ -53,6 +49,7 @@ pub(super) fn file(
     semantic: &Semantic,
     loaded: &LoadedPart,
     graphics: &mut Presentation,
+    fresh: &mut Option<Presentation>,
 ) -> Result<(), String> {
     let material = &read.provenance.parts[part].material;
     let linked: BTreeSet<_> = doc
@@ -107,8 +104,7 @@ pub(super) fn file(
         .filter(|id| !graphics.items.contains_key(*id))
         .collect();
     if !missing.is_empty() {
-        let generated =
-            presentation::generated(semantic, &loaded.part).map_err(|e| e.to_string())?;
+        let generated = super::generated_once(fresh, semantic, loaded)?;
         for id in missing {
             if let Some(rows) = generated.items.get(id) {
                 graphics.items.insert(id.clone(), rows.clone());
@@ -246,8 +242,7 @@ pub(super) fn combined(
         })
         .collect();
     let display = settings(&sources, &feature_notes)?;
-    let mut generated =
-        presentation::generated(&display, &loaded.part).map_err(|e| e.to_string())?;
+    let mut generated = super::generated(&display, &loaded.part)?;
     let part_ids: BTreeSet<_> = haecceity::presentation::notes::general_notes(&display.pmi)
         .iter()
         .filter_map(|row| {
@@ -258,6 +253,8 @@ pub(super) fn combined(
                 Source::Attribute(i) => ("attributes", i),
                 Source::Note(i) => ("notes", i),
                 Source::Material => return None,
+                // A note source this build does not know cannot be placed on an item.
+                _ => return None,
             };
             Some(display.ids[collection][index].as_str())
         })
@@ -341,9 +338,12 @@ pub(super) fn combined(
             notes["items"][MATERIAL] = json!([graphic]);
             notes["unlinked"] = json!([]);
         }
-        material(scene, &display, None);
-        if current.pmi.material.is_some() {
-            scene["specify"][MATERIAL]["status"] = json!("answered");
+        material(scene, &display);
+        // A material the file does not state yet is planned for its gap.
+        if current.pmi.material.is_some()
+            && original.is_none_or(|original| original.pmi.material.is_none())
+        {
+            scene["specify"][MATERIAL]["status"] = json!(super::GAP);
         }
     }
     scene["presentation"]["items"]
@@ -379,4 +379,49 @@ pub(super) fn combined(
     note_notation(&display, scene["specify"].as_object_mut().unwrap());
     prune_views(&mut scene["presentation"]);
     Ok(())
+}
+
+/// Links the material to the notes block that states it, as [`combined`] does, unless it has a
+/// callout already.
+pub(super) fn link_material(scene: &mut Value) {
+    let states = |g: &Value| {
+        block(g)
+            && g["text"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|t| t.to_ascii_uppercase().contains("MATERIAL"))
+    };
+    let presentation = &mut scene["presentation"];
+    if !presentation["items"][MATERIAL].is_null() {
+        return;
+    }
+    let graphic = presentation["items"]
+        .as_object()
+        .into_iter()
+        .flat_map(|items| items.values())
+        .filter_map(Value::as_array)
+        .flatten()
+        .chain(presentation["unlinked"].as_array().into_iter().flatten())
+        .find(|g| states(g))
+        .cloned();
+    if let Some(graphic) = graphic {
+        if let Some(unlinked) = presentation["unlinked"].as_array_mut() {
+            unlinked.retain(|g| g["id"] != graphic["id"]);
+        }
+        presentation["items"][MATERIAL] = json!([graphic]);
+    }
+}
+
+/// A plan's material, laid out in a notes block of its own plan (#348: Save's, or the suggested
+/// settings'): `part.material` aliases the block that states it, as [`combined`] aliases it, and
+/// is planned for its gap.
+pub(super) fn aliased_material(scene: &mut Value, semantic: &Semantic) {
+    if semantic.pmi.material.is_none() {
+        return;
+    }
+    link_material(scene);
+    material(scene, semantic);
+    scene["specify"][MATERIAL]["status"] = json!(super::GAP);
 }

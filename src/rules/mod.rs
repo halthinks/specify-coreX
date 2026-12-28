@@ -10,18 +10,21 @@
 //! Everything here is a pure function of the analysis JSON and the answers JSON, read as
 //! Python reads its dicts (`records`): no geometry. The analysis may come from either engine;
 //! a record the rules need but cannot read is an [`Error::Invalid`] naming it, never a panic.
-//! Messages, prompts and the JSON produced are specify-core's, byte for byte and key for key.
+//! Messages, prompts and the JSON produced are specify-pmi's, byte for byte and key for key.
 
 // Literal indices into LOCATING and EDGES are in bounds of their fixed-size constant arrays.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde_json::{Map, Value};
 
 use crate::choices::{self, SpecError};
-use crate::{extras, general, locations, materials, standards};
+use crate::rule_sources::{self as sources, Rule};
+use crate::{extras, locations, materials, standards};
 
 pub mod datums;
+pub(crate) mod general_rows;
+mod general_sizes;
 mod holes;
 pub mod mates;
 mod py;
@@ -29,10 +32,10 @@ pub mod records;
 mod turned;
 
 pub use datums::{Control, datum_control, datum_kind, default_datums};
-pub use records::{Datum, DatumKind, Datums, Face, Faces};
+pub use records::{Datum, DatumCandidates, DatumKind, Datums, Face, Faces};
 pub use turned::RUNOUTS;
 
-pub(crate) use holes::{bores, bores_of};
+pub(crate) use holes::bores_of;
 pub(crate) use py::{float_of, int_of, iter_of, object, repr, round, str_of, truthy};
 pub(crate) use records::{Ctx, Feature};
 
@@ -73,6 +76,10 @@ const NOTHING: [&str; 5] = [
 /// Datums beyond A, B and C, asked only once the user adds them.
 pub const EXTRA_DATUMS: &str = "DEFGH";
 
+/// The analysis key under which the feature table's plan (the part with its PMI set aside)
+/// keeps the file's datums stated by a plane (`existing::datum_planes`), as `existing` items.
+pub const DATUM_PLANES: &str = "datum_planes";
+
 /// How much each question needs a person, so a part can be reviewed rather than
 /// interrogated: `required` has no default and must be answered; `check` has a default the
 /// rules doubt, with a `reason`; `routine` has a suggested default from a standard or the
@@ -90,11 +97,17 @@ pub struct IncompleteError {
     pub missing: Vec<String>,
     /// In an assembly, which part's questions they are.
     pub part: Option<usize>,
+    /// Diff's reason for each dropped carried answer, without changing `missing` IDs.
+    pub carried: BTreeMap<String, String>,
 }
 
 impl IncompleteError {
     pub fn new(missing: Vec<String>, part: Option<usize>) -> Self {
-        IncompleteError { missing, part }
+        IncompleteError {
+            missing,
+            part,
+            carried: BTreeMap::new(),
+        }
     }
 }
 
@@ -102,6 +115,19 @@ impl fmt::Display for IncompleteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(part) = self.part {
             write!(f, "part {part}: ")?;
+        }
+        if !self.carried.is_empty() {
+            let shown: Vec<String> = self
+                .missing
+                .iter()
+                .map(|id| {
+                    self.carried.get(id).map_or_else(
+                        || id.clone(),
+                        |reason| format!("{id} (carried answer could not be applied: {reason})"),
+                    )
+                })
+                .collect();
+            return f.write_str(&shown.join(", "));
         }
         write!(
             f,
@@ -203,9 +229,17 @@ pub struct Question {
     pub depth: Option<f64>,
     /// Why the default is what it is, in a sentence.
     pub basis: String,
+    /// Which rule proposed the default, and what that rule rests on (`docs/rule-sources.md`).
+    /// Set wherever there is a default; not in [`Question::to_dict`], Python's document.
+    pub source: Option<&'static Rule>,
     /// When the default comes from how the part fits another in its assembly: why (not
     /// serialised; it becomes the `reason` of a `check`).
     pub mate: String,
+    /// A general dimension re-planned from a reference that moved: the id of the saved answer
+    /// to the row as it was, which this question takes, in its own terms (`location:holes:1-9`
+    /// for `location:holes:3-9` once datum B moves from face 1 to face 3). Not serialised: the
+    /// review and the resumed answers re-key the answer ([`followed_answers`]).
+    pub follows: Option<String>,
 }
 
 impl Question {
@@ -231,14 +265,99 @@ impl Question {
             diameter: None,
             depth: None,
             basis: String::new(),
+            source: None,
             mate: String::new(),
+            follows: None,
+        }
+    }
+
+    /// The structured source of the default, as [`Rule::to_json`] gives it.
+    pub fn source_json(&self) -> Option<Value> {
+        self.source.map(Rule::to_json)
+    }
+
+    /// [`Question::to_dict`] with the default's `source` beside its `basis`: the document the
+    /// command line and `serve` give.
+    pub fn to_traced_dict(&self) -> Value {
+        let mut out = self.to_dict();
+        if let Some(source) = self.source_json() {
+            out["source"] = source;
+        }
+        out
+    }
+
+    /// [`Question::to_traced_dict`] when `sources` is asked for, else [`Question::to_dict`].
+    pub fn to_dict_with(&self, sources: bool) -> Value {
+        if sources {
+            self.to_traced_dict()
+        } else {
+            self.to_dict()
+        }
+    }
+
+    /// A short name for the question, fit for a row or a message ("Other notes", "Coating",
+    /// "Datum C", "6× Ø6.6 holes position"): no question mark and no input hint (#217).
+    pub fn label(&self) -> String {
+        let (kind, _) = self.id.split_once(':').unwrap_or((&self.id, ""));
+        let title = self.title.as_deref().unwrap_or(&self.prompt);
+        let named = |what: &str| format!("{title} {what}");
+        match kind {
+            "part.material" => "Material".into(),
+            "part.process" => "Process".into(),
+            crate::units::UNITS => "Drawing units".into(),
+            crate::units::STANDARD => "Dimensioning standard".into(),
+            "part.general_tolerance" => "General tolerance".into(),
+            "part.locating" => "Holes located by".into(),
+            "part.surface_finish" => "Surface finish".into(),
+            "part.coating" => "Coating".into(),
+            "part.heat_treatment" => "Heat treatment".into(),
+            "part.edges" => "Edges".into(),
+            "part.notes" => "Other notes".into(),
+            "bom.make_buy" => "Made or bought".into(),
+            "bom.optional" => "Optional item".into(),
+            "hole.function" | "diameter.fit" => title.to_string(),
+            "hole.position" => named("position"),
+            "hole.location" => named("location"),
+            "hole.frame" => named("datum frame"),
+            "hole.full_thread" => named("full thread depth"),
+            records::GENERAL_SIZES => format!("General sizes: {title}"),
+            "diameter.runout" => named("runout"),
+            "length" | "location" if general_rows::is_id(&self.id) => {
+                self.prompt.trim_end_matches('?').to_string()
+            }
+            _ => {
+                if let Some(rest) = kind.strip_prefix("datum.") {
+                    let (letter, control) = rest.split_once('.').unwrap_or((rest, ""));
+                    return match (control, self.characteristic) {
+                        ("", _) => format!("Datum {letter}"),
+                        (_, Some(c)) => format!(
+                            "Datum {letter} {}",
+                            serde_json::to_value(c)
+                                .ok()
+                                .and_then(|v| v.as_str().map(str::to_string))
+                                .unwrap_or_else(|| control.to_string())
+                        ),
+                        _ => format!("Datum {letter} {control}"),
+                    };
+                }
+                if let Some(key) = kind.strip_prefix("part.").or(kind.strip_prefix("bom.")) {
+                    let words = key.replace('_', " ");
+                    let mut chars = words.chars();
+                    return chars
+                        .next()
+                        .map(|c| c.to_uppercase().chain(chars).collect())
+                        .unwrap_or_default();
+                }
+                title.to_string()
+            }
         }
     }
 
     /// Additive presentation record for clients that must not parse the prompt.
     /// `to_dict` retains the Python-compatible document for existing callers.
     pub fn to_presented_dict(&self) -> Value {
-        let mut out = self.to_dict();
+        let mut out = self.to_traced_dict();
+        out["label"] = Value::from(self.label());
         if let Some(title) = &self.title {
             // to_dict() constructs an object; Value writes add string keys without bounds checks.
             out["title"] = Value::from(title.as_str());
@@ -261,7 +380,7 @@ impl Question {
             ("default", self.default.clone().unwrap_or(Value::Null)),
             ("why", Value::from(self.why.as_str())),
         ]);
-        if self.id.starts_with("bom.") {
+        if self.id.starts_with("bom.") || crate::units::is_choice(&self.id) {
             out.insert("optional".into(), Value::Bool(true));
         }
         if !self.options.is_empty() {
@@ -299,7 +418,7 @@ impl Question {
 }
 
 /// What the answers amount to: the part's settings, its datums and its requirements, each
-/// a JSON object with specify-core's keys in its order; and the dimensions the general
+/// a JSON object with specify-pmi's keys in its order; and the dimensions the general
 /// tolerance covers (listed for inspection, and written with their nominal alone).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Intent {
@@ -310,6 +429,8 @@ pub struct Intent {
     pub datums: Vec<Map<String, Value>>,
     pub requirements: Vec<Map<String, Value>>,
     pub general: Vec<Map<String, Value>>,
+    /// Explicit accept-all provenance accompanying a legacy general-dimension block.
+    pub accept_defaults: bool,
 }
 
 impl Intent {
@@ -323,6 +444,7 @@ impl Intent {
             datums: Vec::new(),
             requirements: Vec::new(),
             general: Vec::new(),
+            accept_defaults: false,
         }
     }
 
@@ -330,7 +452,7 @@ impl Intent {
         let maps = |items: &[Map<String, Value>]| {
             Value::Array(items.iter().cloned().map(Value::Object).collect())
         };
-        Value::Object(object([
+        let mut data = object([
             ("schema", Value::from(self.schema)),
             ("rules_version", Value::from(self.rules_version)),
             ("binding", self.binding.clone()),
@@ -338,7 +460,11 @@ impl Intent {
             ("datums", maps(&self.datums)),
             ("requirements", maps(&self.requirements)),
             ("general", maps(&self.general)),
-        ]))
+        ]);
+        if self.accept_defaults {
+            data.insert("accept_defaults".into(), Value::Bool(true));
+        }
+        Value::Object(data)
     }
 
     /// An intent from its JSON, refusing any schema but 1 with Python's message. Absent parts
@@ -392,6 +518,7 @@ impl Intent {
             datums: list("datums")?,
             requirements: list("requirements")?,
             general: list("general")?,
+            accept_defaults: data.get("accept_defaults") == Some(&Value::Bool(true)),
         })
     }
 }
@@ -406,7 +533,11 @@ impl Intent {
 /// in ± mode and when every feature uses the general tolerance. Datums the person changes
 /// or removes remain questions; a file's own frame is retained.
 pub fn questions(analysis: &Value, answers: &Map<String, Value>) -> Result<Vec<Question>> {
-    questions_in(&Ctx::new(analysis)?, answers)
+    carry_review(
+        analysis,
+        questions_in(&Ctx::new(analysis)?, answers)?,
+        answers,
+    )
 }
 
 /// `_questions` with the letters to `propose` given, for tests of the proposal itself.
@@ -415,12 +546,620 @@ pub fn questions_proposing(
     answers: &Map<String, Value>,
     propose: &str,
 ) -> Result<Vec<Question>> {
-    all_questions(&Ctx::new(analysis)?, answers, propose)
+    carry_review(
+        analysis,
+        all_questions(&Ctx::new(analysis)?, answers, propose)?,
+        answers,
+    )
+}
+
+// Presentation removes a blocked suggestion without changing the internal hypothetical
+// questions used to compute prospective diagnostics. Applying defaults still checks the
+// carry block independently, before any default is accepted.
+fn carry_review(
+    analysis: &Value,
+    mut questions: Vec<Question>,
+    answers: &Map<String, Value>,
+) -> Result<Vec<Question>> {
+    crate::answer_file::validate(answers).map_err(Error::Invalid)?;
+    for q in &mut questions {
+        let block = crate::answer_file::block_reason(answers, &q.id)
+            .map(|r| format!("carried answer could not be applied: {r}"))
+            .or_else(|| {
+                unresolved_block_for(analysis, q, answers).map(|(u_id, r)| {
+                    if u_id == q.id {
+                        format!("saved answer could not be applied: {r}")
+                    } else {
+                        format!("saved answer {u_id} could not be applied: {r}")
+                    }
+                })
+            });
+        if let Some(reason) = block {
+            q.default = None;
+            q.attention = "required";
+            q.reason = reason;
+            q.basis.clear();
+            q.source = None;
+        }
+    }
+    Ok(questions)
+}
+
+/// Whether `u_id` (an entry in `analysis.resume.unresolved`) pertains to question `q` by
+/// exact ID, `Question.follows`, or (`kind` + `Question.parts`).
+pub(crate) fn unresolved_matches_question(u_id: &str, q: &Question) -> bool {
+    if u_id == q.id || q.follows.as_deref() == Some(u_id) {
+        return true;
+    }
+    let (Some((u_kind, u_feat)), Some((q_kind, q_feat))) = (
+        crate::resume::answer_feature(u_id),
+        crate::resume::answer_feature(&q.id),
+    ) else {
+        return false;
+    };
+    u_kind == q_kind && (q_feat == u_feat || q.parts.iter().any(|(p, _)| p == u_feat))
+}
+
+enum GeneralMatch {
+    Exact(String),
+    Ambiguous(Vec<String>),
+    Uncertain,
+}
+
+fn general_unresolved_match(
+    analysis: &Value,
+    u_id: &str,
+    u_reason: &str,
+    answers: &Map<String, Value>,
+) -> GeneralMatch {
+    if analysis.get("resume_warning").is_some()
+        || u_reason.contains("part has changed")
+        || u_reason.contains("cannot be matched")
+    {
+        return GeneralMatch::Uncertain;
+    }
+    let Some(old) = general_rows::measured(u_id) else {
+        return GeneralMatch::Uncertain;
+    };
+    let mut base = analysis["resume"]["answers"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    base.extend(answers.clone());
+    let (bare, given_map) = crate::feature_table::set_aside(analysis, &base);
+    let mut matched = Vec::new();
+    for (a, ans) in [(&bare, &given_map), (analysis, &base)] {
+        if !matched.is_empty() {
+            break;
+        }
+        if let Ok(ctx) = Ctx::new(a) {
+            for s in dimension_suggestions(&ctx, ans) {
+                if (s.question.id == u_id || general_rows::measures_same(&ctx, &old, &s))
+                    && !matched.contains(&s.question.id)
+                {
+                    matched.push(s.question.id);
+                }
+            }
+        }
+    }
+    match matched.len() {
+        1 => GeneralMatch::Exact(matched.pop().unwrap()),
+        0 => GeneralMatch::Uncertain,
+        _ => GeneralMatch::Ambiguous(matched),
+    }
+}
+
+fn unresolved_blocks_id(
+    analysis: &Value,
+    u_id: &str,
+    u_reason: &str,
+    q: &Question,
+    answers: &Map<String, Value>,
+) -> bool {
+    if general_rows::is_id(u_id) {
+        if !general_rows::is_id(&q.id) || u_id.starts_with("length:") != q.id.starts_with("length:")
+        {
+            return false;
+        }
+        return match general_unresolved_match(analysis, u_id, u_reason, answers) {
+            GeneralMatch::Exact(target) => q.id == target,
+            GeneralMatch::Ambiguous(targets) => targets.contains(&q.id),
+            GeneralMatch::Uncertain => true,
+        };
+    }
+    unresolved_matches_question(u_id, q)
+}
+
+/// First unanswered `analysis.resume.unresolved` entry blocking `q` (`(saved_id, reason)`).
+pub(crate) fn unresolved_block_for<'a>(
+    analysis: &'a Value,
+    q: &Question,
+    answers: &Map<String, Value>,
+) -> Option<(&'a str, &'a str)> {
+    if given(q, answers).is_some() {
+        return None;
+    }
+    analysis["resume"]["unresolved"]
+        .as_array()?
+        .iter()
+        .find_map(|u| {
+            let (u_id, reason) = (u["id"].as_str()?, u["reason"].as_str()?);
+            (!answers.contains_key(u_id)
+                && unresolved_blocks_id(analysis, u_id, reason, q, answers))
+            .then_some((u_id, reason))
+        })
+}
+
+pub(crate) fn unresolved_blocking_row(
+    analysis: &Value,
+    row_id: &str,
+) -> Vec<(String, Value, String)> {
+    let Some(entries) = analysis["resume"]["unresolved"].as_array() else {
+        return Vec::new();
+    };
+    let resumed = analysis["resume"]["answers"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let (bare, given_map) = crate::feature_table::set_aside(analysis, &resumed);
+    let row_q = Ctx::new(&bare)
+        .ok()
+        .and_then(|ctx| {
+            settled(&ctx, &given_map)
+                .map(|(_, qs)| qs)
+                .or_else(|_| ordinary_questions_in(&ctx, &given_map))
+                .ok()
+        })
+        .and_then(|qs| qs.into_iter().find(|q| q.id == row_id))
+        .unwrap_or_else(|| Question::new(row_id.to_string(), "choice", String::new(), Vec::new()));
+    entries
+        .iter()
+        .filter_map(|u| {
+            let (u_id, reason) = (u["id"].as_str()?, u["reason"].as_str()?);
+            unresolved_blocks_id(analysis, u_id, reason, &row_q, &resumed)
+                .then(|| (u_id.to_string(), u["answer"].clone(), reason.to_string()))
+        })
+        .collect()
+}
+
+pub(crate) fn unresolved_carry_reason(analysis: &Value, row_id: &str) -> Option<String> {
+    let hits: Vec<String> = unresolved_blocking_row(analysis, row_id)
+        .into_iter()
+        .map(|(id, val, why)| format!("{id} ({}): {why}", crate::choices::short_repr(&val, 6)))
+        .collect();
+    (!hits.is_empty()).then(|| {
+        format!(
+            "the new file has an unresolved saved answer ({})",
+            hits.join("; ")
+        )
+    })
+}
+
+pub(crate) fn has_unresolved_id(analysis: &Value, id: &str) -> bool {
+    analysis["resume"]["unresolved"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|u| u["id"].as_str() == Some(id)))
+}
+
+pub(crate) fn settles_unresolved(analysis: &Value, id: &str) -> bool {
+    let Some(list) = analysis["resume"]["unresolved"].as_array() else {
+        return false;
+    };
+    let answered = BTreeSet::from([id.to_string()]);
+    let context = analysis["resume"]["answers"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    list.iter()
+        .filter_map(|u| u["id"].as_str())
+        .any(|u_id| unresolved_id_resolved_by(analysis, u_id, &answered, &context))
+}
+
+/// Whether the unresolved saved answer `u_id` has been answered again by `answered`.
+pub(crate) fn unresolved_id_resolved_by(
+    analysis: &Value,
+    u_id: &str,
+    answered: &BTreeSet<String>,
+    context_answers: &Map<String, Value>,
+) -> bool {
+    if answered.contains(u_id) || answered.is_empty() {
+        return answered.contains(u_id);
+    }
+    if general_rows::is_id(u_id) {
+        let reason = analysis["resume"]["unresolved"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|u| u["id"].as_str() == Some(u_id))
+            .and_then(|u| u["reason"].as_str())
+            .unwrap_or_default();
+        return matches!(
+            general_unresolved_match(analysis, u_id, reason, context_answers),
+            GeneralMatch::Exact(target) if answered.contains(&target)
+        );
+    }
+    let (bare, given_map) = crate::feature_table::set_aside(analysis, context_answers);
+    let mut matching = BTreeSet::new();
+    if let Ok(bare_ctx) = Ctx::new(&bare) {
+        let qs = settled(&bare_ctx, &given_map)
+            .map(|(_, qs)| qs)
+            .or_else(|_| ordinary_questions_in(&bare_ctx, &given_map))
+            .unwrap_or_default();
+        for q in qs {
+            if unresolved_matches_question(u_id, &q) {
+                matching.insert(q.id);
+            }
+        }
+    }
+    for q in Ctx::new(analysis)
+        .and_then(|ctx| questions_in(&ctx, context_answers))
+        .unwrap_or_default()
+    {
+        if unresolved_matches_question(u_id, &q) {
+            matching.insert(q.id);
+        }
+    }
+    !matching.is_empty() && matching.iter().all(|qid| answered.contains(qid))
+}
+
+pub(crate) struct TwinRekey {
+    pub answers: Map<String, Value>,
+    pub followed: Vec<Followed>,
+    pub unresolved: Vec<crate::resume::UnresolvedAnswer>,
+}
+
+/// Re-key saved feature answers whose twin group changed leader (`Question.parts` + kind),
+/// refusing to guess when multiple questions match or multiple saved answers collide.
+pub(crate) fn rekey_twin_answers(
+    analysis: &Value,
+    table: &crate::feature_table::FeatureTable,
+    answers: &Map<String, Value>,
+    existing_unresolved: &[crate::resume::UnresolvedAnswer],
+    nothing: &BTreeSet<String>,
+) -> Result<TwinRekey> {
+    if !answers
+        .keys()
+        .any(|id| crate::resume::answer_feature(id).is_some())
+    {
+        return Ok(TwinRekey {
+            answers: answers.clone(),
+            followed: Vec::new(),
+            unresolved: Vec::new(),
+        });
+    }
+    let storable = |id: &str, v: &Value| {
+        id.starts_with('_')
+            || id.starts_with("bom.")
+            || !crate::feature_table::is_requirement(id)
+            || crate::feature_table::leaves_nothing(v)
+            || nothing.contains(id)
+    };
+    let stated: BTreeSet<&str> = table
+        .rows
+        .iter()
+        .filter(|r| r.state == crate::feature_table::State::Stated)
+        .map(|r| r.id.as_str())
+        .collect();
+    let (mut current, mut followed, mut unresolved) =
+        (answers.clone(), Vec::<Followed>::new(), Vec::new());
+    for _ in 0..2 {
+        let (bare, given_map) = crate::feature_table::set_aside(analysis, &current);
+        let bare_ctx = Ctx::new(&bare)?;
+        let qs = settled(&bare_ctx, &given_map)
+            .map(|(_, qs)| qs)
+            .or_else(|_| ordinary_questions_in(&bare_ctx, &given_map))?;
+        let all_targets: BTreeSet<String> = qs
+            .iter()
+            .flat_map(|q| {
+                q.feature
+                    .iter()
+                    .cloned()
+                    .chain(q.parts.iter().map(|(p, _)| p.clone()))
+            })
+            .collect();
+        let combined_unresolved: Vec<_> = existing_unresolved
+            .iter()
+            .chain(&unresolved)
+            .cloned()
+            .collect();
+        let (next, step_followed, step_unresolved) = rekey_twins_against(
+            &current,
+            &qs,
+            &all_targets,
+            &stated,
+            &combined_unresolved,
+            &storable,
+        );
+        if step_followed.is_empty() && step_unresolved.is_empty() {
+            break;
+        }
+        let moved = !step_followed.is_empty();
+        for f in step_followed {
+            if let Some(prev) = followed.iter_mut().find(|p| p.to == f.from) {
+                prev.to = f.to;
+            } else {
+                followed.push(f);
+            }
+        }
+        unresolved.extend(step_unresolved);
+        current = next;
+        if !moved {
+            break;
+        }
+    }
+    Ok(TwinRekey {
+        answers: current,
+        followed,
+        unresolved,
+    })
+}
+
+fn rekey_twins_against(
+    answers: &Map<String, Value>,
+    qs: &[Question],
+    all_targets: &BTreeSet<String>,
+    stated: &BTreeSet<&str>,
+    existing_unresolved: &[crate::resume::UnresolvedAnswer],
+    storable: &dyn Fn(&str, &Value) -> bool,
+) -> (
+    Map<String, Value>,
+    Vec<Followed>,
+    Vec<crate::resume::UnresolvedAnswer>,
+) {
+    use crate::resume::unresolved_item;
+    let mut passthrough = BTreeSet::new();
+    let mut proposals: BTreeMap<String, Vec<(String, Value, bool)>> = BTreeMap::new();
+    let mut unresolved = Vec::new();
+    for (id, value) in answers {
+        let Some((kind, feat)) =
+            crate::resume::answer_feature(id).filter(|(k, _)| *k != records::GENERAL_SIZES)
+        else {
+            passthrough.insert(id.clone());
+            continue;
+        };
+        let is_storable = storable(id, value);
+        let mut matches: Vec<&str> = Vec::new();
+        for q in qs {
+            if crate::resume::answer_feature(&q.id).map(|(k, _)| k) == Some(kind)
+                && (q.id == *id || q.parts.iter().any(|(p, _)| p == feat))
+                && !matches.contains(&q.id.as_str())
+            {
+                matches.push(q.id.as_str());
+            }
+        }
+        match matches.as_slice() {
+            [target] if !is_storable && stated.contains(target) => {
+                passthrough.insert(id.clone());
+            }
+            [target] => proposals.entry((*target).to_string()).or_default().push((
+                id.clone(),
+                value.clone(),
+                is_storable,
+            )),
+            [] if !is_storable || all_targets.contains(feat) => {
+                passthrough.insert(id.clone());
+            }
+            [] => unresolved.push(unresolved_item(
+                id.clone(),
+                value.clone(),
+                format!("no question on this part asks {kind} for {feat}"),
+            )),
+            _ => unresolved.push(unresolved_item(
+                id.clone(),
+                value.clone(),
+                format!(
+                    "matches multiple questions ({}); review required",
+                    matches.join(", ")
+                ),
+            )),
+        }
+    }
+    let (mut mapped, mut followed) = (BTreeMap::new(), Vec::new());
+    for (target, entries) in proposals {
+        let collides_with_listed = qs.iter().find(|q| q.id == target).is_some_and(|q| {
+            existing_unresolved
+                .iter()
+                .any(|u| unresolved_matches_question(&u.id, q))
+        });
+        match entries.as_slice() {
+            _ if collides_with_listed => {
+                let reason = format!("multiple saved answers map to {target}; review required");
+                for (orig_id, value, _) in entries {
+                    unresolved.push(unresolved_item(orig_id, value, reason.clone()));
+                }
+            }
+            [(orig_id, _, true)] => {
+                if orig_id != &target {
+                    followed.push(Followed {
+                        from: orig_id.clone(),
+                        to: target.clone(),
+                    });
+                }
+                mapped.insert(orig_id.clone(), target);
+            }
+            [(orig_id, _, false)] => {
+                mapped.insert(orig_id.clone(), orig_id.clone());
+            }
+            _ if entries.iter().any(|(_, _, s)| *s) => {
+                let reason = format!("multiple saved answers map to {target}; review required");
+                for (orig_id, value, _) in entries {
+                    unresolved.push(unresolved_item(orig_id, value, reason.clone()));
+                }
+            }
+            _ => {
+                for (k, _, _) in entries {
+                    mapped.insert(k.clone(), k);
+                }
+            }
+        }
+    }
+    let mut next = Map::new();
+    for (id, value) in answers {
+        if passthrough.contains(id) {
+            next.insert(id.clone(), value.clone());
+        } else if let Some(new_id) = mapped.remove(id) {
+            next.insert(new_id, value.clone());
+        }
+    }
+    (next, followed, unresolved)
 }
 
 pub(crate) fn questions_in(ctx: &Ctx<'_>, answers: &Map<String, Value>) -> Result<Vec<Question>> {
+    interview(ctx, answers).map(|(questions, _)| questions)
+}
+
+/// The interview and the measurement plans behind its separate dimension questions.
+pub(crate) fn questions_with_measurements(
+    analysis: &Value,
+    answers: &Map<String, Value>,
+) -> Result<(Vec<Question>, Vec<general_rows::Suggestion>)> {
+    let (questions, measurements) = interview(&Ctx::new(analysis)?, answers)?;
+    Ok((carry_review(analysis, questions, answers)?, measurements))
+}
+
+fn interview(
+    ctx: &Ctx<'_>,
+    answers: &Map<String, Value>,
+) -> Result<(Vec<Question>, Vec<general_rows::Suggestion>)> {
+    let mut questions = ordinary_questions_in(ctx, answers)?;
+    let (measurements, sizes) = planned_questions(ctx, answers);
+    questions.extend(measurements.iter().map(|s| s.question.clone()));
+    questions.extend(sizes);
+    Ok((questions, measurements))
+}
+
+/// [`dimension_suggestions`], and the `hole.general_sizes` rows the same plan offers (#451).
+pub(crate) fn planned_questions(
+    ctx: &Ctx<'_>,
+    answers: &Map<String, Value>,
+) -> (Vec<general_rows::Suggestion>, Vec<Question>) {
+    let Ok((defaults, qs)) = settled(ctx, answers) else {
+        return (Vec::new(), Vec::new());
+    };
+    let (suggestions, _, sizes) = planned_dimensions(ctx, &defaults, &qs);
+    (suggestions, sizes)
+}
+
+pub(crate) fn ordinary_questions_in(
+    ctx: &Ctx<'_>,
+    answers: &Map<String, Value>,
+) -> Result<Vec<Question>> {
     let cited: String = extras::cited(answers)?.into_iter().collect();
     all_questions(ctx, answers, &format!("ABC{cited}"))
+}
+
+/// Plan the suggestions with the ordinary questions' defaults, without treating them as
+/// approved. An incomplete ordinary answer can still be reviewed while there is no plan.
+pub(crate) fn dimension_suggestions(
+    ctx: &Ctx<'_>,
+    answers: &Map<String, Value>,
+) -> Vec<general_rows::Suggestion> {
+    let Ok((defaults, qs)) = settled(ctx, answers) else {
+        return Vec::new();
+    };
+    dimensions_with_defaults(ctx, &defaults, &qs)
+}
+
+fn dimensions_with_defaults(
+    ctx: &Ctx<'_>,
+    defaults: &Map<String, Value>,
+    qs: &[Question],
+) -> Vec<general_rows::Suggestion> {
+    planned_dimensions(ctx, defaults, qs).0
+}
+
+/// The separate dimension questions, each saved answer to a row re-planned from a moved
+/// reference following it ([`Question::follows`]), the saved answers that could not follow,
+/// with why, and the `hole.general_sizes` rows (#451).
+fn planned_dimensions(
+    ctx: &Ctx<'_>,
+    defaults: &Map<String, Value>,
+    qs: &[Question],
+) -> (
+    Vec<general_rows::Suggestion>,
+    Vec<(String, String)>,
+    Vec<Question>,
+) {
+    let Ok(intent) = raw_intent(ctx, defaults, qs, IntentMode::Suggestions) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let sizes = general_sizes::questions(ctx, &intent);
+    let mut suggestions = general_rows::suggestions(ctx, &intent, &general_rows::Owners::new(qs));
+    let stated = ctx.table_stated();
+    suggestions.retain(|s| !stated.contains(s.question.id.as_str()));
+    let unfollowed = general_rows::follow(ctx, &intent.general, &mut suggestions, defaults);
+    (suggestions, unfollowed, sizes)
+}
+
+/// A saved general-row answer moved to the row that now measures what it measured
+/// ([`Question::follows`]): `from` its old id `to` the new one.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Followed {
+    pub from: String,
+    pub to: String,
+}
+
+/// `answers` with each general-row answer re-keyed to the row that measures what it measured
+/// once its reference moved (a datum given to another face, a reference plane grown by a
+/// coplanar face), in that row's terms: an approval is the row's own text ("30 ±0.2 from B"),
+/// a "none" stays none. An approval on an unchanged id that names the reference as it was
+/// called before ("60 ±0.3 from B" once B is elsewhere) is re-expressed too. Every other answer,
+/// and one that could not follow (reported as `unasked`), is as given, in its place. With the
+/// moves made, so a caller keeps the new ids (a host's answers, a file's stored ones).
+pub fn followed_answers(
+    analysis: &Value,
+    answers: &Map<String, Value>,
+) -> Result<(Map<String, Value>, Vec<Followed>)> {
+    if !answers.keys().any(|id| general_rows::is_id(id)) {
+        return Ok((answers.clone(), Vec::new()));
+    }
+    let ctx = Ctx::new(analysis)?;
+    let mut moved: BTreeMap<String, (String, Value)> = BTreeMap::new();
+    let mut restated: BTreeMap<String, Value> = BTreeMap::new();
+    for s in dimension_suggestions(&ctx, answers) {
+        let q = s.question;
+        let Some(default) = q.default else { continue };
+        if let Some(old) = q.follows.filter(|_| !answers.contains_key(&q.id))
+            && let Some(value) = answers.get(&old)
+        {
+            let value = if crate::feature_table::is_none_value(value) {
+                value.clone()
+            } else if general_rows::measure_text(value).is_some() {
+                default
+            } else {
+                continue;
+            };
+            moved.insert(old, (q.id, value));
+        } else if let Some(value) = answers.get(&q.id)
+            && *value != default
+            && general_rows::measure_text(value).is_some()
+            && general_rows::measure_text(value) == general_rows::measure_text(&default)
+        {
+            restated.insert(q.id, default);
+        }
+    }
+    let mut out = Map::new();
+    let mut followed = Vec::new();
+    for (id, value) in answers {
+        if let Some((to, value)) = moved.remove(id) {
+            followed.push(Followed {
+                from: id.clone(),
+                to: to.clone(),
+            });
+            out.insert(to, value);
+        } else {
+            let value = restated.remove(id).unwrap_or_else(|| value.clone());
+            out.insert(id.clone(), value);
+        }
+    }
+    Ok((out, followed))
+}
+
+/// The answer given to `q`: its own, or the saved answer it follows.
+fn given<'a>(q: &Question, answers: &'a Map<String, Value>) -> Option<&'a Value> {
+    answers
+        .get(&q.id)
+        .or_else(|| answers.get(q.follows.as_deref()?))
 }
 
 /// `_answer`: the answer to `qid`, else the default of the question `qid` among `qs`.
@@ -443,10 +1182,52 @@ fn all_questions(
     answers: &Map<String, Value>,
     propose: &str,
 ) -> Result<Vec<Question>> {
+    let mut out = every_question(ctx, answers, propose)?;
+    // ADR P11: with the file's feature table, a question is asked for each feature-and-kind
+    // the file does not state (a gap, or decided none), and only for those.
+    let stated = ctx.table_stated();
+    if !stated.is_empty() {
+        out.retain(|q| !stated.contains(q.id.as_str()));
+    }
+    Ok(out)
+}
+
+/// The questions, with a turned part's shoulder B proposed only while something cites it
+/// (`datums::shoulder_uncited`): asked with B, then again without it when nothing does.
+fn every_question(
+    ctx: &Ctx<'_>,
+    answers: &Map<String, Value>,
+    propose: &str,
+) -> Result<Vec<Question>> {
+    let out = asked_questions(ctx, answers, propose, false)?;
+    if !datums::shoulder_uncited(ctx, answers, &out)? {
+        return Ok(out);
+    }
+    asked_questions(ctx, answers, propose, true)
+}
+
+fn asked_questions(
+    ctx: &Ctx<'_>,
+    answers: &Map<String, Value>,
+    propose: &str,
+    uncited_shoulder: bool,
+) -> Result<Vec<Question>> {
+    // Every front end reaches the rules here: an ID no question can have is refused, never
+    // ignored (#126).
+    crate::input::ids(answers).map_err(|e| Error::Invalid(e.to_string()))?;
+    // D11 (#126): an answer on a feature the part does not have names nothing: it refuses the
+    // whole list, named with its reason, rather than being ignored.
+    crate::input::feature_ids(ctx.analysis.get("features"), answers)
+        .map_err(|e| Error::Invalid(e.to_string()))?;
     if let Some(notes) = answers.get("part.notes") {
         note_strings(notes)?;
     }
-    let mut out = part_questions();
+    // An answer only another process offers lapses (see `unasked`).
+    let kept = crate::process::without_lapsed(ctx, answers);
+    let answers: &Map<String, Value> = &kept;
+    // How the part is made sets the defaults below; machined unless answered or stated.
+    let process = crate::process::current(ctx, answers);
+    let mut out = part_questions_for(process);
     out.extend(crate::bom::questions(ctx.analysis));
     // A file with its own datums locates by them; the choice is for a bare part.
     if ctx.in_file.is_empty()
@@ -455,15 +1236,31 @@ fn all_questions(
             .iter()
             .any(|f| f.family == "holes" || f.family == "hole_patterns")
     {
+        let (default, basis, source) = if crate::process::locates_by_dimensions(process) {
+            (
+                LOCATING[1],
+                format!(
+                    "± dimensions, as a {process} part's holes are usually located on the \
+                     drawing; choose position tolerances where they must line up."
+                ),
+                &sources::LOCATING_DIMENSIONS,
+            )
+        } else {
+            (
+                LOCATING[0],
+                "Position tolerances, as holes usually take parts that must line up.".to_string(),
+                &sources::LOCATING_POSITION,
+            )
+        };
         out.push(Question {
-            default: Some(Value::from(LOCATING[0])),
+            default: Some(Value::from(default)),
             options: LOCATING.map(String::from).to_vec(),
             why: "Position tolerances locate each hole from datums, for parts that must fit \
                   together. ± dimensions locate them on the drawing under the general \
                   tolerance. In both modes, datums say where the part is measured from."
                 .to_string(),
-            basis: "Position tolerances, as holes usually take parts that must line up."
-                .to_string(),
+            basis,
+            source: Some(source),
             ..Question::new(
                 "part.locating".into(),
                 "choice",
@@ -491,7 +1288,7 @@ fn all_questions(
     for (key, extra) in extras::given(answers) {
         extras::check(key, extra, &ctx.faces)?;
     }
-    let asked_datums = datums::datum_questions(ctx, answers, propose)?;
+    let asked_datums = datums::datum_questions(ctx, answers, propose, uncited_shoulder)?;
     let datums = datums::chosen_datums(ctx, answers, &asked_datums)?;
     let mut controls = Vec::new();
     for letter in datums.letters() {
@@ -506,22 +1303,24 @@ fn all_questions(
         Vec::new()
     };
     let located = |hole: &Feature<'_>| -> Result<Vec<String>> {
-        let bores = bores_of(hole, &ctx.faces)?;
-        if !by_position || bores.iter().any(|i| ctx.positioned.contains(i)) {
+        let bores = bores_of(hole)?;
+        if !by_position || (!ctx.has_table() && bores.iter().any(|i| ctx.positioned.contains(i))) {
             return Ok(Vec::new());
         }
         // ISO 1101 diametral position with zero nominal offset controls the hole's
         // median line in a cylindrical zone coaxial with A. The shoulder does not
         // constrain that zone; keep B for axial dimensions and other features.
         if datums::datum_of(&bores, &datums).is_none()
-            && datums::turned_axis(ctx, answers)?.is_some()
+            && datums::turned_seat(ctx, answers)?.is_some()
             && datums::axis_locates(&bores, &datums, &ctx.faces)?
         {
             return Ok(vec!["A".to_string()]);
         }
         Ok(datums::hole_frames(&bores, &datums, &controls, &frames))
     };
-    let covered = |ids: &[i64]| ids.iter().any(|i| ctx.covered.contains(i));
+    // With the file's feature table, a feature is asked per kind (`all_questions`), never left
+    // out whole because the file states one of its requirements.
+    let covered = |ids: &[i64]| !ctx.has_table() && ids.iter().any(|i| ctx.covered.contains(i));
 
     let pattern_members: BTreeSet<&str> = ctx
         .features
@@ -536,7 +1335,7 @@ fn all_questions(
     for feature in &ctx.features {
         match feature.family {
             "holes" if !pattern_members.contains(feature.id) => {
-                if covered(&bores_of(feature, &ctx.faces)?) {
+                if covered(&bores_of(feature)?) {
                     continue;
                 }
                 holes.push((holes::Target::of(feature)?, feature, located(feature)?));
@@ -551,7 +1350,7 @@ fn all_questions(
                 // its "4X Ø25" to one hole.
                 let mut any_covered = false;
                 for m in &members {
-                    if covered(&bores_of(m, &ctx.faces)?) {
+                    if covered(&bores_of(m)?) {
                         any_covered = true;
                         break;
                     }
@@ -562,7 +1361,7 @@ fn all_questions(
                 // A member chosen as a datum leaves its set and is asked about on its own.
                 let mut rest = Vec::new();
                 for &m in &members {
-                    if datums::datum_of(&bores_of(m, &ctx.faces)?, &datums).is_some() {
+                    if datums::datum_of(&bores_of(m)?, &datums).is_some() {
                         holes.push((holes::Target::of(m)?, m, located(m)?));
                     } else {
                         rest.push(m);
@@ -582,10 +1381,7 @@ fn all_questions(
                 };
                 let mut positions = false;
                 for m in &rest {
-                    if bores_of(m, &ctx.faces)?
-                        .iter()
-                        .any(|i| ctx.positioned.contains(i))
-                    {
+                    if !ctx.has_table() && bores_of(m)?.iter().any(|i| ctx.positioned.contains(i)) {
                         positions = true;
                         break;
                     }
@@ -604,14 +1400,13 @@ fn all_questions(
 
     let mut keys = Vec::with_capacity(holes.len());
     for (target, hole, frames) in &holes {
-        keys.push(holes::hole_key(target, hole, frames, &ctx.faces, &datums)?);
+        keys.push(holes::hole_key(target, hole, frames, &datums)?);
     }
     for group in same(&holes, &keys) {
         // same() creates groups with one item and only appends, so every group is nonempty.
         let (target, hole, located_frames) = group[0];
         let mut target = target.clone();
         if group.len() > 1 {
-            let diameter = hole.number("diameter")?;
             let mut faces = Vec::new();
             let mut members = Vec::new();
             let mut parts = Vec::new();
@@ -622,7 +1417,7 @@ fn all_questions(
                 } else {
                     members.extend_from_slice(&t.members);
                 }
-                parts.push((t.id.to_string(), bores(&t.faces, diameter, &ctx.faces)?));
+                parts.push((t.id.to_string(), holes::target_bores(t, ctx)?));
             }
             target = holes::Target {
                 faces,
@@ -644,6 +1439,7 @@ fn all_questions(
             answers,
             located_frames,
             planes.as_deref(),
+            process,
         )?);
     }
 
@@ -688,25 +1484,86 @@ fn all_questions(
     }
     // Keep dependent depth edits after the existing questions, preserving their order.
     out.sort_by_key(|q| q.id.starts_with("hole.full_thread:"));
-    out.into_iter().map(|q| reviewed(q, &ctx.faces)).collect()
+    out.extend(crate::units::questions(ctx.analysis, answers)?);
+    // Keep the process as the last ordinary question, before the measurement approvals.
+    if let Some(q) = crate::process::question(ctx, answers) {
+        if let Some(value) = answers.get(&q.id) {
+            choices::check(&q.id, value, &q.options, None, None)?;
+        }
+        out.push(q);
+    }
+    // Add fillet rows here when quiddity #341 supplies radius groups.
+    out.into_iter().map(|q| reviewed(q, ctx)).collect()
 }
 
-/// The material, general tolerance and notes questions.
+/// The material, general tolerance and notes questions of a machined part.
 pub(crate) fn part_questions() -> Vec<Question> {
-    let choice =
-        |id: &str, prompt: &str, default: &str, options: &[&str], why: &str, basis: &str| {
-            Question {
-                default: Some(Value::from(default)),
-                options: options.iter().map(|o| o.to_string()).collect(),
-                why: why.to_string(),
-                basis: basis.to_string(),
-                ..Question::new(id.into(), "choice", prompt.into(), Vec::new())
+    part_questions_for(crate::process::MACHINED)
+}
+
+/// The material, general tolerance and notes questions of a part made by `process`: a
+/// printed part's general tolerance defaults to the process's ± figures, and what the process
+/// does not ask (roughness, edges, coating) is left out. A machined part's are unchanged.
+pub(crate) fn part_questions_for(process: &str) -> Vec<Question> {
+    use crate::process;
+    let mut out = machined_part_questions();
+    if process == process::MACHINED {
+        return out;
+    }
+    out.retain(|q| process::asks(process, q.id.strip_prefix("part.").unwrap_or(&q.id)));
+    for q in &mut out {
+        match q.id.as_str() {
+            "part.general_tolerance" => {
+                if let Some(figure) = process::general_tolerance(process) {
+                    q.options.insert(0, figure.to_string());
+                    q.default = Some(Value::from(figure));
+                    q.basis = format!(
+                        "{figure}, whichever is greater: a common vendor figure for \
+                         {process}, not a standard (none sets general tolerances for 3D \
+                         printing). Check it against the printer, or type your own ± figure."
+                    );
+                    q.attention = "check";
+                    q.reason = q.basis.clone();
+                    q.source = Some(&sources::GENERAL_TOLERANCE_PRINTED);
+                }
             }
-        };
-    let text = |id: &str, prompt: &str, default: Option<&str>, why: &str, suggestions| Question {
+            "part.coating" => q.default = Some(Value::from("None")),
+            "part.edges" if process == process::SHEET_METAL => {
+                q.default = Some(Value::from(EDGES[2]));
+                q.basis = "Deburring the cut edges is the usual note for sheet metal.".into();
+                q.source = Some(&sources::EDGES_SHEET_METAL);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn machined_part_questions() -> Vec<Question> {
+    let choice = |id: &str,
+                  prompt: &str,
+                  default: &str,
+                  options: &[&str],
+                  why: &str,
+                  basis: &str,
+                  source: &'static Rule| Question {
+        default: Some(Value::from(default)),
+        options: options.iter().map(|o| o.to_string()).collect(),
+        why: why.to_string(),
+        basis: basis.to_string(),
+        source: Some(source),
+        ..Question::new(id.into(), "choice", prompt.into(), Vec::new())
+    };
+    let text = |id: &str,
+                prompt: &str,
+                default: Option<&str>,
+                why: &str,
+                suggestions,
+                source: Option<&'static Rule>| Question {
         default: default.map(Value::from),
         why: why.to_string(),
         suggestions,
+        source,
         ..Question::new(id.into(), "text", prompt.into(), Vec::new())
     };
     vec![
@@ -716,6 +1573,7 @@ pub(crate) fn part_questions() -> Vec<Question> {
             None,
             "Every drawing states the material; it also decides what tolerances are sensible.",
             materials::suggestions(),
+            None,
         ),
         choice(
             "part.general_tolerance",
@@ -725,6 +1583,7 @@ pub(crate) fn part_questions() -> Vec<Question> {
             "Covers every dimension without its own tolerance, so most features need no \
              question.",
             "ISO 2768-m (medium) is the usual general tolerance for machined parts.",
+            &sources::GENERAL_TOLERANCE_MACHINED,
         ),
         choice(
             "part.surface_finish",
@@ -734,6 +1593,7 @@ pub(crate) fn part_questions() -> Vec<Question> {
             "Ra 3.2 is ordinary machining; finer costs more. Faces that need better, such as \
              bores and seals, can be given their own.",
             "Ra 3.2 is what ordinary machining gives without extra passes.",
+            &sources::SURFACE_FINISH_MACHINED,
         ),
         text(
             "part.coating",
@@ -741,6 +1601,7 @@ pub(crate) fn part_questions() -> Vec<Question> {
             Some("None (as machined)"),
             "A coating changes the size of every face it covers, and the price.",
             materials::suggested(materials::COATINGS),
+            Some(&sources::COATING_NONE),
         ),
         text(
             "part.heat_treatment",
@@ -748,6 +1609,7 @@ pub(crate) fn part_questions() -> Vec<Question> {
             Some("None"),
             "Hardening is done after machining, and is written on the drawing.",
             materials::suggested(materials::HEAT_TREATMENTS),
+            Some(&sources::HEAT_TREATMENT_NONE),
         ),
         choice(
             "part.edges",
@@ -756,12 +1618,14 @@ pub(crate) fn part_questions() -> Vec<Question> {
             &EDGES,
             "Sharp edges cut hands and chip; a standard note says how far to break them.",
             "Breaking edges to 0.2 is the common standard note.",
+            &sources::EDGES_MACHINED,
         ),
         Question {
             default: Some(Value::Array(Vec::new())),
             why: "Notes about making the part are stored with the model. Drawing-only notes \
                   belong in the drawing specification."
                 .into(),
+            source: Some(&sources::NOTES_NONE),
             ..Question::new(
                 "part.notes".into(),
                 "text_list",
@@ -791,7 +1655,13 @@ fn same<'i, T, K: PartialEq>(items: &'i [T], keys: &[K]) -> Vec<Vec<&'i T>> {
 }
 
 /// `_reviewed`: the question with its attention level; the policy for all questions is here.
-fn reviewed(mut q: Question, faces: &Faces) -> Result<Question> {
+fn reviewed(mut q: Question, ctx: &Ctx<'_>) -> Result<Question> {
+    let faces = &ctx.faces;
+    // The BOM's questions are optional and have no default by design (their proposals are
+    // suggestions), so their own attention stands (`bom::questions`).
+    if q.id.starts_with("bom.") {
+        return Ok(q);
+    }
     let Some(default) = q.default.as_ref() else {
         q.attention = "required";
         return Ok(q);
@@ -831,7 +1701,7 @@ fn reviewed(mut q: Question, faces: &Faces) -> Result<Question> {
             .iter()
             .any(|&i| faces.get(i).is_some_and(|f| f.is_cylinder()))
     {
-        let doubt = datums::datum_a_doubt(faces)?;
+        let doubt = datums::datum_a_doubt(&ctx.candidates);
         if !doubt.is_empty() {
             q.attention = "check";
             q.reason = doubt;
@@ -849,6 +1719,16 @@ fn reviewed(mut q: Question, faces: &Faces) -> Result<Question> {
     Ok(q)
 }
 
+/// The source of each answer among `answers` that is its question's default: question ID to
+/// [`Rule::to_json`]. What a person typed that happens to equal the default is traced too, as
+/// the value is still that rule's.
+pub fn answered_sources(qs: &[Question], answers: &Map<String, Value>) -> Map<String, Value> {
+    qs.iter()
+        .filter(|q| q.default.is_some() && answers.get(&q.id) == q.default.as_ref())
+        .filter_map(|q| Some((q.id.clone(), q.source_json()?)))
+        .collect()
+}
+
 /// Unanswered questions that need answers. Full-thread depth is an optional override of
 /// the manufacturing depth already implied by an answered tap, so it never blocks saving.
 pub fn open_questions<'q>(qs: &'q [Question], answers: &Map<String, Value>) -> Vec<&'q Question> {
@@ -856,18 +1736,55 @@ pub fn open_questions<'q>(qs: &'q [Question], answers: &Map<String, Value>) -> V
         .filter(|q| {
             !q.id.starts_with("hole.full_thread:")
                 && !q.id.starts_with("bom.")
-                && !answers.contains_key(&q.id)
+                && q.id != crate::process::QUESTION
+                && !crate::units::is_choice(&q.id)
+                && given(q, answers).is_none()
+                // ADR P11: a gap whose suggestion writes nothing ("none") is not open: leaving
+                // it and accepting "none" give the same file.
+                && !q
+                    .default
+                    .as_ref()
+                    .is_some_and(crate::feature_table::is_none_value)
         })
         .collect()
 }
 
 /// `answers` plus the default of every unanswered question that has one.
+///
+/// The process is settled first, on its own, as its default changes the others'. A machined
+/// default is what an unanswered part already is, so it is not added (nor stored or written).
 pub fn with_defaults(qs: &[Question], answers: &Map<String, Value>) -> Map<String, Value> {
+    with_defaults_where(qs, answers, |_| false)
+}
+
+fn with_defaults_where(
+    qs: &[Question],
+    answers: &Map<String, Value>,
+    blocked_q: impl Fn(&Question) -> bool,
+) -> Map<String, Value> {
     let mut merged = answers.clone();
+    if let Some(q) = qs.iter().find(|q| q.id == crate::process::QUESTION)
+        && let Some(default) = &q.default
+        && default.as_str() != Some(crate::process::MACHINED)
+        && !merged.contains_key(&q.id)
+        && !crate::answer_file::blocked(answers, &q.id)
+        && !blocked_q(q)
+    {
+        merged.insert(q.id.clone(), default.clone());
+        return merged;
+    }
     for q in qs {
+        if q.id == crate::process::QUESTION || crate::units::is_choice(&q.id) {
+            continue;
+        }
         if let Some(default) = &q.default
             && !q.id.starts_with("bom.")
-            && !merged.contains_key(&q.id)
+            // An uncited shoulder's empty B is a suggestion, not a choice: stored, it would
+            // keep B away once something cites the shoulder.
+            && !datums::unstored_suggestion(q)
+            && given(q, &merged).is_none()
+            && !crate::answer_file::blocked(answers, &q.id)
+            && !blocked_q(q)
         {
             merged.insert(q.id.clone(), default.clone());
         }
@@ -876,24 +1793,50 @@ pub fn with_defaults(qs: &[Question], answers: &Map<String, Value>) -> Map<Strin
 }
 
 /// `answers` plus every default, to a fixed point: some questions only exist once an earlier
-/// default is taken.
+/// default is taken. Questions with an unanswered `resume.unresolved` entry are never accepted.
 pub fn with_all_defaults(
     analysis: &Value,
     answers: &Map<String, Value>,
 ) -> Result<Map<String, Value>> {
-    Ok(settled(&Ctx::new(analysis)?, answers)?.0)
+    crate::answer_file::validate(answers).map_err(Error::Invalid)?;
+    let ctx = Ctx::new(analysis)?;
+    let (merged, mut qs) = settled_where(&ctx, answers, Some(analysis))?;
+    let (measurements, _, sizes) = planned_dimensions(&ctx, &merged, &qs);
+    qs.extend(measurements.into_iter().map(|s| s.question));
+    qs.extend(sizes);
+    // Defaults never answer a block; it refuses once its question is asked (#126).
+    crate::answer_file::require_resolved_where(answers, |id| asks(&qs, id))?;
+    Ok(with_defaults_where(&qs, &merged, |q| {
+        unresolved_block_for(analysis, q, &merged).is_some()
+    }))
+}
+
+/// Whether `id` is among the questions `qs`.
+fn asks(qs: &[Question], id: &str) -> bool {
+    qs.iter()
+        .any(|q| q.id == id || q.follows.as_deref() == Some(id))
 }
 
 /// `with_all_defaults`, with the questions of the answers it settles on (which `preview` and
 /// `problems` would otherwise ask for again: the same call, the same result).
-fn settled(
+pub(crate) fn settled(
     ctx: &Ctx<'_>,
     answers: &Map<String, Value>,
 ) -> Result<(Map<String, Value>, Vec<Question>)> {
+    settled_where(ctx, answers, None)
+}
+
+fn settled_where(
+    ctx: &Ctx<'_>,
+    answers: &Map<String, Value>,
+    block_analysis: Option<&Value>,
+) -> Result<(Map<String, Value>, Vec<Question>)> {
     let mut answers = answers.clone();
     loop {
-        let qs = questions_in(ctx, &answers)?;
-        let merged = with_defaults(&qs, &answers);
+        let qs = ordinary_questions_in(ctx, &answers)?;
+        let merged = with_defaults_where(&qs, &answers, |q| {
+            block_analysis.is_some_and(|a| unresolved_block_for(a, q, &answers).is_some())
+        });
         // Defaults are only ever added, so nothing added is the fixed point.
         if merged.len() == answers.len() {
             return Ok((answers, qs));
@@ -904,16 +1847,42 @@ fn settled(
 
 /// Turn a complete set of answers into intent. Refuses while any question is open.
 pub fn apply(analysis: &Value, answers: &Map<String, Value>) -> Result<Intent> {
+    apply_checked(analysis, answers, false)
+}
+
+fn apply_checked(
+    analysis: &Value,
+    answers: &Map<String, Value>,
+    skip_unresolved: bool,
+) -> Result<Intent> {
+    crate::answer_file::validate(answers).map_err(Error::Invalid)?;
     let ctx = Ctx::new(analysis)?;
     let qs = questions_in(&ctx, answers)?;
+    crate::answer_file::require_resolved_where(answers, |id| asks(&qs, id))?;
     let missing: Vec<String> = open_questions(&qs, answers)
-        .iter()
+        .into_iter()
+        .filter(|q| !skip_unresolved || unresolved_block_for(analysis, q, answers).is_none())
         .map(|q| q.id.clone())
         .collect();
     if !missing.is_empty() {
         return Err(IncompleteError::new(missing, None).into());
     }
-    intent(&ctx, answers, &qs, IntentMode::Apply)
+    let mut intent = intent(&ctx, answers, &qs, IntentMode::Apply)?;
+    // Reported where intent is written, not on every preview (#126).
+    intent.requirements.extend(unasked(&ctx, answers, &qs)?);
+    Ok(intent)
+}
+
+/// The `unasked` rows [`apply`] adds to its intent, for a caller that writes another intent
+/// (the editor writes its preview): one per answer, or carry block, whose question is not
+/// asked given the other answers (#126).
+pub fn unasked_rows(
+    analysis: &Value,
+    answers: &Map<String, Value>,
+) -> Result<Vec<Map<String, Value>>> {
+    let ctx = Ctx::new(analysis)?;
+    let qs = questions_in(&ctx, answers)?;
+    unasked(&ctx, answers, &qs)
 }
 
 /// `api.apply`: intent from `answers`; with `accept_defaults`, unanswered defaults are taken
@@ -925,7 +1894,20 @@ pub fn apply_with_defaults(
 ) -> Result<Intent> {
     if accept_defaults {
         let merged = with_all_defaults(analysis, answers)?;
-        apply(analysis, &merged)
+        let mut intent = apply_checked(analysis, &merged, true)?;
+        // A legacy analysis can still supply a general-dimension block at apply time.
+        // Preserve the caller's explicit approval across its write-time planner upgrade.
+        intent.accept_defaults =
+            analysis.get("dimensioning").is_none() && !intent.general.is_empty();
+        // An accepted suggestion is written marked as one, as the BOM's are.
+        if !answers.contains_key(crate::process::QUESTION)
+            && intent.part.contains_key(crate::process::INTENT_KEY)
+        {
+            intent
+                .part
+                .insert(crate::process::INTENT_DEFAULT_KEY.into(), Value::Bool(true));
+        }
+        Ok(intent)
     } else {
         apply(analysis, answers)
     }
@@ -943,7 +1925,376 @@ pub fn preview(analysis: &Value, answers: &Map<String, Value>) -> Result<Intent>
     let qs = questions_in(&ctx, answers)?;
     let mut intent = intent(&ctx, answers, &qs, IntentMode::Preview)?;
     mark_defaults(&mut intent, answers);
+    awaiting_locations(&ctx, answers, &mut intent)?;
+    // ADR P11: a preview never plans what the file states. A general dimension the file already
+    // has (a reopened file's, whoever wrote it) is the file's row, not a second planned one.
+    if let Some(Value::Array(existing)) = ctx.analysis.get("existing")
+        && !existing.is_empty()
+    {
+        let located = ctx
+            .analysis
+            .get("located")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        let features = ctx
+            .analysis
+            .get("features")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        intent
+            .general
+            .retain(|g| !crate::feature_table::requirement_stated(g, existing, located, features));
+    }
     Ok(intent)
+}
+
+/// No silent drop: an answered hole location whose measurement datums are not all chosen yet
+/// has no planned row (its contract locates nothing from the datums so far). It is listed,
+/// not written, with the datums its frame awaits: those the settled answers (defaults
+/// standing in) measure it from that are not yet accepted or answered.
+fn awaiting_locations(
+    ctx: &Ctx<'_>,
+    answers: &Map<String, Value>,
+    intent: &mut Intent,
+) -> Result<()> {
+    let question =
+        |r: &Map<String, Value>| r.get("question").and_then(Value::as_str).map(str::to_owned);
+    let unplanned: Vec<&String> = answers
+        .keys()
+        .filter(|id| id.starts_with("hole.location:"))
+        .filter(|id| {
+            !intent
+                .requirements
+                .iter()
+                .any(|r| question(r).as_deref() == Some(id.as_str()))
+        })
+        .collect();
+    if unplanned.is_empty() {
+        return Ok(());
+    }
+    let chosen: BTreeSet<String> = intent
+        .datums
+        .iter()
+        .filter_map(|d| Some(d.get("letter")?.as_str()?.to_owned()))
+        .collect();
+    let (proposed, _, _) = proposed_in(ctx, answers)?;
+    for id in unplanned {
+        let rows: Vec<&Map<String, Value>> = proposed
+            .requirements
+            .iter()
+            .filter(|r| {
+                question(r).as_deref() == Some(id.as_str())
+                    && r.get("kind").and_then(Value::as_str) == Some("location")
+            })
+            .collect();
+        let Some(first) = rows.first() else {
+            continue;
+        };
+        let mut missing: Vec<String> = Vec::new();
+        for letter in rows
+            .iter()
+            .filter_map(|r| r.get("datums").and_then(Value::as_array))
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !chosen.contains(letter) && !missing.iter().any(|m| m == letter) {
+                missing.push(letter.to_owned());
+            }
+        }
+        if missing.is_empty() {
+            continue;
+        }
+        let mut row = (*first).clone();
+        for key in ["planner", "distance", "reference"] {
+            row.remove(key);
+        }
+        row.insert(
+            "not_written_reason".into(),
+            Value::from(format!(
+                "awaits measurement datum{} {}: the location is planned once {} answered",
+                if missing.len() == 1 { "" } else { "s" },
+                missing.join(", "),
+                if missing.len() == 1 {
+                    "it is"
+                } else {
+                    "they are"
+                },
+            )),
+        );
+        row.insert("awaiting".into(), Value::from(missing));
+        intent.requirements.push(row);
+    }
+    Ok(())
+}
+
+/// A `hole.general_sizes` answer is `general` or `none` (#451): anything else would approve
+/// or drop its sizes on a guess.
+fn check_general_sizes(answers: &Map<String, Value>) -> Result<()> {
+    for (id, value) in answers {
+        if id.starts_with(records::GENERAL_SIZES)
+            && id[records::GENERAL_SIZES.len()..].starts_with(':')
+            && !matches!(value.as_str().map(str::trim), Some(GENERAL | NONE))
+        {
+            return Err(Error::Invalid(format!(
+                "{id}: {value} is not an answer to it; answer \"{GENERAL}\" to write its sizes \
+                 under the general tolerance or \"{NONE}\" to decide them none"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Gate dimensions with a question by its approval. Free-standing dimensions each have
+/// their own question and need a separate answer or approval.
+fn intent(
+    ctx: &Ctx<'_>,
+    answers: &Map<String, Value>,
+    qs: &[Question],
+    mode: IntentMode,
+) -> Result<Intent> {
+    check_general_sizes(answers)?;
+    let mut intent = raw_intent(ctx, answers, qs, mode)?;
+    let open: BTreeSet<_> = open_questions(qs, answers)
+        .into_iter()
+        .map(|q| q.id.as_str())
+        .collect();
+    let owners = general_rows::Owners::new(qs);
+    let approved = |row: &Map<String, Value>| {
+        let mut owners = owners.of(row).peekable();
+        owners.peek().is_some() && owners.all(|id| !open.contains(id))
+    };
+
+    let mut accepted = BTreeMap::new();
+    let has_general_tolerance = intent.part.contains_key("general_tolerance")
+        || ctx.table_stated_value("part.general_tolerance").is_some()
+        || ctx
+            .stated
+            .is_some_and(|part| py::truthy_opt(part.get("general_tolerance")));
+    if answers.keys().any(|id| general_rows::is_id(id)) {
+        for mut s in dimension_suggestions(ctx, answers) {
+            if let Some(value) = given(&s.question, answers) {
+                if crate::feature_table::is_none_value(value) {
+                    continue;
+                }
+                // The approval of a measurement, named from the reference it had when it was
+                // given: re-expressed in the row's terms. A row whose reference moved takes
+                // its new nominal; one that kept its supports, the same one.
+                let restated = general_rows::measure_text(value).is_some_and(|given| {
+                    s.question.follows.is_some()
+                        || s.question
+                            .default
+                            .as_ref()
+                            .and_then(general_rows::measure_text)
+                            == Some(given)
+                });
+                // A call-out: this planned dimension, its supports and nominal as planned, under a
+                // tolerance of its own (`±0.05`), never measured again.
+                if let Some(tolerance) = general_rows::called_out(value) {
+                    general_rows::call_out(&mut s.dimension, tolerance);
+                    accepted.insert(s.question.id, s.dimension);
+                    continue;
+                }
+                if Some(value) != s.question.default.as_ref() && !restated {
+                    return invalid(format!(
+                        "{}: choose {} or none, or call it out with a tolerance of its own (±0.05)",
+                        s.question.id, s.question.options[0]
+                    ));
+                }
+                if !has_general_tolerance {
+                    general_rows::explicit_limits(&mut s.dimension);
+                }
+                accepted.insert(s.question.id, s.dimension);
+            }
+        }
+    }
+    // Preserve the planner's ordering for dimensions it still produces. A separately
+    // approved gap also works during a partial save, before the rest of its scheme is given.
+    let mut select = |row: &mut Map<String, Value>| {
+        // A row reported not written is asked nothing and stays, so the report says which and why.
+        if row.contains_key("not_written_reason") {
+            return true;
+        }
+        // A general size on a hole whose function the file states: no answer is asked that
+        // could approve it, so it is listed rather than dropped unsaid (#450). Nor does a
+        // group's answer approve it on a hole the file sizes (#449).
+        // Its `hole.general_sizes` row approves it ("general", written) or decides it none
+        // (#451); unanswered, it is listed.
+        if row.get("general") == Some(&Value::Bool(true))
+            && row.get("kind").and_then(Value::as_str) == Some("size")
+            && let Some(unapproved) = ctx.unapproved_general(row)
+        {
+            let given: Vec<&Value> = unapproved
+                .rows
+                .iter()
+                .filter_map(|id| answers.get(id))
+                .collect();
+            let general = given
+                .iter()
+                .filter(|v| py::is_str(Some(v), GENERAL))
+                .count();
+            if given.len() == unapproved.rows.len() {
+                // Named for the first; a size shared by several holes' rows is theirs all. On
+                // a hole the file states it on already, it is not written again.
+                if general == given.len()
+                    && (unapproved.by_hole.iter().all(|id| !id.is_empty())
+                        || narrow_to_rows(row, &unapproved.by_hole, &unapproved.rows))
+                {
+                    row.insert("question".into(), Value::from(unapproved.rows[0].as_str()));
+                    row.insert("general_sizes".into(), Value::from(unapproved.rows));
+                    return true;
+                }
+                if general == 0 {
+                    return false;
+                }
+                // Its holes' rows answered both ways: planned for the holes answered "general"
+                // alone, as the planner names a size of its own (`dim:<feature>/<role>`).
+                let kept: Vec<String> = unapproved
+                    .rows
+                    .iter()
+                    .filter(|id| {
+                        answers
+                            .get(*id)
+                            .is_some_and(|v| py::is_str(Some(v), GENERAL))
+                    })
+                    .cloned()
+                    .collect();
+                if narrow_to_rows(row, &unapproved.by_hole, &kept) {
+                    row.insert("question".into(), Value::from(kept[0].as_str()));
+                    row.insert("general_sizes".into(), Value::from(kept));
+                    return true;
+                }
+            }
+            // Unanswered (or answered both ways where it cannot be split): listed.
+            let reason = if general == 0 || general == given.len() {
+                unapproved.reason
+            } else {
+                format!(
+                    "{} answer it differently ({}), so it is not written",
+                    unapproved.rows.join(", "),
+                    unapproved
+                        .rows
+                        .iter()
+                        .map(|id| answers
+                            .get(id)
+                            .and_then(Value::as_str)
+                            .unwrap_or("unanswered")
+                            .to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            row.insert("not_written_reason".into(), Value::from(reason));
+            return true;
+        }
+        if approved(row) {
+            return true;
+        }
+        if !accepted.is_empty()
+            && let Some(id) = general_rows::measurement_id(row)
+            && let Some(accepted) = accepted.remove(&id)
+        {
+            *row = accepted;
+            return true;
+        }
+        false
+    };
+    intent
+        .requirements
+        .retain_mut(|r| r.get("general") != Some(&Value::Bool(true)) || select(r));
+    intent.general.retain_mut(select);
+    // A General size the planner lists on a hole the file sizes (#449) is that hole's
+    // `hole.general_sizes` row's: decided none, it is not listed (#451). Approved, the planner
+    // wrote it as a row of its own.
+    intent.requirements.retain(|r| {
+        let rows = general_sizes_rows(r);
+        r.get("listed") != Some(&Value::Bool(true))
+            || rows.is_empty()
+            || !rows.iter().all(|id| answers.contains_key(*id))
+    });
+    intent.general.extend(accepted.into_values());
+    Ok(intent)
+}
+
+/// `row`, a planned General size on several holes, narrowed to the holes whose row (`by_hole`,
+/// in the order of its `hole:` covers) is one of `kept` (#451): its covers, count, feature,
+/// id, group and faces. `false`, untouched, when it is not such a row.
+fn narrow_to_rows(row: &mut Map<String, Value>, by_hole: &[String], kept: &[String]) -> bool {
+    let Some(planner) = row.get("planner").and_then(Value::as_object) else {
+        return false;
+    };
+    let covers: Vec<&str> = planner["required"]["covers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| id.starts_with("hole:"))
+        .collect();
+    if covers.len() != by_hole.len() {
+        return false;
+    }
+    let holes: Vec<String> = covers
+        .iter()
+        .zip(by_hole)
+        .filter(|(_, id)| kept.contains(id))
+        .map(|(h, _)| h.to_string())
+        .collect();
+    let Some(role) = planner["required"]["kind"]["size"]["role"].as_str() else {
+        return false;
+    };
+    if holes.is_empty() {
+        return false;
+    }
+    let feature = if holes.len() == 1 {
+        holes[0].clone()
+    } else {
+        format!("multiple[{}]", holes.join(","))
+    };
+    let on: BTreeSet<u64> = planner["supports"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| {
+            s["feature"]
+                .as_str()
+                .is_some_and(|f| holes.iter().any(|h| h == f))
+        })
+        .flat_map(|s| s["faces"].as_array().cloned().unwrap_or_default())
+        .filter_map(|f| f.as_u64())
+        .collect();
+    let id = format!("dim:{feature}/{role}");
+    let mut planner = planner.clone();
+    let required = &mut planner["required"];
+    required["id"] = Value::from(id);
+    required["kind"]["size"]["feature"] = Value::from(feature.as_str());
+    required["count"] = Value::from(holes.len());
+    required["covers"] = Value::from(holes.clone());
+    if holes.len() > 1
+        && let Some(groups) = planner.get_mut("groups").and_then(Value::as_object_mut)
+    {
+        groups.insert(feature.clone(), Value::from(holes));
+    }
+    let faces: Vec<Value> = row
+        .get("faces")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|f| f.as_u64().is_some_and(|f| on.contains(&f)))
+        .cloned()
+        .collect();
+    row.insert("planner".into(), Value::Object(planner));
+    row.insert("faces".into(), Value::Array(faces));
+    row.insert("feature".into(), Value::from(feature));
+    true
+}
+
+/// The `hole.general_sizes` rows a listed General size is offered by (#451).
+pub(crate) fn general_sizes_rows(r: &Map<String, Value>) -> Vec<&str> {
+    r.get("general_sizes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
 }
 
 /// Prospective diagnostics still examine the suggested scheme, without accepting it. This is
@@ -953,7 +2304,7 @@ pub(crate) fn proposed_in(
     answers: &Map<String, Value>,
 ) -> Result<(Intent, Map<String, Value>, Vec<Question>)> {
     let (merged, qs) = settled(ctx, answers)?;
-    let mut intent = intent(ctx, &merged, &qs, IntentMode::Apply)?;
+    let mut intent = raw_intent(ctx, &merged, &qs, IntentMode::Apply)?;
     mark_defaults(&mut intent, answers);
     Ok((intent, merged, qs))
 }
@@ -976,10 +2327,11 @@ fn mark_defaults(intent: &mut Intent, answers: &Map<String, Value>) {
 enum IntentMode {
     Preview,
     Apply,
+    Suggestions,
 }
 
 /// `_intent`: intent from the answered questions among `qs`; each item names its question.
-fn intent(
+fn raw_intent(
     ctx: &Ctx<'_>,
     answers: &Map<String, Value>,
     qs: &[Question],
@@ -988,7 +2340,14 @@ fn intent(
     let Some(binding) = ctx.analysis.get("binding") else {
         return invalid("the analysis has no 'binding'");
     };
+    let kept = crate::process::without_lapsed(ctx, answers);
+    let answers: &Map<String, Value> = &kept;
     let mut intent = Intent::new(binding.clone());
+    for key in ["units", "standard"] {
+        if let Some(value) = answers.get(&format!("part.{key}")) {
+            intent.part.insert(key.into(), value.clone());
+        }
+    }
     let mut bom = Map::new();
     for (id, value) in answers {
         if let Some(key) = id.strip_prefix("bom.") {
@@ -1000,8 +2359,18 @@ fn intent(
         intent.part.insert("bom".into(), Value::Object(bom));
     }
 
+    let process = crate::process::current(ctx, answers);
+    // ADR P11: what the file states stays as it is (see `unasked`).
+    let stated = ctx.table_stated();
     for key in ["material", "general_tolerance"].into_iter().chain(NOTES) {
+        // What the process does not ask is not written (see `unasked`).
+        if !crate::process::asks(process, key) {
+            continue;
+        }
         let id = format!("part.{key}");
+        if stated.contains(id.as_str()) {
+            continue;
+        }
         if key == "notes" {
             if let Some(value) = answers.get(&id)
                 && !note_strings(value)?.is_empty()
@@ -1014,11 +2383,23 @@ fn intent(
         let text = given.map(str_of).unwrap_or_default();
         let text = crate::pyfmt::strip(&text).to_lowercase();
         if !NOTHING.contains(&text.as_str()) {
-            intent.part.insert(
-                key.to_string(),
-                answers.get(&id).cloned().unwrap_or_default(),
-            );
+            let mut value = answers.get(&id).cloned().unwrap_or_default();
+            // A general tolerance block (#228) in its canonical spelling.
+            if key == "general_tolerance"
+                && let Value::String(text) = &value
+            {
+                value = Value::String(crate::tolerance_block::canonical(text));
+            }
+            intent.part.insert(key.to_string(), value);
         }
+    }
+    if crate::process::applies(ctx, answers)
+        && !stated.contains(crate::process::QUESTION)
+        && let Some(answer) = answers.get(crate::process::QUESTION)
+    {
+        intent
+            .part
+            .insert(crate::process::INTENT_KEY.into(), answer.clone());
     }
     // Questions may use suggested datums to propose dependent tolerances. Only existing or
     // answered datums belong in PMI, so do not supply question defaults here.
@@ -1030,6 +2411,10 @@ fn intent(
                 ("letter", Value::from(x.to_string())),
                 ("faces", Value::from(d.faces.clone())),
             ]);
+            // A datum the file states by its plane: the planner measures from that plane.
+            if let Some(plane) = ctx.file_plane(*x, &d.faces) {
+                item.insert("plane".into(), plane.clone());
+            }
             if d.existing {
                 item.insert("existing".into(), Value::from(true));
             } else {
@@ -1061,10 +2446,13 @@ fn intent(
                     };
                     ctx.feature(first)?
                 };
-                for mut req in holes::hole_requirements(value, bores, feature, hole)? {
+                let blind_depth = ctx.hole_depth(hole)?;
+                for mut req in
+                    holes::hole_requirements(value, bores, feature, hole, blind_depth, process)?
+                {
                     if req.get("kind").and_then(Value::as_str) == Some("thread")
                         && !py::is_str(hole.get("bottom")?, "through")
-                        && let Some(drill) = hole.optional_number("depth")?
+                        && let Some(drill) = blind_depth
                     {
                         let id = format!("hole.full_thread:{}", q.feature.as_deref().unwrap_or(""));
                         if let Some(text) = answers.get(&id).and_then(Value::as_str) {
@@ -1081,15 +2469,27 @@ fn intent(
         } else if q.id.starts_with("hole.location:") {
             // A tolerance of 0 is false to Python, and makes no requirement either.
             if let Some(tolerance) = locations::parse(value)?.filter(|&t| t != 0.0) {
-                let planes = datums::planes(&datums);
+                // A location contract: the planner locates its holes from the datum planes
+                // with this ± (`crate::dimensioning`).
+                let planes: Vec<String> = datums
+                    .iter()
+                    .filter(|(_, d)| d.kind == DatumKind::Plane)
+                    .map(|(x, _)| x.to_string())
+                    .collect();
                 for (fid, _) in &parts {
-                    let members = members(ctx.feature(fid)?, ctx)?;
-                    reqs.extend(locations::dimensions(
-                        &members,
-                        &planes,
-                        &ctx.faces,
-                        Some(tolerance),
-                    )?);
+                    let bores: Vec<i64> = members(ctx.feature(fid)?, ctx)?
+                        .into_iter()
+                        .flat_map(|(_, _, bores)| bores)
+                        .collect();
+                    reqs.push(object([
+                        ("kind", Value::from("location")),
+                        ("feature", Value::from(fid.as_str())),
+                        ("faces", Value::from(bores)),
+                        ("reference", Value::Array(vec![])),
+                        ("datums", Value::from(planes.clone())),
+                        ("upper", Value::from(tolerance)),
+                        ("lower", Value::from(-tolerance)),
+                    ]));
                 }
             }
         } else if q.id.starts_with("hole.position:") && !py::is_str(Some(value), NONE) {
@@ -1104,19 +2504,15 @@ fn intent(
             {
                 continue;
             }
-            // Basic dimensions from the frame's planes say where "true position" is.
-            let mut planes = Vec::new();
-            for x in &letters {
-                if let Some(d) = one_letter(x).and_then(|x| datums.get(x))
-                    && d.kind == DatumKind::Plane
-                {
-                    planes.push(d.faces.clone());
-                }
+            // D8: a hole the file already locates in some directions gets no position
+            // tolerance (a second location in those); answering approves its dimensions in the
+            // directions left, under the general tolerance, and the writer leaves out those in
+            // the directions already located.
+            if ctx.table_partly_located(&q.id) {
+                continue;
             }
-            for (fid, _) in &parts {
-                let members = members(ctx.feature(fid)?, ctx)?;
-                reqs.extend(locations::dimensions(&members, &planes, &ctx.faces, None)?);
-            }
+            // The position is a location contract too: the planner states Basic locations from
+            // the frame's planes, which say where "true position" is (`crate::dimensioning`).
             let tolerance = number(value)?;
             for (fid, bores) in &parts {
                 let mut req = object([
@@ -1175,7 +2571,7 @@ fn intent(
             };
             let (Some(letter), Some(control)) = (letter, control) else {
                 // The question can propose a control before its datum frame is accepted.
-                if mode == IntentMode::Preview {
+                if mode != IntentMode::Apply {
                     continue;
                 }
                 return invalid("there is no datum control to give");
@@ -1199,6 +2595,7 @@ fn intent(
             intent.requirements.push(req);
         }
     }
+    let stated_tolerance = ctx.table_stated_value("part.general_tolerance");
     let tolerance = answers
         .get("part.general_tolerance")
         .filter(|v| truthy(v))
@@ -1206,18 +2603,27 @@ fn intent(
             ctx.stated
                 .and_then(|p| p.get("general_tolerance"))
                 .filter(|v| truthy(v))
-        });
-    if let Some(tolerance) = tolerance {
-        let Value::String(tolerance) = tolerance else {
-            return invalid(format!(
-                "part.general_tolerance: {} is not a tolerance class",
-                repr(tolerance)
-            ));
-        };
-        intent.general = general::dimensions(ctx, &datums, &intent.requirements, tolerance)?;
+        })
+        .map(|value| {
+            value.as_str().ok_or_else(|| {
+                Error::Invalid(format!(
+                    "part.general_tolerance: {} is not a tolerance class",
+                    repr(value)
+                ))
+            })
+        })
+        .transpose()?
+        .or(stated_tolerance);
+    // The general dimensions are quiddity's plan, made at analysis from the part itself. An
+    // analysis from before the planner has none to give (nor the faces' planes its datums and
+    // called-out distances need): it is read again, never trusted, whatever the tolerance.
+    if ctx.analysis.get("dimensioning").is_none() {
+        return invalid(STALE_ANALYSIS);
     }
-    if let Some(input) = ctx.analysis.get("dimensioning") {
-        let input = serde_json::from_value(input.clone())
+    if let Some(metadata) = ctx.analysis.get("dimensioning")
+        && metadata.get("applicable") != Some(&Value::Bool(false))
+    {
+        let input = serde_json::from_value(metadata.clone())
             .map_err(|e| Error::Invalid(format!("dimensioning input: {e}")))?;
         if let Some(stated) = ctx.analysis.get("dimensioning_stated") {
             intent.requirements.extend(
@@ -1225,9 +2631,345 @@ fn intent(
                     .map_err(|e| Error::Invalid(format!("stored dimensions: {e}")))?,
             );
         }
-        crate::dimensioning::apply(input, &mut intent).map_err(Error::Invalid)?;
+        // The file's general-tolerance note governs both suggested and approved
+        // dimensions. Supply it to the planner without writing the note again.
+        let seed_tolerance = tolerance.filter(|_| {
+            (mode == IntentMode::Suggestions
+                || stated_tolerance.is_some()
+                || (ctx.has_table()
+                    && ctx
+                        .stated
+                        .is_some_and(|p| p.contains_key("general_tolerance"))))
+                && !intent.part.contains_key("general_tolerance")
+        });
+        if let Some(tolerance) = seed_tolerance {
+            intent
+                .part
+                .insert("general_tolerance".into(), Value::from(tolerance));
+        }
+        let mut input: quiddity::dimensioning::Input = input;
+        // The holes the file's thread callouts own are threaded too (the intent's own thread
+        // rows are marked by `apply`).
+        if let Some(Value::Array(existing)) = ctx.analysis.get("existing") {
+            crate::dimensioning::mark_threaded(
+                &mut input,
+                crate::dimensioning::internal_threads(existing.iter().filter_map(Value::as_object)),
+            );
+        }
+        // Draft follows the process the questions follow (answer, file, else machined): the
+        // plan applies the limit, so an answered process changes the review at once.
+        input.policy.draft_angle_max_deg = crate::process::draft_angle_max_deg(process);
+        // The General sizes a `hole.general_sizes` row approves on holes the file sizes in a
+        // group it sizes only partly (#449, #451): planned for those holes on their own.
+        let general_sizes: BTreeSet<String> = answers
+            .iter()
+            .filter(|(id, v)| {
+                id.starts_with(records::GENERAL_SIZES) && py::is_str(Some(v), GENERAL)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        crate::dimensioning::apply(input, &mut intent, ctx.has_table(), &general_sizes)
+            .map_err(Error::Invalid)?;
+        if seed_tolerance.is_some() {
+            intent.part.shift_remove("general_tolerance");
+        }
+        // The file's own dimensions were planner authorities, not requirements: the file's
+        // PMI stays the characteristic, so they leave the intent once planning is done.
+        intent
+            .requirements
+            .retain(|r| r.get("stored") != Some(&Value::Bool(true)));
+    } else if ctx
+        .analysis
+        .get("dimensioning")
+        .is_some_and(|m| m.get("applicable") == Some(&Value::Bool(false)))
+    {
+        // Without a plan an answered hole location (a location contract) has no dimensions:
+        // say so rather than write it.
+        let (contracts, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut intent.requirements)
+            .into_iter()
+            .partition(|r| {
+                r.get("kind").and_then(Value::as_str) == Some("location")
+                    && r.get("reference")
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty)
+                    && r.get("question")
+                        .and_then(Value::as_str)
+                        .is_some_and(|q| q.starts_with("hole.location:"))
+            });
+        intent.requirements = rest;
+        intent.general.extend(contracts.into_iter().map(|mut r| {
+            r.insert(
+                "not_written_reason".into(),
+                Value::from("the hole locations are planned dimensions, and this part has no plan"),
+            );
+            r
+        }));
     }
     Ok(intent)
+}
+
+/// Why an analysis from before the dimensioning planner is refused.
+pub const STALE_ANALYSIS: &str = "the analysis predates the dimensioning planner and has no \
+     general dimensions: analyse the part again (specify-pmi analyse STEP)";
+
+/// The kind of the intent rows for answers no question takes (see [`unasked`]).
+pub const UNASKED: &str = "unasked";
+
+/// Answers valid in form whose question is not asked given the other answers (#126): a
+/// dependent question such as `datum.A.flatness` or `hole.position:*` disappears when
+/// `part.locating` changes, say. They contribute no PMI, so each becomes a faceless row with a
+/// `not_written_reason`, which every writer lists in `not_written`. The caller's answers keep
+/// them, so the question takes them again if it returns; the writer does not store them
+/// (decision D11). A stored answer the reopening dropped (`resume.dropped_answers`) and not
+/// given again has a row too, so the next save does not store it again.
+///
+/// Which IDs are asked comes from the rules (`qs`), not a list: only answers the intent reads
+/// directly, whether or not they are asked (`part.*`, `bom.*`, `extra.*` and reserved `_`
+/// members), are exempt.
+fn unasked(
+    ctx: &Ctx<'_>,
+    answers: &Map<String, Value>,
+    qs: &[Question],
+) -> Result<Vec<Map<String, Value>>> {
+    let row = |id: &str, reason: String| {
+        object([
+            ("kind", Value::from(UNASKED)),
+            ("answer", Value::from(id)),
+            ("faces", Value::Array(Vec::new())),
+            ("not_written_reason", Value::from(reason)),
+        ])
+    };
+    let mut rows: Vec<Map<String, Value>> = unasked_entries(ctx, answers, qs)?
+        .into_iter()
+        .map(|e| row(&e.id, e.reason))
+        .collect();
+    // D11 (#126): a stored answer the reopening dropped (`resume.dropped_answers`) and that is
+    // not given again is not stored again either; the row tells the writer so, and says it.
+    let dropped = ctx
+        .analysis
+        .get("resume")
+        .and_then(|r| r.get("dropped_answers"))
+        .and_then(Value::as_array);
+    for entry in dropped.into_iter().flatten() {
+        let (Some(id), Some(reason)) = (entry["id"].as_str(), entry["reason"].as_str()) else {
+            continue;
+        };
+        // Only one the writer would otherwise store again (P11: what leaves no PMI behind).
+        // One marked as writing no PMI ("general") was stored too.
+        let no_pmi = ctx.analysis["resume"]["answers"][crate::answer_file::META]
+            [crate::feature_table::NO_PMI]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|i| i == id));
+        let storable = no_pmi
+            || !crate::feature_table::is_requirement(id)
+            || crate::feature_table::leaves_nothing(&entry["value"]);
+        if answers.contains_key(id) || !storable {
+            continue;
+        }
+        let value = crate::choices::short_repr(&entry["value"], 6);
+        rows.push(row(
+            id,
+            format!("saved answer {id} ({value}): {reason}; it was not stored again"),
+        ));
+    }
+    Ok(rows)
+}
+
+/// The answers among `answers` whose question is not asked given the others (#126), each with
+/// why (`is not asked when part.locating is '± dimensions'`), for reporting stored answers the
+/// reopening drops (D11). Carry blocks are not answers, and are left out.
+pub fn unasked_answers(
+    analysis: &Value,
+    answers: &Map<String, Value>,
+) -> Result<Vec<(String, String)>> {
+    let ctx = Ctx::new(analysis)?;
+    let qs = if answers
+        .keys()
+        .any(|id| general_rows::is_id(id) || id.starts_with(records::GENERAL_SIZES))
+    {
+        questions_in(&ctx, answers)?
+    } else {
+        ordinary_questions_in(&ctx, answers)?
+    };
+    Ok(unasked_entries(&ctx, answers, &qs)?
+        .into_iter()
+        .filter(|e| !e.block)
+        .map(|e| (e.id, e.why))
+        .collect())
+}
+
+/// One answer, or carry block (`block`), whose question is not asked: `why` it is not
+/// (`is not asked when …`) and the `reason` a write reports.
+struct Unasked {
+    id: String,
+    block: bool,
+    why: String,
+    reason: String,
+}
+
+fn unasked_entries(
+    ctx: &Ctx<'_>,
+    answers: &Map<String, Value>,
+    qs: &[Question],
+) -> Result<Vec<Unasked>> {
+    // A part answer the process leaves unasked lapses, as a dependent question's does.
+    let process = crate::process::current(ctx, answers);
+    let lapsed = |id: &str| {
+        id.strip_prefix("part.").is_some_and(|key| {
+            !crate::process::asks(process, key)
+                || (id == crate::process::QUESTION && !crate::process::applies(ctx, answers))
+        })
+    };
+    // ADR P11: an answer to a part setting the file states is not written either.
+    let stated = ctx.table_stated();
+    let ids: Vec<&String> = answers
+        .keys()
+        .filter(|id| {
+            !((id.starts_with("part.") && !lapsed(id) && !stated.contains(id.as_str()))
+                || id.starts_with("bom.")
+                || id.starts_with(extras::PREFIX)
+                || id.starts_with('_'))
+                && !asks(qs, id)
+        })
+        .collect();
+    // A carry block whose question is not asked does not refuse (#126); it is reported too.
+    let blocks: Vec<(String, String)> = crate::answer_file::unresolved(answers)
+        .into_iter()
+        .filter(|(id, _)| !crate::answer_file::always_applies(id) && !asks(qs, id))
+        .map(|(id, why)| (id, why.as_str().unwrap_or_default().to_string()))
+        .collect();
+    let offered = crate::process::lapsed(ctx, answers);
+    if ids.is_empty() && blocks.is_empty() && offered.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Would the question be asked under the other way of locating holes? One more question
+    // pass, only when some answer is unasked.
+    let locating = answer(answers, qs, "part.locating").and_then(Value::as_str);
+    let other = match locating {
+        Some(current) => {
+            // Without the unasked answers themselves: they are not read while unasked, and a
+            // value the other mode's options refuse must not hide that mode's question.
+            let mut flipped = answers.clone();
+            flipped.retain(|id, _| !ids.contains(&id));
+            let to = LOCATING
+                .iter()
+                .find(|l| **l != current)
+                .unwrap_or(&LOCATING[0]);
+            flipped.insert("part.locating".into(), Value::from(*to));
+            questions_in(ctx, &flipped).ok()
+        }
+        None => None,
+    };
+    // The file's PMI holds a question (ADR P11, whoever wrote it): without it, the question
+    // would be asked.
+    let held_by_file: Vec<&String> = match ctx.analysis.get("existing") {
+        Some(Value::Array(existing)) if !existing.is_empty() => {
+            let mut without = ctx.analysis.clone();
+            without.insert("existing".into(), Value::Array(Vec::new()));
+            let without = Value::Object(without);
+            let mut rest = answers.clone();
+            rest.retain(|id, _| !ids.contains(&id));
+            rest.remove(crate::answer_file::META);
+            Ctx::new(&without)
+                .and_then(|other| questions_in(&other, &rest))
+                .map(|qs| {
+                    ids.iter()
+                        .copied()
+                        .chain(blocks.iter().map(|(id, _)| id))
+                        .filter(|id| !id.starts_with("part.") && asks(&qs, id))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+    let held = "the file already states this requirement";
+    // A saved general-row answer that could not follow its row to a moved reference.
+    let unfollowed: BTreeMap<String, String> = if ids.iter().any(|id| general_rows::is_id(id)) {
+        settled(ctx, answers)
+            .map(|(defaults, qs)| planned_dimensions(ctx, &defaults, &qs).1)
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let mut rows = Vec::with_capacity(ids.len() + blocks.len());
+    let carried = blocks.iter().map(|(id, why)| (id, Some(why)));
+    for (id, block) in ids.into_iter().map(|id| (id, None)).chain(carried) {
+        let letter = id
+            .strip_prefix("datum.")
+            .filter(|l| l.len() == 1)
+            .and_then(|l| l.chars().next());
+        let mut foreign_held = false;
+        // ADR P11 (D5b): an answer that differs from a part setting (or the process) the file
+        // states is not written; the file's value stands, and changing it is an explicit edit.
+        let differs = (id.starts_with("part.") && stated.contains(id.as_str()))
+            .then(|| ctx.table_stated_value(id))
+            .flatten()
+            .zip(answers.get(id.as_str()))
+            .filter(|(old, new)| {
+                // A general tolerance block compares in its canonical spelling (#228).
+                crate::tolerance_block::canonical(old)
+                    != crate::tolerance_block::canonical(&crate::feature_table::setting_text(new))
+            });
+        let why = if stated.contains(id.as_str()) {
+            foreign_held = true;
+            format!("is not asked: {held}")
+        } else if let Some(letter) = letter.filter(|&l| ctx.file_datum(l).is_some()) {
+            format!("is not asked: the file already states datum {letter}")
+        } else if id == crate::process::QUESTION {
+            "is not asked of a bought part".to_string()
+        } else if id.starts_with("part.") && lapsed(id) {
+            format!("is not asked when part.process is '{process}'")
+        } else if let (Some(current), Some(other)) = (locating, &other)
+            && asks(other, id)
+        {
+            format!("is not asked when part.locating is '{current}'")
+        } else if held_by_file.contains(&id) {
+            foreign_held = true;
+            format!("is not asked: {held}")
+        } else if let Some(why) = unfollowed.get(id.as_str()) {
+            why.clone()
+        } else {
+            "is not asked of this part given the other answers".to_string()
+        };
+        let reason = match (block, differs) {
+            (None, Some((old, new))) => format!(
+                "{id} {}: not written, as the file states {old} (the file's value stands \
+                 whoever wrote it: changing it is an explicit edit)",
+                crate::feature_table::setting_text(new)
+            ),
+            (None, None) if foreign_held => {
+                format!("{id}: its answer was not written, as {held}")
+            }
+            (None, None) => format!("{id} {why}, so its answer was not written"),
+            (Some(carry), _) => format!(
+                "{id} was carried (carried answer could not be applied: {carry}) but {why}, \
+                 so nothing was written for it"
+            ),
+        };
+        rows.push(Unasked {
+            id: id.to_string(),
+            block: block.is_some(),
+            why,
+            reason,
+        });
+    }
+    for (id, reason) in offered {
+        let why = reason
+            .strip_prefix(&format!("{id} "))
+            .and_then(|r| r.strip_suffix(", so its answer was not written"))
+            .unwrap_or(&reason)
+            .to_string();
+        rows.push(Unasked {
+            id: id.to_string(),
+            block: false,
+            why,
+            reason,
+        });
+    }
+    Ok(rows)
 }
 
 /// A one-character datum letter, or None.
@@ -1259,7 +3001,7 @@ pub(crate) fn members<'a>(
     };
     holes
         .into_iter()
-        .map(|h| Ok((h.id.to_string(), h.clone(), bores_of(h, &ctx.faces)?)))
+        .map(|h| Ok((h.id.to_string(), h.clone(), bores_of(h)?)))
         .collect()
 }
 
@@ -1279,7 +3021,10 @@ mod intent_mode_tests {
 
     #[test]
     fn only_preview_may_skip_a_control_without_its_frame() {
-        let analysis = json!({"binding": {}, "faces": [], "features": []});
+        // A synthetic analysis has no part to plan from (an analysis without `dimensioning` is
+        // one from before the planner, refused).
+        let analysis = json!({"binding": {}, "faces": [], "features": [],
+            "dimensioning": {"applicable": false, "reason": "synthetic analysis"}});
         let ctx = Ctx::new(&analysis).unwrap();
         let given = json!({"datum.B.control": "0.05"})
             .as_object()
@@ -1304,5 +3049,42 @@ mod intent_mode_tests {
             intent(&ctx, &given, &qs, IntentMode::Apply),
             Err(Error::Invalid(message)) if message == "there is no datum control to give"
         ));
+    }
+
+    #[test]
+    fn twin_rekey_refuses_to_guess_when_two_questions_match_parts_and_kind() {
+        let mk = |id: &str, f: &str| {
+            let mut q = Question::new(id.into(), "choice", String::new(), vec![1]);
+            q.feature = Some(f.into());
+            q.parts = vec![
+                (f.into(), vec![1]),
+                ("hole_patterns.linear:5.6".into(), vec![5]),
+            ];
+            q
+        };
+        let q1 = mk(
+            "hole.position:hole_patterns.linear:1.2",
+            "hole_patterns.linear:1.2",
+        );
+        let q2 = mk(
+            "hole.position:hole_patterns.linear:3.4",
+            "hole_patterns.linear:3.4",
+        );
+        let answers = json!({"hole.position:hole_patterns.linear:5.6": "none"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let targets = BTreeSet::from(["hole_patterns.linear:5.6".to_string()]);
+        let (next, followed, unresolved) = rekey_twins_against(
+            &answers,
+            &[q1, q2],
+            &targets,
+            &BTreeSet::new(),
+            &[],
+            &|_, _| true,
+        );
+        assert!(next.is_empty() && followed.is_empty());
+        assert_eq!(unresolved.len(), 1);
+        assert!(unresolved[0].reason.contains("matches multiple questions"));
     }
 }

@@ -8,8 +8,8 @@ mod common;
 use std::io::Read;
 
 use serde_json::{Value, json};
-use specify_core::pyfmt;
-use specify_core::standards::{
+use specify_pmi::pyfmt;
+use specify_pmi::standards::{
     self, CLEARANCE, PITCH, TAP_DRILL, clearance_bolts, fit_limits, full_thread,
     largest_bolt_below, match_size, thread_size,
 };
@@ -226,68 +226,33 @@ fn standards_equal_pythons() {
     }
 }
 
-/// Python's fit limits over `tests/fixtures/iso286_oracle.json.gz` (every class to 3150 mm at
-/// each range edge, either side of it and mid-range; see `iso286_oracle.py`): limits exactly
-/// equal, messages byte for byte. Differences are judged in `known_differences/iso286.json`.
-///
-/// A difference's path says what kind it is, so that an entry for one kind cannot hide
-/// another. Where Python refuses the size (beyond its last range) the path is `limits where
-/// Python refuses the size` when Rust answers at a size up to 3150 mm, `message for the grade
-/// where Python refuses the size` when Rust refuses k above grade 7 there, and `message for
-/// the size` when Rust also refuses the size, beyond 3150 mm. Every other difference, an
-/// unequal pair of limits among them, has path `limits` or `message`.
+/// Fit limits over the frozen table `tests/fixtures/iso286_oracle.json.gz` (every class to
+/// 3150 mm at each range edge, either side of it and mid-range; see `iso286_oracle.py`): limits
+/// exactly equal, refusals byte for byte.
 #[test]
-fn iso286_equals_pythons() {
+fn iso286_equals_the_frozen_table() {
     let data = common::read_json_gz(&common::fixtures().join("iso286_oracle.json.gz"));
     let rows = data["fits"].as_array().unwrap();
     assert!(rows.len() > 5000, "the whole grid");
-    let size_refusal = |m: &str| m.starts_with("nominal size ") && m.contains(" outside 0-");
     let mut differences = Vec::new();
     for row in rows {
-        let (fit, nominal, python) = (row[0].as_str().unwrap(), row[1].as_f64().unwrap(), &row[2]);
-        let python_refuses_size = python["err"].as_str().is_some_and(size_refusal);
-        let tabulated = nominal <= 3150.0;
-        let (rust, path) = match fit_limits(fit, nominal) {
-            Ok((upper, lower)) => (
-                json!({"ok": [upper, lower]}),
-                if python_refuses_size && tabulated {
-                    "limits where Python refuses the size"
-                } else {
-                    "limits"
-                },
-            ),
-            Err(message) => {
-                let path = if !python_refuses_size {
-                    "message"
-                } else if size_refusal(&message) && !tabulated {
-                    "message for the size"
-                } else if tabulated
-                    && message == "k deviations are tabulated here for grades 4 to 7 only"
-                {
-                    "message for the grade where Python refuses the size"
-                } else {
-                    "message"
-                };
-                (json!({"err": message}), path)
-            }
+        let (fit, nominal, want) = (row[0].as_str().unwrap(), row[1].as_f64().unwrap(), &row[2]);
+        let got = match fit_limits(fit, nominal) {
+            Ok((upper, lower)) => json!({"ok": [upper, lower]}),
+            Err(message) => json!({"err": message}),
         };
-        let python = match python.get("err") {
+        let want = match want.get("err") {
             Some(message) => json!({"err": message}),
-            None => json!({"ok": python["ok"]}),
+            None => json!({"ok": want["ok"]}),
         };
-        if rust != python {
-            differences.push(common::Difference {
-                case: format!("{fit}@{}", pyfmt::repr(nominal)),
-                path: path.to_string(),
-                python: Some(python),
-                rust: Some(rust),
-            });
+        if got != want {
+            differences.push(format!("{fit}@{}: {want} != {got}", pyfmt::repr(nominal)));
         }
     }
-    common::check_known("iso286", &differences);
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
 
-/// Q8 end to end: a part with a Ø600 hole is asked about it with fits offered (specify-core with
+/// Q8 end to end: a part with a Ø600 hole is asked about it with fits offered (specify-pmi with
 /// ISO 286 to 500 mm only, as at cc341dd, failed the whole question list there), and each fit is
 /// described with its ISO 286 limits. The plate's captured analysis, its Ø8 hole made Ø600.
 #[test]
@@ -303,7 +268,7 @@ fn a_600_mm_hole_is_offered_fits_with_their_limits() {
         .expect("the plate's Ø8 hole");
     assert_eq!(hole["record"]["diameter"], json!(8.0));
     hole["record"]["diameter"] = json!(600.0);
-    let questions = specify_core::rules::questions(&analysis, &serde_json::Map::new()).unwrap();
+    let questions = specify_pmi::rules::questions(&analysis, &serde_json::Map::new()).unwrap();
     let question = questions
         .iter()
         .find(|q| q.feature.as_deref() == Some("holes:9") && q.prompt.contains("Ø600"))

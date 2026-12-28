@@ -9,10 +9,10 @@ use haecceity::p21::Document;
 use haecceity::pmi::{self, AttributeSet, AttributeValue, PartPmi};
 use haecceity::step::read_part_definitions;
 use serde_json::{Map, Value, json};
-use specify_core::part::{self, LoadedPart};
-use specify_core::rules::Intent;
-use specify_core::writer::{self, WriteError};
-use specify_core::{api, resume};
+use specify_pmi::part::{self, LoadedPart};
+use specify_pmi::rules::Intent;
+use specify_pmi::writer::{self, WriteError};
+use specify_pmi::{api, resume};
 
 const PROJECT: &str = "draftwright editor project";
 
@@ -47,18 +47,22 @@ fn preview_intent(loaded: &LoadedPart, answers: &Map<String, Value>) -> Intent {
 }
 
 fn project(revision: u32) -> AttributeSet {
-    AttributeSet {
-        name: PROJECT.into(),
-        on: None,
-        items: vec![(
-            PROJECT.into(),
-            AttributeValue::Text(STANDARD.encode(
-                serde_json::to_vec(&json!({"revision": revision, "drawing": "front"})).unwrap(),
-            )),
-        )],
-        description: None,
-        general_property: None,
-    }
+    let mut set = AttributeSet::default();
+    set.name = PROJECT.into();
+    set.items = vec![(
+        PROJECT.into(),
+        AttributeValue::Text(STANDARD.encode(
+            serde_json::to_vec(&json!({"revision": revision, "drawing": "front"})).unwrap(),
+        )),
+    )];
+    set
+}
+
+/// The project set under another name.
+fn named(name: &str) -> AttributeSet {
+    let mut set = project(1);
+    set.name = name.into();
+    set
 }
 
 fn pmi_of(bytes: &[u8]) -> PartPmi {
@@ -91,20 +95,17 @@ fn editor_project_and_other_extras_read_back_and_answers_resume() {
     let loaded = plate();
     let answers = answers("steel");
     let intent = preview_intent(&loaded, &answers);
-    let extra = [
-        project(1),
-        AttributeSet {
-            name: "caller revision".into(),
-            items: vec![
-                ("revision".into(), AttributeValue::Integer(42)),
-                (
-                    "comment".into(),
-                    AttributeValue::Text("O'Brien's part".into()),
-                ),
-            ],
-            ..project(1)
-        },
-    ];
+    let extra = [project(1), {
+        let mut set = named("caller revision");
+        set.items = vec![
+            ("revision".into(), AttributeValue::Integer(42)),
+            (
+                "comment".into(),
+                AttributeValue::Text("O'Brien's part".into()),
+            ),
+        ];
+        set
+    }];
     let (bytes, report) =
         writer::write_bytes_with(&loaded, &intent, Some(&answers), &extra).unwrap();
     assert!(!report.written.is_empty(), "the PMI was written too");
@@ -121,10 +122,15 @@ fn editor_project_and_other_extras_read_back_and_answers_resume() {
         1
     );
     let read = part::load_bytes("written.step", bytes).unwrap();
-    assert_eq!(resume::answers_for(&read).unwrap(), Some(answers.clone()));
+    // ADR P11: stored are the answers that leave no PMI behind.
+    assert_eq!(
+        resume::answers_for(&read).unwrap(),
+        Some(specify_pmi::feature_table::storable(&answers))
+    );
     assert_eq!(
         api::analyse(&read).unwrap()["resume"]["answers"],
-        json!(answers)
+        // ADR P11: stored are the answers that leave no PMI behind.
+        json!(specify_pmi::feature_table::storable(&answers))
     );
 
     let jobs = [(&loaded, &intent, Some(&answers))];
@@ -162,15 +168,10 @@ fn stored_answers_set_and_item_names_are_reserved_even_without_answers() {
     let dir = temp("clash");
     let output = dir.join("untouched.step.gz");
     std::fs::write(&output, b"untouched destination").unwrap();
-    let reserved_set = AttributeSet {
-        name: resume::NAME.into(),
-        ..project(1)
-    };
-    let reserved_item = AttributeSet {
-        // A different set name must not smuggle an answers payload into resume.
-        items: resume::attribute_set(&resume::payload(&loaded, &answers).unwrap()).items,
-        ..project(1)
-    };
+    let reserved_set = named(resume::NAME);
+    let mut reserved_item = project(1);
+    // A different set name must not smuggle an answers payload into resume.
+    reserved_item.items = resume::attribute_set(&resume::payload(&loaded, &answers).unwrap()).items;
     for extra in [reserved_set, reserved_item] {
         let extra = [extra];
         for answers in [Some(&answers), None] {
@@ -228,8 +229,61 @@ fn rewriting_a_resumed_part_replaces_extras_as_it_replaces_answers() {
             1
         );
         let loaded = part::load_bytes("rewritten.step", bytes).unwrap();
-        assert_eq!(resume::answers_for(&loaded).unwrap(), Some(answers.clone()));
+        // ADR P11: this payload retains only answers that leave no PMI behind.
+        assert_eq!(
+            resume::answers_for(&loaded).unwrap(),
+            Some(specify_pmi::feature_table::storable(&answers))
+        );
     }
+}
+
+#[test]
+fn replay_keeps_an_attribute_with_the_old_ambiguous_author_marker() {
+    use haecceity::p21::{Attribute, Edit, RawEntity};
+    let plate = plate();
+    let answers = answers("steel");
+    let custom = named("unclassified original data");
+    let (bytes, _) = writer::write_bytes_with(
+        &plate,
+        &preview_intent(&plate, &answers),
+        Some(&answers),
+        std::slice::from_ref(&custom),
+    )
+    .unwrap();
+    // Prior versions used the same generic marker for caller and engine attributes. Remove
+    // the newer distinction without changing the property or any of its values.
+    let doc = Document::parse(bytes).unwrap();
+    let mut edit = Edit::new();
+    let mut roots = Vec::new();
+    for id in doc.ids() {
+        let Some(RawEntity::Simple {
+            name, attributes, ..
+        }) = doc.get(id)
+        else {
+            continue;
+        };
+        if name == "DESCRIPTION_ATTRIBUTE"
+            && let [Attribute::String(marker), Attribute::EntityRef(root)] = attributes.as_slice()
+            && marker == "specify-pmi:caller-attribute:v1"
+        {
+            let mut old = doc.get(id).unwrap().clone();
+            if let RawEntity::Simple { attributes, .. } = &mut old {
+                attributes[0] = Attribute::String("specify-core:written:v1".into());
+            }
+            edit.replace(id, old);
+            roots.push(*root);
+        }
+    }
+    let legacy = doc.apply(&edit).unwrap().bytes;
+    let loaded = part::load_bytes("old.step", legacy).unwrap();
+    let (after, _) =
+        writer::write_bytes(&loaded, &preview_intent(&loaded, &answers), Some(&answers)).unwrap();
+    assert_attribute(&pmi_of(&after), &custom);
+    assert_eq!(
+        roots.len(),
+        1,
+        "only the caller attribute has its dedicated marker"
+    );
 }
 
 #[test]
@@ -237,10 +291,7 @@ fn adding_to_foreign_pmi_keeps_existing_attributes_and_adds_extras() {
     let loaded = plate();
     let answers = answers("steel");
     let intent = preview_intent(&loaded, &answers);
-    let existing = AttributeSet {
-        name: "foreign project".into(),
-        ..project(1)
-    };
+    let existing = named("foreign project");
     // No stored answers: subsequent writes treat this PMI as foreign and use add mode.
     let (bytes, _) =
         writer::write_bytes_with(&loaded, &intent, None, std::slice::from_ref(&existing)).unwrap();
@@ -252,7 +303,11 @@ fn adding_to_foreign_pmi_keeps_existing_attributes_and_adds_extras() {
     assert_attribute(&read, &existing);
     assert_attribute(&read, &project(2));
     let reopened = part::load_bytes("added.step", bytes).unwrap();
-    assert_eq!(resume::answers_for(&reopened).unwrap(), Some(answers));
+    // ADR P11: stored are the answers that leave no PMI behind.
+    assert_eq!(
+        resume::answers_for(&reopened).unwrap(),
+        Some(specify_pmi::feature_table::storable(&answers))
+    );
 }
 
 #[test]
@@ -276,7 +331,11 @@ fn extras_work_with_atomic_plain_and_gzip_destinations() {
         let read = part::load(&output, None).unwrap();
         assert_eq!(&*read.bytes, &expected.0);
         assert_attribute(&pmi_of(&read.bytes), &extra[0]);
-        assert_eq!(resume::answers_for(&read).unwrap(), Some(answers.clone()));
+        // ADR P11: stored are the answers that leave no PMI behind.
+        assert_eq!(
+            resume::answers_for(&read).unwrap(),
+            Some(specify_pmi::feature_table::storable(&answers))
+        );
         // The parts variant uses the same staging and compression path.
         writer::write_parts_with(&jobs, &output, &extra).unwrap();
         assert_eq!(std::fs::read(&output).unwrap(), bytes);
@@ -343,7 +402,8 @@ fn extras_are_written_on_a_part_of_an_assembly() {
         let back = part::File::of_bytes(Path::new("written.step"), bytes.clone()).unwrap();
         assert_eq!(
             resume::answers_for(&back.load(Some(k)).unwrap()).unwrap(),
-            Some(given[k].clone())
+            // ADR P11: stored are the answers that leave no PMI behind.
+            Some(specify_pmi::feature_table::storable(&given[k]))
         );
         assert_eq!(
             back.parts()[1].instances,

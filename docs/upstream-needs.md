@@ -1,4 +1,4 @@
-# What specify-core-rust needs from quiddity-rust
+# What specify-pmi needs from quiddity-rust
 
 quiddity-rust (quiddity and haecceity) is owned by other runs and is not modified from here.
 Each need below says what is missing, where specify-core uses it, the stand-in this crate uses
@@ -100,15 +100,9 @@ wound outward, at a chordal deflection of 0.001 of the part's diagonal and 0.3 r
 
 **Used by.** `mesh.rs`.
 
-**Stand-in.** `triangulate.rs`: each face triangulated in its parameter space from its boundary
-loops (`uv_loops`), refined until the deflections hold, mapped to 3-D on the exact surface,
-wound by the face's outward normal. A face it cannot triangulate is listed in the mesh's
-`missing` (the format's own way of saying so). Checked by properties: every triangle's centroid
-maps into the face's domain, the triangles' area is within 1% of `face_moments` area, normals
-outward.
-
-**Met when** haecceity offers `Part::triangulate(face, deflection, angular) -> (points,
-triangles)`.
+**Met** (quiddity 0.7.0 stage23): `mesh.rs` uses haecceity's `Part::mesh`, `Part::triangulate`
+and `Part::triangulate_for_deviation`; `triangulate.rs` is deleted. Checked by `tests/mesh.rs`
+(area, centroid deviation, outward winding, convergence).
 
 ## U5. Overlap area of two coplanar faces
 
@@ -238,7 +232,7 @@ Python's read-back of every file it wrote (`tests/existing.rs`) and a live write
 with a face finish.
 
 **Met when** `pmi::read` reports these notes with their faces (for instance a `Note` on the
-aspect's feature), or specify-core-rust no longer needs to read Python-written files.
+aspect's feature), or specify-pmi no longer needs to read Python-written files.
 
 **Status (2026-10-09): met upstream, stand-in still in use** (quiddity-rust 86b11ba, pinned at
 10884b8): `pmi::read` puts each such note on the faces of the aspect written after it
@@ -308,7 +302,7 @@ degenerate corner, a side whose image leaves the face); at 5798c59 they triangul
 0.06% of the exact area. Closed B-spline surfaces are also left non-periodic, so their loops
 jump at the seam.
 
-**Used by.** `triangulate.rs` (and so `mesh.rs` and the anchors' largest-triangle fallback).
+**Used by.** haecceity's mesher (and so `mesh.rs` and `Part::face_anchor`'s triangle fallback).
 
 **Stand-in.** Closed freeform directions are detected (the surface's two parameter sides are
 the same points) and loops unwrapped across them locally; a polygon side along a parameter line
@@ -404,3 +398,19 @@ this relationship only between two `DRAUGHTING_MODEL`s (saved views), never with
 representation; haecceity does not evaluate the relationship's WR1-WR3 (`express_rules.rs`).
 What would meet the need for OpenCascade-based readers: relating the symbols' draughting model
 in a form those files use, or leaving the relationship out (Q16).
+
+## U16. Closest-point projection across a closed NURBS trim seam
+
+**Missing.** A trimmed-curve closest-point query that considers both sides of a
+closed NURBS seam. `Curve::parameter` can select one endpoint as its sampled seed
+and clamp there, missing a nearer point just inside the other endpoint.
+
+**Used by.** Requested mesh boundary-deviation measurement (`mesh.rs`), including
+cgb217 face 29's closed NURBS trim.
+
+**Stand-in.** `trim_projection` tries both one-sided seam seeds with bounded Newton
+steps, retaining only closer exact `Curve::value` evaluations.
+
+**Met when** haecceity projects onto a supplied trimmed parameter interval across
+both seam branches, returning the closest point or an explicit failure. The local
+seam-specific inversion can then be removed.

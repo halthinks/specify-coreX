@@ -1,7 +1,7 @@
 # Assembly BOM (For #79)
 
 The STEP file is the authority for the drawing pack, assembly parts list and CSV.
-`specify-core bom assembly.step` returns a JSON array, one row per distinct geometric
+`specify-pmi bom assembly.step` returns a JSON array, one row per distinct geometric
 part definition in the loader's flat assembly parts list. Instances of the same part
 share a row. Nested assemblies are flattened, using the loader's placed leaf count.
 Part indexes select the current file's parts for `analyse --part`; they are not identities.
@@ -49,8 +49,9 @@ UDA names to interpret them; XCAF is only expected to expose the native material
 ## JSON and APIs
 
 Every BOM value is an object with `value` and `source`. `source` is `file` for
-pre-existing export data, `answered` for explicit BOM answers or saved material
-answers, and `default` for suggestions and automatic item allocation. Unknown values
+pre-existing export data and for the material the file states (whoever wrote it, ADR P11),
+`answered` for explicit BOM answers, and `default` for suggestions and automatic item
+allocation. Unknown values
 are JSON null. Unnumbered files are not numbered merely by reading.
 
 ```json
@@ -62,23 +63,21 @@ are JSON null. Unnumbered files are not numbered merely by reading.
   "description": {"value": "Brass shank", "source": "answered"},
   "revision": {"value": null, "source": "default"},
   "make_buy": {"value": "made", "source": "answered"},
-  "material": {"value": "Brass", "source": "answered"},
+  "material": {"value": "Brass", "source": "file"},
   "quantity": {"value": 1, "source": "file"},
   "optional": {"value": false, "source": "answered"},
   "stock": {"value": "to be made", "source": "answered"}
 }]
 ```
 
-- Rust: `specify_core::bom::{read(&File), read_path(&Path), read_bytes(Vec<u8>)}`,
+- Rust: `specify_pmi::bom::{read(&File), read_path(&Path), read_bytes(Vec<u8>)}`,
   returning `Vec<Item>`. `Item` and `Field` support serde.
-- CLI: `specify-core bom assembly.step` (also accepts gzip through the normal loader).
-- Python: `specify_core.bom(path)` or `specify_core.api.bom(path)`.
+- CLI: `specify-pmi bom assembly.step` (also accepts gzip through the normal loader).
+- Python: `specify_pmi.bom(path)` or `specify_pmi.api.bom(path)`.
 - WASM: `JSON.parse(IntentEngine.bom(stepBytes))`. The STEP size limit also applies.
 - Assembly analysis adds `bom`, that part's row, even before writing is requested.
   This Rust-engine extension lets the editor show optional questions from current file data;
-  reading it never accepts suggestions or allocates numbers. The archived Python oracle
-  predates BOM support: exact per-part departures are recorded in
-  [the analysis ledger](../tests/fixtures/known_differences/analysis.json). Existing `parts`, `analyse --part`
+  reading it never accepts suggestions or allocates numbers. Existing `parts`, `analyse --part`
   and multi-part `write` workflows continue to select the parts being answered.
   Analysis derives only the selected row from the existing parsed document and PMI
   reading, rather than loading and reading the whole BOM again. A resumed part reads
@@ -86,21 +85,40 @@ are JSON null. Unnumbered files are not numbered merely by reading.
 
 ## Opt-in questions and writes
 
-Questions are `bom.make_buy`, `bom.description`, `bom.part_number`, `bom.revision`,
-`bom.optional`, `bom.stock`. They have `optional: true`, a null `default`, and a
-`suggestions` array with the proposed value and a `reason`. Existing part numbers and
+Questions are `bom.make_buy`, `bom.description`, `bom.part_number`, `bom.revision` and
+`bom.optional`. They have `optional: true`, a null `default`, attention `routine`, and a
+`suggestions` array with the proposed value (none for part number and revision); make/buy's
+`reason` is its proposal ("From the file", "Your answer" for one given earlier in Specify, or
+"Proposed: …"). Its one `check` is a standard-hardware name on a part recognised with pockets,
+proposed made. Stock follows make/buy. An edit list can approve the `bom.stock`
+suggestion or fill the field explicitly. Existing part numbers and
 revisions are not asked again. BOM questions never block a write and are excluded from
-`--accept-defaults` / `with_all_defaults`. Material remains `part.material`.
+routine PMI suggestions. Material remains `part.material`. They are asked
+only of a part of a file the BOM can be written into (`bom::assembly_shape`): an assembly
+product definition with a shape, and an assembly occurrence of every part. A file of several
+products with no `NEXT_ASSEMBLY_USAGE_OCCURRENCE` is not asked them (#149).
 
-A write opts in when its intent contains at least one explicit `bom.*` answer, or when
-BOM suggestions are explicitly accepted (using a current assembly analysis):
+Editable BOM fields appear in `analysis.table.rows` under their `bom.*` IDs. Native
+data (`source: "file"`) and explicit STEP property overrides (`source: "answered"`)
+are `stated`. Replace either with `change`, using the row's `value` as `expect`.
+Specify appends the override and preserves the existing STEP records. For example,
+`{"change":{"bom.description":{"to":"Revised plate","expect":"Mounting plate"}}}`.
+A different `fill` and a `clear` both direct the caller to `change`. An equal
+`fill` is unchanged. The table uses `"yes"` and `"no"` for `bom.optional`.
+Native `.NOT_KNOWN.` on a specified-source formation leaves make/buy a gap. “Made or bought?” offers Specify’s suggestion, and `fill` writes the answer as an override.
 
-- CLI: `specify-core write asm.step analysis.json answers.json -o out.step --bom`
-  (one analysis/answers pair per part to include; `--accept-defaults` independently accepts PMI).
-- Rust: apply/preview normally, then `bom::accept_suggestions(&analysis, &answers, &mut intent)`.
-- Python: `api.apply(analysis, answers, accept_defaults=True, bom=True)`.
-- WASM: `session.writePmi(answersJson, project, payload, true)`; omitted/false fourth argument
-  keeps the existing behavior. Native session API: `write_pmi_with_bom(..., true)`.
+Missing values and suggestions (`source: "default"`) are `gap` rows. A recorded
+`default.<field>` marks a suggestion, and native data can still supersede it. Use
+`fill` or `accept_suggestions` on these rows. For example,
+save `{"fill":{"bom.revision":"B"},"accept_suggestions":["bom.description"]}`
+as `edits.json`, then run `specify-pmi write asm.step edits.json --part 0 -o out.step`.
+Use `specify-pmi parts asm.step` to find the index. Apply another list to the output to
+edit another part. Opening a part with WASM `IntentEngine.openPart` or selecting a part
+in Python `api.write` accepts the same list. A file without assembly structure refuses
+BOM fields with `bom_no_assembly`.
+
+The Rust and Python intent builders can preview BOM suggestions through
+`bom::accept_suggestions` and `api.apply(..., bom=True)` respectively.
 
 Without opt-in, neither single parts nor assemblies receive new BOM records, history,
 numbers or owner changes; the ordinary PMI write bytes remain unchanged. Reading never
@@ -111,7 +129,9 @@ Hardware is proposed bought by whole tokens and the last noun, ignoring size suf
 screws, washers, dowels, bearings, nuts, bolts, rivets, circlips, pins, studs, fasteners.
 A project drawing number such as `GRM-03` or recognised pockets/keyways strongly suggests
 made, including bespoke screws. `bearing housing`, `leadscrew`, `minute` suggest made.
-Descriptions suggest the display name, optional suggests no, stock suggests to-be-made.
+Descriptions suggest the display name and optional suggests no. Stock follows make/buy: a
+bought part is proposed from stock and a made part to be made; `not known` proposes no stock.
+When suggestions are accepted, an explicit `bom.make_buy` answer decides the stock proposal.
 
 Only explicit BOM answers have source `answered`. Accepted suggestions have source
 `default`, marked by boolean `default.<field>` UDA items. Empty text is never stored.
@@ -130,11 +150,14 @@ items `history.000001`, `history.000002`, … each hold up to 2,048 characters. 
 them to obtain compact JSON:
 `{"schema":1,"high_water":12,"entries":[{"number":1,"name":"…","geometry":{…}}]}`.
 `geometry` is quiddity's versioned recognition fingerprint, including faces/features.
+quiddity never matches fingerprints of another version, so entries written before
+quiddity 0.5.0 (fingerprint/3) are re-fingerprinted from the file that holds the history,
+whenever that file is at hand (a write into it): each entry takes the part carrying its item number,
+or failing that the one part with its name. A transported history kept from before the
+upgrade without its file cannot be re-fingerprinted, and its parts receive new numbers.
 An entry also carries `fields`, a snapshot of the answered BOM UDA items, so a renamed
 part can retain its BOM data through geometric matching. An optional `material` snapshot
-holds an answered material for assembly revision carry; the revision API restores it as
-`part.material` only when the new export lacks a material, using the existing writer.
-Occurrence UDAs remain the
+holds an answered material. Occurrence UDAs remain the
 public read contract. Snapshots append; the last valid snapshot is current, and counters cannot decrease.
 Corrupt histories refuse the write. Numbers start at 1; every new number is above the
 high-water mark. Removed entries disappear from the current snapshot, retiring their
@@ -147,18 +170,17 @@ two-face parts). Identical duplicate parts retain stored identities first, then 
 names and stored/occurrence order; they do not acquire new numbers due to ambiguity.
 STEP entity IDs never establish identity. A fresh CAD export with no transported history
 has no prior allocation to preserve and starts at 1 (unless native find numbers exist).
-`revision::diff` carries the history in opaque answer member `_specify_bom`; retain it
-alongside `_specify_characteristic_numbers`. Destination history wins over transport.
-For assembly changes, `revision::assembly::diff` exposes `bom_history` when present,
-its optional per-part `bom_answers` supplies geometrically carried BOM answers, and
-`answers()` (CLI `answers.json`) includes the transport on every new part,
-even when all parts have been renamed and none pairs by name for PMI comparison.
-Keep the returned transport in answers passed to `write`, including subset writes.
+The writer still accepts a history transported in the opaque answer member `_specify_bom`
+(destination history wins over transport). `diff` no longer produces one: it reads the two
+files' PMI only and returns no answers (ADR P11). `carry OLD NEW -o OUT` carries the history
+to a new revision ([carry.md](carry.md)): each new part matched to an old one keeps its item
+number and BOM answers, and the old history's retired numbers stay retired.
 BOM matching uses geometry independently of the existing assembly PMI name-pairing rule.
 
 BOM updates append their complete current overrides and leave earlier UDA records
-intact. Omitting a BOM answer preserves its earlier explicit value; use `no` or `not known`
-to change enum values. Empty text is ignored. Only explicit fields, never suggestions,
+intact. Omitting a BOM field preserves its earlier explicit value. Use `change` with
+the appropriate enum value, such as `"no"` or `"not known"`. A replacement text
+value must be non-empty. Only explicit fields, never suggestions,
 are carried in history to later revisions. A write without BOM intent adds no BOM/history records and takes
 the previous PMI path. An identical resumed write is byte-identical. The BOM append
 verifies every original candidate record and reads back every field and history before

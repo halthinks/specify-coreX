@@ -1,15 +1,15 @@
 //! Answers stored in a written STEP and resumed from it (port of `resume.py`).
 //!
-//! Writing a part, specify-core also stores the answers it was given in the file, so that
-//! opening the file again resumes them. Replace-mode files analyse the geometry alone;
-//! scoped Add-mode files also retain foreign PMI as existing interview answers. A mixed
-//! rewrite removes only provenance-marked Specify requirements before adding replacements.
-//! Add payloads carry `pmi_scope: "specify-core:written:v1"`; legacy payloads without it
-//! retain their previous behavior. The payload is
-//! Python's: `{schema, answers, part, face_count, faces}` as compact JSON, base64-encoded (a
-//! Part 21 string then needs no escapes), `faces` being a [`fingerprint`] of the part's faces
-//! that is checked before unnamed face indices are trusted. Named parts write schema 3 with
-//! authored STEP names; wholly unnamed parts keep schema 2 and its bytes. Schemas 1/2 still read.
+//! Writing a part, specify-pmi also stores in the file the answers that leave no PMI behind
+//! (decided none, and choices): ADR P11, the file's PMI is the only copy of the rest. Older
+//! files store every answer; those that repeat the file's PMI are ignored on reading. Older
+//! payloads carry `pmi_scope`, which only picks among several stored frames. Schema 3 payloads
+//! store `{schema: 3, answers, part, face_count, geometry?, face_names?}` as compact JSON,
+//! base64-encoded (a Part 21 string then needs no escapes): `geometry` holds Quiddity's own
+//! versioned [`quiddity::correspondence::Fingerprints`] (face and feature fingerprints with
+//! `fingerprint_version`) for unnamed and mixed parts, and `face_names` holds unique authored
+//! `f:` STEP face names when present. Legacy schemas 1 and 2 store Specify's own SHA-256 face
+//! hash in `faces` and stay readable; the next save rewrites them as schema 3.
 //!
 //! **Where it is stored.** Python appends its own text: `PROPERTY_DEFINITION('pmi-assist
 //! answers','schema 1',#pd)` with a representation holding one
@@ -18,14 +18,15 @@
 //! ([`attribute_set`]: `AttributeSet` 'pmi-assist answers' with that one string item), within
 //! the same `pmi::write` edit as the PMI: a standard construct that haecceity's reader consumes
 //! as the part's, so a replace removes it with the PMI it describes. Both forms carry the same
-//! `DESCRIPTIVE_REPRESENTATION_ITEM('pmi-assist answers','<base64>')`, which is all Python's
-//! reader looks for, so each engine resumes the other's files; [`stored`] reads both.
+//! `DESCRIPTIVE_REPRESENTATION_ITEM('pmi-assist answers','<base64>')` (or haecceity's ordered
+//! text compound when the encoded text exceeds the literal bound); [`stored`] reads all forms.
 //!
 //! In an assembly each part's answers are stored on that part and say which part they are for;
 //! a part with none stored has no resumable interview. Older Add-mode parts can carry
 //! Specify provenance without saved answers and still open as existing PMI.
 
 pub(crate) mod names;
+pub mod truth;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,24 +42,129 @@ use crate::part::LoadedPart;
 use crate::pyfmt::round_half_even;
 use crate::pyjson;
 
-/// Latest stored-answer schema: 3 adds indexed `face_names` (null for unnamed faces),
-/// with geometric fingerprints only for mixed parts. Wholly unnamed parts still write 2.
+/// Latest stored-answer schema: 3 stores Quiddity's own versioned `geometry` fingerprints
+/// (faces and features with `fingerprint_version`) and optional indexed authored `face_names`
+/// (null for unnamed faces), instead of Specify's own SHA-256 face hash.
 /// Readers unaware of 3 ignore the entire stored-answer item, keeping standard STEP PMI.
 pub const SCHEMA: i64 = 3;
 
-/// Accepted schemas: signed-zero legacy 1, unsigned-zero 2, and authored-name 3.
+/// Accepted schemas: signed-zero legacy 1, unsigned-zero legacy 2, and Quiddity-fingerprint /
+/// authored-name 3.
 pub const SCHEMAS: [i64; 3] = [1, 2, SCHEMA];
 
+/// User-facing notice emitted when a STEP file carries saved answers for this part whose
+/// fingerprint does not match and could not be recovered. Never drop saved answers silently.
+pub const NOT_REUSED_MESSAGE: &str =
+    "Saved answers in this file were not reused: the part has changed since they were saved";
+
 /// The name of the stored item (and of the attribute set holding it): Python's, kept from
-/// before specify-core was renamed so that older files still resume.
+/// before specify-pmi was renamed so that older files still resume.
 pub const NAME: &str = "pmi-assist answers";
 
-/// Add-mode payloads scope replacement to provenance-marked requirements. Absence keeps
-/// legacy resume semantics, including 0.1.7 Add-mode files with no stored answers.
-pub(crate) fn scoped(doc: &Document, part: usize) -> bool {
-    stored_with_form(doc).get(&part).is_some_and(|(p, _)| {
-        p.get("pmi_scope").and_then(Value::as_str) == Some(crate::provenance::MARKER)
-    })
+/// The payload member holding carry blocks on questions not asked when written (#126):
+/// `{question ID: diff reason}`, beside `answers` and never inside it, as older builds refuse
+/// `_specify` among answers (and ignore unknown payload members). On resume they return as the
+/// answers' `_specify.unresolved`, so a block applies again once its question is asked.
+pub const UNRESOLVED: &str = "unresolved";
+
+/// The payload member giving the length each answer on shared curved ends was given for
+/// (`{answer ID: mm}`, #477), beside `answers`; older builds ignore it. Such an ID ends in an
+/// axis of the part's frame, which a later quiddity may turn: an answer whose size is no
+/// longer the one saved ([`drop_turned_lengths`]) is asked again.
+pub const LENGTHS: &str = "lengths";
+
+/// The payload member keeping saved answers that were not reused when the answers were last
+/// written (`{answer ID: answer}`), beside `answers` and never inside it. A later edit carries
+/// them forward unchanged, and reading them reports them as not reused, so they survive with
+/// their warning and are never attached to a face of the current evidence.
+pub const UNREUSED: &str = "unreused";
+
+/// Optional companion map (`{answer ID: reason}`) preserving the true reason an entry in
+/// [`UNREUSED`] was left open across saves.
+pub const UNREUSED_REASONS: &str = "unreused_reasons";
+
+/// Optional overflow list (`[{id, answer, reason}]`) when multiple distinct unresolved values
+/// share the same answer ID, so collisions never overwrite an earlier listed value.
+pub const UNREUSED_COLLISIONS: &str = "unreused_collisions";
+
+/// Stored answers whose ID no question can have (a STEP written before such IDs were
+/// refused, #126) are left open with a reason rather than resumed, so the rules, which refuse
+/// them, can still open the part.
+fn without_unknown(out: &mut Resumed) {
+    let unknown: Vec<(String, Value)> = out
+        .answers
+        .iter()
+        .filter(|(id, _)| !crate::input::known_id(id))
+        .map(|(id, answer)| (id.clone(), answer.clone()))
+        .collect();
+    out.answers.retain(|id, _| crate::input::known_id(id));
+    for (id, answer) in unknown {
+        out.unresolved.push(UnresolvedAnswer {
+            id,
+            feature: None,
+            answer,
+            reason: "unknown answer ID: no question has it, so it was not resumed".into(),
+            automatic: false,
+        });
+    }
+}
+
+/// The payload's carry blocks ([`UNRESOLVED`]) as answers' metadata, when well formed. A
+/// 0.2 payload's kept conflicts (`kept`) are ignored: ADR P11 has no conflicts to keep.
+fn restore_blocks(
+    payload: &Map<String, Value>,
+    migrated: &[(String, String)],
+    answers: &mut Map<String, Value>,
+) {
+    restore_unresolved(payload, answers);
+    // Older writes could mark a failed PMI approval as decided. Reopen those
+    // answers so they cannot satisfy the interview without a write.
+    let key = crate::feature_table::NO_PMI;
+    if let Some(ids) = payload.get(key).and_then(Value::as_array)
+        && !ids.is_empty()
+        && ids.iter().all(Value::is_string)
+    {
+        let mut kept = Vec::new();
+        // A general size on a datum's own faces was stored here while the writer omitted it;
+        // it is written now (#339), so that approval reopens like any other unwritten one.
+        for raw in ids {
+            let orig = raw.as_str().unwrap_or_default();
+            let id = migrated
+                .iter()
+                .find(|(from, _)| from == orig)
+                .map_or(orig, |(_, to)| to.as_str());
+            if answers
+                .get(id)
+                .is_some_and(|v| crate::feature_table::is_general_location(id, v))
+            {
+                kept.push(Value::String(id.to_string()));
+            } else {
+                answers.shift_remove(id);
+            }
+        }
+        if kept.is_empty() {
+            return;
+        }
+        let meta = answers
+            .entry(crate::answer_file::META)
+            .or_insert_with(|| json!({}));
+        if let Some(meta) = meta.as_object_mut() {
+            meta.insert(key.into(), Value::Array(kept));
+        }
+    }
+}
+
+fn restore_unresolved(payload: &Map<String, Value>, answers: &mut Map<String, Value>) {
+    if let Some(blocks) = payload.get(UNRESOLVED).and_then(Value::as_object)
+        && !blocks.is_empty()
+        && blocks.values().all(Value::is_string)
+        && !answers.contains_key(crate::answer_file::META)
+    {
+        answers.insert(
+            crate::answer_file::META.into(),
+            json!({ UNRESOLVED: blocks }),
+        );
+    }
 }
 
 /// The faces in order, by kind and centroid rounded to 3 decimals: what answers refer to, as
@@ -80,11 +186,37 @@ fn rounded_faces(loaded: &LoadedPart) -> Result<Value, FeatureError> {
         describe_faces(loaded)?
             .iter()
             .map(|f| {
-                let centroid: Vec<Value> = f
+                // An unmeasured face has no centroid: its place is kept, with `null` (schemas 2 and 3 hash it as an empty list, see `fingerprint_of`).
+                let centroid: Option<Vec<Value>> = f
                     .centroid
-                    .iter()
-                    .map(|&c| json!(round_half_even(c, 3)))
-                    .collect();
+                    .map(|c| c.iter().map(|&c| json!(round_half_even(c, 3))).collect());
+                json!([f.kind, centroid])
+            })
+            .collect(),
+    ))
+}
+
+/// The faces as `[kind, [x, y, z]]` using `part`'s face moments (used to recover legacy
+/// schema 1/2 payloads written before haecceity 0.5.6 #317 switched public `face_moments`
+/// from projected 3D edges to STEP's declared master pcurves).
+fn rounded_faces_with_part(
+    loaded: &LoadedPart,
+    part: &haecceity::Part,
+) -> Result<Value, FeatureError> {
+    Ok(Value::Array(
+        describe_faces(loaded)?
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let centroid: Option<Vec<Value>> = f.centroid.and_then(|_| {
+                    part.face_moments(i).map(|m| {
+                        m.centroid
+                            .map(|x| round_half_even(x, 6))
+                            .iter()
+                            .map(|&c| json!(round_half_even(c, 3)))
+                            .collect()
+                    })
+                });
                 json!([f.kind, centroid])
             })
             .collect(),
@@ -129,7 +261,8 @@ pub fn fingerprint_of(faces: &Value, schema: i64) -> String {
         .collect()
 }
 
-/// The payload Python's `embed` stores for `answers` given for `loaded`, in its key order.
+/// The payload stored for `answers` given for `loaded`, in its key order: schema 3 with
+/// Quiddity's versioned `geometry` fingerprints (and `face_names` when authored names exist).
 pub fn payload(loaded: &LoadedPart, answers: &Map<String, Value>) -> Result<Value, FeatureError> {
     let evidence = evidence(loaded)?;
     let mut payload = json!({
@@ -137,14 +270,67 @@ pub fn payload(loaded: &LoadedPart, answers: &Map<String, Value>) -> Result<Valu
         "answers": answers,
         "part": loaded.binding.part,
         "face_count": loaded.binding.face_count,
-        "faces": evidence["faces"],
     });
-    for key in ["face_names", "geometry"] {
+    for key in ["faces", "face_names", "geometry"] {
         if let Some(value) = evidence.get(key) {
             payload[key] = value.clone();
         }
     }
+    if answers
+        .keys()
+        .any(|id| crate::rules::general_rows::is_shared_length(id))
+    {
+        let mut lengths = crate::dimensioning::shared_lengths(&loaded.part);
+        lengths.retain(|id, _| answers.contains_key(id));
+        if !lengths.is_empty() {
+            payload[LENGTHS] = json!(lengths);
+        }
+    }
     Ok(payload)
+}
+
+/// Takes out of `resumed` each answer on shared curved ends whose size is not the one it was
+/// saved for ([`LENGTHS`]), and reports it: it must not move to the other size.
+pub(crate) fn drop_turned_lengths(loaded: &LoadedPart, resumed: &mut Resumed) {
+    let ids: Vec<String> = resumed
+        .answers
+        .keys()
+        .filter(|id| crate::rules::general_rows::is_shared_length(id))
+        .cloned()
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let Some(payload) = stored(&loaded.bytes).remove(&loaded.binding.part) else {
+        return;
+    };
+    let saved = map_in(&payload, LENGTHS);
+    let now = crate::dimensioning::shared_lengths(&loaded.part);
+    for id in ids {
+        let from = resumed
+            .migrated
+            .iter()
+            .find(|(_, to)| *to == id)
+            .map_or(id.as_str(), |(from, _)| from.as_str());
+        let Some((saved, now)) = saved.get(from).and_then(Value::as_f64).zip(now.get(&id)) else {
+            continue;
+        };
+        if (saved - now).abs() < crate::feature_table::SAME_VALUE {
+            continue;
+        }
+        if let Some(value) = resumed.answers.shift_remove(&id) {
+            resumed.dropped_answers.push(DroppedAnswer {
+                reason: format!(
+                    "it was given for a size of {} mm, and {id} now measures {} mm; the question \
+                     is open again",
+                    crate::pyfmt::g(saved),
+                    crate::pyfmt::g(*now)
+                ),
+                id,
+                value,
+            });
+        }
+    }
 }
 
 /// `payload` as stored: compact JSON (`separators=(",", ":")`), base64.
@@ -155,13 +341,11 @@ pub fn encode(payload: &Value) -> String {
 /// The user defined attribute that stores `payload` on its part, written by the writer in the
 /// same edit as the part's PMI.
 pub fn attribute_set(payload: &Value) -> AttributeSet {
-    AttributeSet {
-        description: None,
-        general_property: None,
-        name: NAME.into(),
-        on: None,
-        items: vec![(NAME.into(), AttributeValue::Text(encode(payload)))],
-    }
+    crate::pmi_origin::attribute_set(
+        NAME,
+        None,
+        vec![(NAME.into(), AttributeValue::Text(encode(payload)))],
+    )
 }
 
 /// Whether `set` is stored answers (this port's form), not PMI.
@@ -169,6 +353,30 @@ pub fn is_answers(set: &AttributeSet) -> bool {
     set.name == NAME
         && set.on.is_none()
         && matches!(set.items.as_slice(), [(name, AttributeValue::Text(_))] if name == NAME)
+}
+
+/// Whether an answer attribute is unreadable or its face evidence rejects the part.
+/// The writer can preserve such an unmarked attribute as input data without resuming it.
+pub(crate) fn unrecognised_attribute(
+    loaded: &LoadedPart,
+    set: &AttributeSet,
+) -> Result<bool, FeatureError> {
+    let [(_, AttributeValue::Text(text))] = set.items.as_slice() else {
+        return Ok(false);
+    };
+    let Some(payload) = decode(text) else {
+        return Ok(true);
+    };
+    if schema_of(&payload) == Some(3) {
+        if payload.get("face_names").is_some() {
+            return Ok(false);
+        }
+        return Ok(matches!(
+            match_geometry(loaded, &payload),
+            Ok(GeometryMatch::Mismatch | GeometryMatch::Symmetric) | Err(_)
+        ));
+    }
+    Ok(check(loaded, &payload, true)? == Check::Mismatch)
 }
 
 /// Every part's stored answers in the STEP text `bytes`, by part (Python's `stored`): each
@@ -196,7 +404,7 @@ pub fn stored_in(doc: &Document) -> BTreeMap<usize, Map<String, Value>> {
 /// [`stored_in`], with whether each payload is stored as this port writes it (a user defined
 /// attribute) rather than in Python's own form: only the former is this port's to resume when
 /// its schema 1 fingerprint cannot be reproduced ([`Check::Legacy`]).
-fn stored_with_form(doc: &Document) -> BTreeMap<usize, (Map<String, Value>, bool)> {
+pub(crate) fn stored_with_form(doc: &Document) -> BTreeMap<usize, (Map<String, Value>, bool)> {
     let mut out = BTreeMap::new();
     for id in items_in_file_order(doc, NAME) {
         let Some(text) = descriptive_text(doc, id) else {
@@ -327,6 +535,12 @@ pub(crate) fn descriptive_text(doc: &Document, id: u64) -> Option<String> {
 /// A stored string's payload, if it is one: base64 (the characters Python's pattern allows,
 /// strictly decoded) of a JSON object of one of [`SCHEMAS`] whose `answers` is an object.
 fn decode(text: &str) -> Option<Map<String, Value>> {
+    let payload = decode_any(text)?;
+    schema_of(&payload).is_some().then_some(payload)
+}
+
+/// [`decode`], whatever the payload's schema.
+fn decode_any(text: &str) -> Option<Map<String, Value>> {
     if !text
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
@@ -337,8 +551,37 @@ fn decode(text: &str) -> Option<Map<String, Value>> {
     let Value::Object(payload) = serde_json::from_slice::<Value>(&raw).ok()? else {
         return None;
     };
-    (schema_of(&payload).is_some() && payload.get("answers").is_some_and(Value::is_object))
+    payload
+        .get("answers")
+        .is_some_and(Value::is_object)
         .then_some(payload)
+}
+
+/// The newest schema above [`SCHEMA`] among answers stored for part `part` in `doc`: answers
+/// a later version of Specify saved, which this one cannot read (and so would drop on a save).
+pub fn newer_schema_in(doc: &Document, part: usize) -> Option<i64> {
+    items_in_file_order(doc, NAME)
+        .into_iter()
+        .filter_map(|id| decode_any(&descriptive_text(doc, id)?))
+        .filter(|p| match p.get("part") {
+            None => part == 0,
+            Some(Value::Number(n)) => n.as_u64() == Some(part as u64),
+            _ => false,
+        })
+        .filter_map(|p| match p.get("schema") {
+            Some(Value::Number(n)) => n.as_i64().filter(|&s| s > SCHEMA),
+            _ => None,
+        })
+        .max()
+}
+
+/// The message for answers saved under schema `schema`, newer than this version reads.
+pub fn newer_schema_message(schema: i64) -> String {
+    format!(
+        "this file's saved answers use schema {schema}, newer than the schema {SCHEMA} this \
+         version of Specify reads; they are not used, and saving to this file is refused so \
+         they are not lost. Open it with a newer Specify"
+    )
 }
 
 /// Which of [`SCHEMAS`] a payload is, compared as Python's `==` compares (so `1.0`, and `true`
@@ -353,13 +596,54 @@ fn schema_of(payload: &Map<String, Value>) -> Option<i64> {
 }
 
 /// Stored answers for this part. Schemas 1/2 require their existing face-count and
-/// fingerprint checks (including [`Check::Legacy`]); their original keys are preserved.
+/// fingerprint checks (including [`Check::Legacy`]). Verified supports are rematched to
+/// current feature IDs; legacy unverified answers are matched by ID.
 /// Schema 3 rematches authored names and unnamed evidence to the current geometry and
 /// returns only applicable answers, even across a rebuild. Missing or ambiguous supports
 /// are excluded. Use [`report_for_parsed`] or [`crate::api::analyse`] to retain those
 /// unresolved values and their diagnostics. [`stored`] exposes the original raw payload.
 /// An error describing faces or recognising named supports is returned to the caller.
 pub fn answers_for(loaded: &LoadedPart) -> Result<Option<Map<String, Value>>, FeatureError> {
+    stored_answers(loaded, Need::Answers(None))
+}
+
+/// [`answers_for`], matched against `features`, `loaded`'s features already recognised.
+pub(crate) fn answers_with(
+    loaded: &LoadedPart,
+    features: &[crate::features::Feature],
+) -> Result<Option<Map<String, Value>>, FeatureError> {
+    stored_answers(loaded, Need::Answers(Some(features)))
+}
+
+/// Whether [`answers_for`] returns answers, without rematching schema-1/2 feature answers.
+pub(crate) fn has_answers(loaded: &LoadedPart) -> Result<bool, FeatureError> {
+    Ok(stored_answers(loaded, Need::Presence)?.is_some())
+}
+
+/// What [`stored_answers`] is asked for.
+#[derive(Clone, Copy)]
+enum Need<'a> {
+    /// Only whether there are answers.
+    Presence,
+    /// The answers, matched to the part's features (recognised here when not given).
+    Answers(Option<&'a [crate::features::Feature]>),
+}
+
+/// `known`, or `loaded`'s features recognised now.
+fn recognised<'a>(
+    loaded: &LoadedPart,
+    known: Option<&'a [crate::features::Feature]>,
+) -> Result<std::borrow::Cow<'a, [crate::features::Feature]>, FeatureError> {
+    Ok(match known {
+        Some(features) => std::borrow::Cow::Borrowed(features),
+        None => std::borrow::Cow::Owned(crate::features::recognise(loaded)?),
+    })
+}
+
+fn stored_answers(
+    loaded: &LoadedPart,
+    need: Need,
+) -> Result<Option<Map<String, Value>>, FeatureError> {
     let Ok(doc) = Document::parse(loaded.bytes.to_vec()) else {
         return Ok(None);
     };
@@ -367,19 +651,90 @@ pub fn answers_for(loaded: &LoadedPart) -> Result<Option<Map<String, Value>>, Fe
         return Ok(None);
     };
     if schema_of(&payload) == Some(3) {
-        let features = crate::features::recognise(loaded)?;
+        if payload.get("face_names").is_none() {
+            let matched = match match_geometry(loaded, &payload) {
+                Ok(m) => m,
+                Err(_) => return Ok(None),
+            };
+            let Some(answers) = payload.get("answers").and_then(Value::as_object) else {
+                return Ok(None);
+            };
+            let mut resumed = match matched {
+                GeometryMatch::Mismatch => return Ok(None),
+                GeometryMatch::Symmetric => {
+                    let held = open(answers, SYMMETRIC);
+                    if held.answers.is_empty() {
+                        return Ok(None);
+                    }
+                    held
+                }
+                GeometryMatch::SameOrder => {
+                    let Need::Answers(known) = need else {
+                        return Ok(Some(answers.clone()));
+                    };
+                    let features = if answers.keys().any(|id| answer_feature(id).is_some()) {
+                        recognised(loaded, known)?
+                    } else {
+                        std::borrow::Cow::Owned(Vec::new())
+                    };
+                    rematch(answers, &features)
+                }
+                GeometryMatch::Mapped(faces) => {
+                    let Need::Answers(known) = need else {
+                        return Ok(Some(answers.clone()));
+                    };
+                    let features = recognised(loaded, known)?;
+                    rematch_by(answers, &features, Matching::Mapped(&faces))
+                }
+            };
+            without_unknown(&mut resumed);
+            restore_blocks(&payload, &resumed.migrated, &mut resumed.answers);
+            extend_unreused(&mut resumed, &payload);
+            resumed
+                .answers
+                .extend(crate::bom::answered_in(&doc, &loaded.definition));
+            return Ok(Some(resumed.answers));
+        }
+        let known = match need {
+            Need::Answers(known) => known,
+            Need::Presence => None,
+        };
+        let features = recognised(loaded, known)?;
         return Ok(report_for_parsed(loaded, Some(&doc), &features)?.map(|r| r.answers));
     }
-    let mut answers = match check(loaded, &payload, form)? {
+    let mut resumed = match check(loaded, &payload, form)? {
         Check::Mismatch => None,
-        Check::Verified | Check::Legacy => {
-            payload.get("answers").and_then(Value::as_object).cloned()
+        state @ (Check::Verified | Check::Legacy) => {
+            if let Some(answers) = payload.get("answers").and_then(Value::as_object) {
+                // Part/datum-only payloads need no feature recognition. Keep
+                // geometry work off the common settings-only reopen/write path.
+                let Need::Answers(known) = need else {
+                    return Ok(Some(answers.clone()));
+                };
+                let features = if answers.keys().any(|id| answer_feature(id).is_some()) {
+                    recognised(loaded, known)?
+                } else {
+                    std::borrow::Cow::Owned(Vec::new())
+                };
+                Some(if state == Check::Verified {
+                    rematch(answers, &features)
+                } else {
+                    by_id(answers, &features, loaded, NO_EVIDENCE)
+                })
+            } else {
+                None
+            }
         }
     };
-    if let Some(answers) = &mut answers {
-        answers.extend(crate::bom::answered_in(&doc, &loaded.definition));
+    if let Some(resumed) = &mut resumed {
+        without_unknown(resumed);
+        restore_blocks(&payload, &resumed.migrated, &mut resumed.answers);
+        extend_unreused(resumed, &payload);
+        resumed
+            .answers
+            .extend(crate::bom::answered_in(&doc, &loaded.definition));
     }
-    Ok(answers)
+    Ok(resumed.map(|r| r.answers))
 }
 
 /// What a payload's face evidence (`face_count`, and `faces` of its `schema`) says of a part.
@@ -407,11 +762,33 @@ fn check(
     if payload.get("face_count") != Some(&json!(loaded.binding.face_count)) {
         return Ok(Check::Mismatch);
     }
+    let Some(stored_hash) = payload.get("faces").and_then(Value::as_str) else {
+        return Ok(Check::Mismatch);
+    };
     let schema = schema_of(payload).unwrap_or(SCHEMA);
     let faces = fingerprint_of(&rounded_faces(loaded)?, schema);
-    Ok(if payload.get("faces") == Some(&Value::String(faces)) {
-        Check::Verified
-    } else if schema == 1 && attribute_form {
+    if stored_hash == faces {
+        return Ok(Check::Verified);
+    }
+    // Pre-#317 legacy recovery: haecceity 0.5.6 switched public `face_moments` from projected
+    // 3D edges to STEP's declared master pcurves (#317), which can shift face centroids across
+    // schema 2's 0.001 mm rounding grid (e.g. cgb217). Recompute the legacy hash under projected
+    // 3D edges and the recognition boundary policy: an exact SHA-256 match proves the same faces
+    // in order without accepting real part changes.
+    let projected = haecceity::Part::new(
+        loaded.part.faces.clone(),
+        loaded.part.edges.clone(),
+        loaded.part.solids.clone(),
+    );
+    if fingerprint_of(&rounded_faces_with_part(loaded, &projected)?, schema) == stored_hash
+        || fingerprint_of(
+            &rounded_faces_with_part(loaded, loaded.part.recognition_part())?,
+            schema,
+        ) == stored_hash
+    {
+        return Ok(Check::Verified);
+    }
+    Ok(if schema == 1 && attribute_form {
         Check::Legacy
     } else {
         Check::Mismatch
@@ -429,6 +806,17 @@ pub struct UnresolvedAnswer {
     /// person about it, as the default path gives it again on the feature's current ID.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub automatic: bool,
+}
+
+/// A stored answer the reopening leaves out (D11, #126): reported once, here and in the
+/// analysis warnings, and not stored again by the next save. `reason` says why: its question
+/// is not asked given the other answers, or the file states it, or the requirement it answered
+/// is no longer in the file.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct DroppedAnswer {
+    pub id: String,
+    pub value: Value,
+    pub reason: String,
 }
 
 /// The result shown in the resume/session report. Only `answers` are applied; unresolved
@@ -450,6 +838,10 @@ pub struct Resumed {
     /// renamed, unresolved ones left out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub automatic: Option<Vec<String>>,
+    /// Stored answers left out of `answers` on reopening ([`DroppedAnswer`]); filled by
+    /// `api::analyse`, which has the file's requirements and questions.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dropped_answers: Vec<DroppedAnswer>,
 }
 
 // Why answers have no verified face evidence. Without evidence (LEGACY, NO_EVIDENCE) answers are
@@ -459,9 +851,63 @@ const LEGACY: &str = "the stored schema 1 face fingerprint keeps the signs of ze
      kernel computes differently, so it cannot be checked; answers were matched by feature ID";
 const NO_EVIDENCE: &str = "no saved face fingerprint was given; answers were matched by feature ID";
 const MISMATCH: &str = "the saved face fingerprint does not match this part's faces";
+const SYMMETRIC: &str =
+    "the part is symmetric, so its faces cannot be told apart from the saved ones";
 const UNVERIFIED_ALL: &str = "answers on features and datums are left open";
 const UNVERIFIED_EACH: &str = "the faces it was given for cannot be matched to this part's, even \
      where the feature ID or face is unchanged";
+const CHANGED_EACH: &str = "the part has changed since this answer was saved";
+
+/// Outcome of reading stored answers from a STEP file.
+#[derive(Clone, Debug)]
+pub enum Report {
+    /// The file holds no stored answers for this part.
+    None,
+    /// Stored answers were read and matched to this part.
+    Resumed(Resumed),
+    /// Stored answers were present in the file, but their fingerprint did not match and
+    /// could not be recovered; none were applied. The message explains why for the user.
+    NotReused(String),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Outcome {
+    None,
+    Resumed(Resumed),
+    NotReused(String, Resumed),
+}
+
+pub(crate) fn outcome_for_parsed(
+    loaded: &LoadedPart,
+    doc: Option<&Document>,
+    features: &[crate::features::Feature],
+) -> Result<Outcome, FeatureError> {
+    let mut outcome = ordinary_outcome_for_parsed(loaded, doc, features)?;
+    if let Outcome::Resumed(resumed) = &mut outcome
+        && let Some(doc) = doc
+    {
+        resumed
+            .answers
+            .extend(crate::bom::answered_in(doc, &loaded.definition));
+    }
+    Ok(outcome)
+}
+
+/// Read saved answers with correspondence and diagnostics, using the already recognised
+/// features. Returns [`Report::NotReused`] when a stored payload is present for this part
+/// but its fingerprint does not match and cannot be recovered, so callers never drop saved
+/// answers silently.
+pub fn report_outcome_for_parsed(
+    loaded: &LoadedPart,
+    doc: Option<&Document>,
+    features: &[crate::features::Feature],
+) -> Result<Report, FeatureError> {
+    Ok(match outcome_for_parsed(loaded, doc, features)? {
+        Outcome::None => Report::None,
+        Outcome::Resumed(resumed) => Report::Resumed(resumed),
+        Outcome::NotReused(note, _) => Report::NotReused(note),
+    })
+}
 
 /// Read saved answers with correspondence and diagnostics, using the already recognised
 /// features. Legacy schemas contain no quiddity fingerprint: their ordered whole-part
@@ -471,71 +917,269 @@ pub fn report_for_parsed(
     doc: Option<&Document>,
     features: &[crate::features::Feature],
 ) -> Result<Option<Resumed>, FeatureError> {
-    let mut report = ordinary_report_for_parsed(loaded, doc, features)?;
-    if let Some(report) = &mut report
-        && let Some(doc) = doc
-    {
-        report
-            .answers
-            .extend(crate::bom::answered_in(doc, &loaded.definition));
-    }
-    Ok(report)
+    Ok(match outcome_for_parsed(loaded, doc, features)? {
+        Outcome::Resumed(resumed) => Some(resumed),
+        Outcome::None | Outcome::NotReused(..) => None,
+    })
 }
 
-fn ordinary_report_for_parsed(
+fn ordinary_outcome_for_parsed(
     loaded: &LoadedPart,
     doc: Option<&Document>,
     features: &[crate::features::Feature],
-) -> Result<Option<Resumed>, FeatureError> {
+) -> Result<Outcome, FeatureError> {
     let Some((payload, form)) = doc
         .map(stored_with_form)
         .unwrap_or_default()
         .remove(&loaded.binding.part)
     else {
-        return Ok(None);
+        return Ok(Outcome::None);
     };
     let Some(answers) = payload.get("answers").and_then(Value::as_object) else {
-        return Ok(None);
+        return Ok(Outcome::None);
     };
-    if schema_of(&payload) == Some(3) {
-        return Ok(Some(
-            rematch_answers(
-                loaded,
-                features,
-                answers,
-                Some(&Value::Object(payload.clone())),
-                None,
+    let mut out = if schema_of(&payload) == Some(3) {
+        if payload.get("face_names").is_some() {
+            Outcome::Resumed(
+                rematch_answers(
+                    loaded,
+                    features,
+                    answers,
+                    Some(&Value::Object(payload.clone())),
+                    None,
+                )
+                .unwrap_or_else(|error| open(answers, &error.to_string())),
             )
-            .unwrap_or_else(|error| open(answers, &error.to_string(), true)),
-        ));
+        } else {
+            match match_geometry(loaded, &payload) {
+                Ok(GeometryMatch::SameOrder) => Outcome::Resumed(rematch(answers, features)),
+                Ok(GeometryMatch::Mapped(faces)) => {
+                    Outcome::Resumed(rematch_by(answers, features, Matching::Mapped(&faces)))
+                }
+                Ok(GeometryMatch::Symmetric) => {
+                    // The part matches: answers on it as a whole stand, and the answers on
+                    // faces are held back and reported. With none on the part, all are held.
+                    let mut held = open(answers, SYMMETRIC);
+                    if held.answers.is_empty() {
+                        held.unverified = None;
+                        Outcome::NotReused(NOT_REUSED_MESSAGE.into(), held)
+                    } else {
+                        Outcome::Resumed(held)
+                    }
+                }
+                Ok(GeometryMatch::Mismatch) | Err(_) => Outcome::NotReused(
+                    NOT_REUSED_MESSAGE.into(),
+                    all_unresolved(answers, CHANGED_EACH),
+                ),
+            }
+        }
+    } else {
+        match check(loaded, &payload, form)? {
+            Check::Verified => Outcome::Resumed(rematch(answers, features)),
+            Check::Legacy => Outcome::Resumed(by_id(answers, features, loaded, LEGACY)),
+            Check::Mismatch => Outcome::NotReused(
+                NOT_REUSED_MESSAGE.into(),
+                all_unresolved(answers, CHANGED_EACH),
+            ),
+        }
+    };
+    match &mut out {
+        Outcome::Resumed(resumed) => {
+            without_unknown(resumed);
+            restore_blocks(&payload, &resumed.migrated, &mut resumed.answers);
+            extend_unreused(resumed, &payload);
+        }
+        Outcome::NotReused(_, resumed) => {
+            extend_unreused(resumed, &payload);
+        }
+        Outcome::None => {}
     }
-    Ok(match check(loaded, &payload, form)? {
-        Check::Verified => Some(rematch(answers, features)),
-        Check::Legacy => Some(by_id(answers, features, loaded, LEGACY)),
-        Check::Mismatch => None,
-    })
+    Ok(out)
 }
 
-/// Evidence kept beside external answers. Unnamed parts keep `{schema:2, face_count, faces}`.
-/// Unique authored `f:` identities use schema 3 and add indexed `face_names`; mixed
-/// parts also carry `geometry` for unnamed, shared or generic-labelled faces. The writer
-/// embeds these same fields. Names are opaque STEP strings, never inferred from geometry.
+fn map_in(payload: &Map<String, Value>, key: &str) -> Map<String, Value> {
+    payload
+        .get(key)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub(crate) fn unresolved_item(
+    id: String,
+    answer: Value,
+    reason: impl Into<String>,
+) -> UnresolvedAnswer {
+    UnresolvedAnswer {
+        feature: answer_feature(&id).map(|(_, f)| f.into()),
+        id,
+        answer,
+        reason: reason.into(),
+        automatic: false,
+    }
+}
+
+fn push_unique_unresolved(list: &mut Vec<UnresolvedAnswer>, item: UnresolvedAnswer) {
+    if !list
+        .iter()
+        .any(|u| u.id == item.id && u.answer == item.answer)
+    {
+        list.push(item);
+    }
+}
+
+fn extend_unreused(resumed: &mut Resumed, payload: &Map<String, Value>) {
+    const DEFAULT_REASON: &str =
+        "saved answer not reused earlier: it could not be bound to this part's faces";
+    let reasons = map_in(payload, UNREUSED_REASONS);
+    for (id, answer) in map_in(payload, UNREUSED) {
+        let reason = reasons
+            .get(&id)
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_REASON);
+        push_unique_unresolved(&mut resumed.unresolved, unresolved_item(id, answer, reason));
+    }
+    for item in payload
+        .get(UNREUSED_COLLISIONS)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(id) = item["id"].as_str() {
+            let reason = item["reason"].as_str().unwrap_or(DEFAULT_REASON);
+            push_unique_unresolved(
+                &mut resumed.unresolved,
+                unresolved_item(id.into(), item["answer"].clone(), reason),
+            );
+        }
+    }
+    let colliding: Vec<String> = resumed
+        .answers
+        .keys()
+        .filter(|id| !id.starts_with('_') && resumed.unresolved.iter().any(|u| u.id == **id))
+        .cloned()
+        .collect();
+    for id in colliding {
+        if let Some(answer) = resumed.answers.shift_remove(&id) {
+            let reason = format!("multiple saved answers for {id}; review required");
+            push_unique_unresolved(&mut resumed.unresolved, unresolved_item(id, answer, reason));
+        }
+    }
+}
+
+pub(crate) fn held_entries_for(loaded: &LoadedPart, analysis: &Value) -> Vec<UnresolvedAnswer> {
+    let mut list = Vec::new();
+    for u in analysis["resume"]["unresolved"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(id) = u["id"].as_str() {
+            let reason = u["reason"].as_str().unwrap_or(CHANGED_EACH);
+            push_unique_unresolved(
+                &mut list,
+                unresolved_item(id.into(), u["answer"].clone(), reason),
+            );
+        }
+    }
+    if list.is_empty()
+        && analysis["resume_warning"].is_string()
+        && let Some(payload) = stored(&loaded.bytes).remove(&loaded.binding.part)
+    {
+        let mut r = all_unresolved(
+            payload
+                .get("answers")
+                .and_then(Value::as_object)
+                .unwrap_or(&Map::new()),
+            CHANGED_EACH,
+        );
+        extend_unreused(&mut r, &payload);
+        list = r.unresolved;
+    }
+    list
+}
+
+pub(crate) fn write_held_to_payload(payload: &mut Value, held: &[UnresolvedAnswer]) {
+    let (mut map, mut reasons, mut collisions) = (Map::new(), Map::new(), Vec::new());
+    for u in held {
+        if !map.contains_key(&u.id) {
+            map.insert(u.id.clone(), u.answer.clone());
+            reasons.insert(u.id.clone(), Value::String(u.reason.clone()));
+        } else if map.get(&u.id) != Some(&u.answer) {
+            collisions.push(json!({"id": u.id, "answer": u.answer, "reason": u.reason}));
+        }
+    }
+    if !map.is_empty() {
+        payload[UNREUSED] = Value::Object(map);
+        if !reasons.is_empty() {
+            payload[UNREUSED_REASONS] = Value::Object(reasons);
+        }
+        if !collisions.is_empty() {
+            payload[UNREUSED_COLLISIONS] = Value::Array(collisions);
+        }
+    }
+}
+
+/// The stored answers `analysis` (of `loaded`) did not reuse, to carry in the next payload
+/// ([`UNREUSED`]): the unresolved ones, or every stored one when none were reused.
+pub fn held_back(loaded: &LoadedPart, analysis: &Value) -> Map<String, Value> {
+    let mut map = Map::new();
+    for u in held_entries_for(loaded, analysis) {
+        map.entry(u.id).or_insert(u.answer);
+    }
+    map
+}
+
+pub(crate) type WriteState = (Option<Map<String, Value>>, Vec<UnresolvedAnswer>);
+
+/// Resumed answers (after twin and general-row matching) and unresolved entries on `loaded`
+/// for a whole-intent write.
+pub(crate) fn write_state_for(
+    loaded: &LoadedPart,
+    doc: &Document,
+) -> Result<WriteState, FeatureError> {
+    if !stored_with_form(doc).contains_key(&loaded.binding.part) {
+        return Ok((None, Vec::new()));
+    }
+    if let Ok(analysis) = crate::api::analyse(loaded) {
+        let ans = analysis
+            .get("resume_warning")
+            .is_none()
+            .then(|| analysis["resume"]["answers"].as_object().cloned())
+            .flatten();
+        return Ok((ans, held_entries_for(loaded, &analysis)));
+    }
+    Ok(
+        match outcome_for_parsed(loaded, Some(doc), &recognised(loaded, None)?)? {
+            Outcome::None => (None, Vec::new()),
+            Outcome::Resumed(r) => (Some(r.answers), r.unresolved),
+            Outcome::NotReused(_, r) => (None, r.unresolved),
+        },
+    )
+}
+
+/// Evidence kept beside external answers and embedded with stored answers in STEP.
+/// Always writes schema 3 using Quiddity's own versioned geometric fingerprints (`geometry`,
+/// carrying `fingerprint_version`, face fingerprints, and feature fingerprints) instead of
+/// Specify's own SHA-256 face hash. Unique authored `f:` identities add indexed `face_names`;
+/// all-named parts rely on `face_names` alone, while unnamed and mixed parts carry `geometry`.
+/// Names are opaque STEP strings, never inferred from geometry.
 pub fn evidence(loaded: &LoadedPart) -> Result<Value, FeatureError> {
     let names = names::identities(&loaded.face_names);
     let named = names.iter().any(Option::is_some);
     let mut evidence = json!({
-        "schema": if named { SCHEMA } else { 2 },
+        "schema": SCHEMA,
         "face_count": loaded.binding.face_count,
-        "faces": fingerprint(loaded)?,
     });
     if named {
         evidence["face_names"] = json!(names);
-        // Only mixed parts need geometric evidence across revisions. All-named parts
-        // use names alone; unnamed parts keep their existing schema and bytes.
+        // Mixed parts need Quiddity's geometric fingerprints for unnamed faces.
+        // All-named parts resolve every face strictly by authored name.
         if names.iter().any(Option::is_none) {
-            evidence["geometry"] =
-                json!(quiddity::correspondence::recognise(&loaded.part).fingerprints);
+            evidence["geometry"] = json!(loaded.recognition().fingerprints);
         }
+    } else {
+        evidence["geometry"] = json!(loaded.recognition().fingerprints);
     }
     Ok(evidence)
 }
@@ -543,7 +1187,7 @@ pub fn evidence(loaded: &LoadedPart) -> Result<Value, FeatureError> {
 /// Why [`rematch_answers`] refused.
 #[derive(Debug)]
 pub enum RematchError {
-    /// The evidence is not `{schema, face_count, faces}` of a schema read.
+    /// The evidence is not valid for a schema read.
     Evidence(String),
     Faces(FeatureError),
 }
@@ -557,15 +1201,146 @@ impl std::fmt::Display for RematchError {
 }
 impl std::error::Error for RematchError {}
 
+/// Validate the evidence shared by STEP payloads and external answer maps.
+pub fn validate_evidence(evidence: &Value) -> Result<&Map<String, Value>, RematchError> {
+    let payload = evidence
+        .as_object()
+        .ok_or_else(|| RematchError::Evidence("not an object".into()))?;
+    let Some(schema) = schema_of(payload) else {
+        return Err(RematchError::Evidence(format!(
+            "schema must be one of {SCHEMAS:?}"
+        )));
+    };
+    if !payload.get("face_count").is_some_and(Value::is_u64) {
+        return Err(RematchError::Evidence("face_count must be a count".into()));
+    }
+    if schema == 3 {
+        let has_names = payload.get("face_names").is_some_and(Value::is_array);
+        let has_geometry = payload.get("geometry").is_some_and(Value::is_object);
+        if !has_names && !has_geometry {
+            return Err(RematchError::Evidence(
+                "schema 3 requires face_names or geometry".into(),
+            ));
+        }
+    } else if !payload.get("faces").is_some_and(Value::is_string) {
+        return Err(RematchError::Evidence(
+            "face_count must be a count and faces a fingerprint".into(),
+        ));
+    }
+    Ok(payload)
+}
+
+/// Whether saved face indices still denote this part's ordered faces. Unlike rematching,
+/// a write never migrates indices by name, nor trusts a legacy mismatching fingerprint.
+pub fn evidence_matches(loaded: &LoadedPart, evidence: &Value) -> Result<bool, RematchError> {
+    let payload = validate_evidence(evidence)?;
+    if schema_of(payload) != Some(3) {
+        return Ok(check(loaded, payload, false).map_err(RematchError::Faces)? == Check::Verified);
+    }
+    if payload.get("face_count") != Some(&json!(loaded.binding.face_count)) {
+        return Ok(false);
+    }
+    if let Some(names) = payload.get("face_names")
+        && names != &json!(names::identities(&loaded.face_names))
+    {
+        return Ok(false);
+    }
+    if payload.get("geometry").is_some() {
+        return Ok(matches!(
+            match_geometry(loaded, payload)?,
+            GeometryMatch::SameOrder
+        ));
+    }
+    if payload.get("faces").is_some() {
+        return Ok(check(loaded, payload, false).map_err(RematchError::Faces)? == Check::Verified);
+    }
+    // All-named schema 3 evidence with no geometry: face_count and face_names already matched.
+    Ok(payload.get("face_names").is_some())
+}
+
+/// Result of matching a schema 3 payload's Quiddity `geometry` fingerprints against `loaded`.
+enum GeometryMatch {
+    /// Exact match, or an unchanged verdict mapping every face to its own index.
+    SameOrder,
+    /// Rebound through `quiddity::correspondence::correspond` on an unchanged part whose faces
+    /// all carried 1-to-1 (possibly reordered).
+    Mapped(BTreeMap<usize, Result<usize, String>>),
+    /// The part matches but is symmetric: its faces cannot be told apart, so answers on them
+    /// are held back while answers on the part as a whole stand.
+    Symmetric,
+    /// Part changed or unrecoverable mismatch.
+    Mismatch,
+}
+
+fn parse_geometry(
+    payload: &Map<String, Value>,
+    face_count: usize,
+) -> Result<quiddity::correspondence::Fingerprints, RematchError> {
+    let invalid = |why: &str| RematchError::Evidence(why.into());
+    let geometry = payload
+        .get("geometry")
+        .ok_or_else(|| invalid("schema 3 requires face_names or geometry"))?;
+    let old: quiddity::correspondence::Fingerprints =
+        serde_json::from_value(geometry.clone()).map_err(|_| invalid("invalid saved geometry"))?;
+    if old.faces.len() != face_count || old.faces.iter().enumerate().any(|(i, f)| f.index != i) {
+        return Err(invalid(
+            "saved geometry must have one face in index order per saved face",
+        ));
+    }
+    Ok(old)
+}
+
+fn match_geometry(
+    loaded: &LoadedPart,
+    payload: &Map<String, Value>,
+) -> Result<GeometryMatch, RematchError> {
+    let face_count = payload
+        .get("face_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| RematchError::Evidence("face_count must be a count".into()))?
+        as usize;
+    let old = parse_geometry(payload, face_count)?;
+    let new = &loaded.recognition().fingerprints;
+    if old.fingerprint_version == new.fingerprint_version && old.faces == new.faces {
+        return Ok(GeometryMatch::SameOrder);
+    }
+    use quiddity::correspondence::Verdict;
+    let Ok(corr) = quiddity::correspondence::correspond(&old, new) else {
+        return Ok(GeometryMatch::Mismatch);
+    };
+    Ok(match corr.verdict {
+        Verdict::Unchanged => {
+            let map: Option<BTreeMap<usize, Result<usize, String>>> = corr
+                .face_map()
+                .into_iter()
+                .enumerate()
+                .map(|(old, new)| new.map(|new| (old, Ok(new))))
+                .collect();
+            match map {
+                Some(map) if map.iter().all(|(&k, v)| v.as_ref().ok() == Some(&k)) => {
+                    GeometryMatch::SameOrder
+                }
+                Some(map) => GeometryMatch::Mapped(map),
+                None => GeometryMatch::Mismatch,
+            }
+        }
+        Verdict::Symmetric => GeometryMatch::Symmetric,
+        _ => GeometryMatch::Mismatch,
+    })
+}
+
 /// Answers held outside the STEP (a saved project's), matched to `features`, this part's as
 /// now recognised, as answers stored in the file are on opening ([`report_for_parsed`]).
 ///
-/// Schema 3 resolves stored names exactly first, refusing missing/duplicate names without
-/// geometric fallback. Stored nulls use verified indices or saved geometric correspondence.
-/// Datum lists and extras (including distance references) follow the same per-face mapping.
+/// Schema 3 with authored `face_names` resolves stored names exactly first, refusing
+/// missing/duplicate names without geometric fallback; stored nulls use verified indices or
+/// saved Quiddity geometric correspondence. Schema 3 without `face_names` checks Quiddity's
+/// `geometry` fingerprints (exact match, or `correspond`'s verdict: rebind on an unchanged part). Datum lists and extras (including distance references)
+/// follow the same per-face mapping.
 ///
 /// With schema 1/2 `evidence` ([`evidence`] of the part when the answers were saved, or a stored
-/// payload) whose face count and fingerprint match this part, feature answers move to a
+/// payload; schema 1's fingerprint, when not reproduced on the same face count, is read as
+/// no evidence: answers by ID, `unverified` says why) whose face count and fingerprint match this part, feature answers move to a
 /// unique same-family feature containing their saved faces ([`rematch`]). Without evidence
 /// (a project saved before it kept evidence), the answers are trusted by ID: a feature answer
 /// is kept when this part has a feature with that ID, a datum when its faces exist; the rest
@@ -585,30 +1360,43 @@ pub fn rematch_answers(
     evidence: Option<&Value>,
     automatic: Option<&[String]>,
 ) -> Result<Resumed, RematchError> {
+    crate::answer_file::validate(answers).map_err(RematchError::Evidence)?;
+    let metadata = answers.get(crate::answer_file::META);
+    let evidence = evidence.or_else(|| metadata.and_then(|m| m.get("evidence")));
+    let mut ordinary;
+    let given = answers;
+    let answers = if metadata.is_some() {
+        ordinary = answers.clone();
+        ordinary.remove(crate::answer_file::META);
+        &ordinary
+    } else {
+        answers
+    };
     let mut out = match evidence {
         None => by_id(answers, features, loaded, NO_EVIDENCE),
         Some(evidence) => {
-            let payload = evidence
-                .as_object()
-                .ok_or_else(|| RematchError::Evidence("not an object".into()))?;
-            if schema_of(payload).is_none() {
-                return Err(RematchError::Evidence(format!(
-                    "schema must be one of {SCHEMAS:?}"
-                )));
-            }
-            if !payload.get("face_count").is_some_and(Value::is_u64)
-                || !payload.get("faces").is_some_and(Value::is_string)
-            {
-                return Err(RematchError::Evidence(
-                    "face_count must be a count and faces a fingerprint".into(),
-                ));
-            }
+            let payload = validate_evidence(evidence)?;
             if schema_of(payload) == Some(3) {
-                rematch_named(loaded, features, answers, payload)?
+                if payload.get("face_names").is_some() {
+                    rematch_named(loaded, features, answers, payload)?
+                } else {
+                    match match_geometry(loaded, payload)? {
+                        GeometryMatch::SameOrder => rematch(answers, features),
+                        GeometryMatch::Mapped(faces) => {
+                            rematch_by(answers, features, Matching::Mapped(&faces))
+                        }
+                        GeometryMatch::Symmetric => open(answers, SYMMETRIC),
+                        GeometryMatch::Mismatch => open(answers, MISMATCH),
+                    }
+                }
             } else {
-                match check(loaded, payload, false).map_err(RematchError::Faces)? {
+                // Schema 1 evidence kept outside the file (a saved project's) is read as one in the
+                // file is: its hash keeps the signs of zero and may not be reproduced, which is no
+                // evidence against the part, so its answers are matched by feature ID, said so.
+                match check(loaded, payload, true).map_err(RematchError::Faces)? {
                     Check::Verified => rematch(answers, features),
-                    _ => open(answers, MISMATCH, false),
+                    Check::Legacy => by_id(answers, features, loaded, LEGACY),
+                    Check::Mismatch => open(answers, MISMATCH),
                 }
             }
         }
@@ -631,11 +1419,22 @@ pub fn rematch_answers(
                 .collect(),
         );
     }
+    if metadata.is_some() {
+        crate::answer_file::attach(
+            loaded,
+            &mut out.answers,
+            given,
+            out.unresolved
+                .iter()
+                .map(|u| (u.id.clone(), u.reason.clone())),
+        )
+        .map_err(RematchError::Evidence)?;
+    }
     Ok(out)
 }
 
-/// Schema 3: exact names override every geometric proposal, including a verified
-/// same-index fingerprint. Only stored `None` entries may use geometry.
+/// Schema 3 with authored `face_names`: exact names override every geometric proposal,
+/// including a verified same-index fingerprint. Only stored `None` entries may use geometry.
 fn rematch_named(
     loaded: &LoadedPart,
     features: &[crate::features::Feature],
@@ -663,32 +1462,21 @@ fn rematch_named(
             .map(|(i, binding)| (i, binding.result()))
             .collect();
     if old_names.iter().all(Option::is_some) {
+        reject_collisions(&mut faces);
         return Ok(rematch_by(answers, features, Matching::Mapped(&faces)));
     }
-    if check(loaded, payload, false).map_err(RematchError::Faces)? == Check::Verified {
-        faces.extend(
-            old_names
-                .iter()
-                .enumerate()
-                .filter(|(_, name)| name.is_none())
-                .map(|(i, _)| (i, Ok(i))),
-        );
-    } else if old_names.iter().any(Option::is_none)
-        && let Some(geometry) = payload.get("geometry")
-    {
-        let old: quiddity::correspondence::Fingerprints = serde_json::from_value(geometry.clone())
-            .map_err(|_| invalid("invalid saved geometry"))?;
-        if old.faces.len() != old_names.len()
-            || old.faces.iter().enumerate().any(|(i, f)| f.index != i)
-        {
-            return Err(invalid(
-                "saved geometry must have one face in index order per saved face",
-            ));
-        }
-        let new = quiddity::correspondence::recognise(&loaded.part).fingerprints;
-        // A future incompatible fingerprint format must leave unnamed faces open. Names
-        // remain usable independently of the geometry format and kernel version.
-        if let Ok(correspondence) = quiddity::correspondence::correspond(&old, &new) {
+    if payload.get("geometry").is_some() {
+        let old = parse_geometry(payload, old_names.len())?;
+        let new = &loaded.recognition().fingerprints;
+        if old.fingerprint_version == new.fingerprint_version && old.faces == new.faces {
+            faces.extend(
+                old_names
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, name)| name.is_none())
+                    .map(|(i, _)| (i, Ok(i))),
+            );
+        } else if let Ok(correspondence) = quiddity::correspondence::correspond(&old, new) {
             for face in correspondence.faces {
                 use quiddity::correspondence::Class;
                 let binding = match face.class {
@@ -705,12 +1493,42 @@ fn rematch_named(
                 }
             }
         }
+        // A future incompatible fingerprint format on a changed part leaves unnamed faces open.
+        // Names remain usable independently of the geometry format and kernel version.
+    } else if check(loaded, payload, false).map_err(RematchError::Faces)? == Check::Verified {
+        faces.extend(
+            old_names
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| name.is_none())
+                .map(|(i, _)| (i, Ok(i))),
+        );
     }
+    reject_collisions(&mut faces);
     Ok(rematch_by(answers, features, Matching::Mapped(&faces)))
 }
 
+/// Two saved faces bound to one current face (a name and a geometric match disagreeing, as when
+/// a part with some faces named is turned over) are both refused: an answer must never move to
+/// a face it was not made on, nor be silently merged with another face's.
+fn reject_collisions(faces: &mut BTreeMap<usize, Result<usize, String>>) {
+    let mut by_target: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (&old, binding) in faces.iter() {
+        if let Ok(new) = binding {
+            by_target.entry(*new).or_default().push(old);
+        }
+    }
+    for (new, olds) in by_target.into_iter().filter(|(_, olds)| olds.len() > 1) {
+        let why = format!("saved faces {olds:?} would all bind to face {new}; not reused");
+        for old in olds {
+            faces.insert(old, Err(why.clone()));
+        }
+    }
+}
+
 /// Answers without face evidence, `why`, trusted by ID: a feature answer is kept on the
-/// feature with the same ID, a datum when its faces exist ([`Matching::Exact`]).
+/// feature with the same ID or a unique same-family strict ID-face superset,
+/// a datum when its faces exist ([`Matching::Exact`]).
 fn by_id(
     answers: &Map<String, Value>,
     features: &[crate::features::Feature],
@@ -728,15 +1546,16 @@ fn by_id(
     out
 }
 
-/// Answers whose evidence contradicts this part, `why`: those on features or datums
-/// ([`is_geometric`]) are left open with their values, the rest kept.
-fn open(answers: &Map<String, Value>, why: &str, extras: bool) -> Resumed {
+/// Answers whose evidence contradicts this part, `why`: those on features, datums,
+/// general measurements or added requirements ([`is_geometric`]) are left open with their
+/// values, the rest kept.
+fn open(answers: &Map<String, Value>, why: &str) -> Resumed {
     let mut out = Resumed {
         unverified: Some(format!("{why}; {UNVERIFIED_ALL}")),
         ..Resumed::default()
     };
     for (id, answer) in answers {
-        if is_geometric(id) || (extras && id.starts_with("extra.")) {
+        if is_geometric(id) {
             out.unresolved.push(UnresolvedAnswer {
                 id: id.clone(),
                 feature: answer_feature(id).map(|(_, f)| f.into()),
@@ -751,19 +1570,37 @@ fn open(answers: &Map<String, Value>, why: &str, extras: bool) -> Resumed {
     out
 }
 
-/// Whether the answer `id` is given for faces of the part: a feature question's, or a datum's
-/// faces and the settings that follow its datum (`datum.A.flatness`, `datum.B.control`).
-fn is_geometric(id: &str) -> bool {
-    answer_feature(id).is_some() || id.starts_with("datum.")
+/// Every saved answer left open, part-level ones included, when correspondence says `Changed`
+/// or the saved fingerprint mismatches: none may be applied.
+fn all_unresolved(answers: &Map<String, Value>, why: &str) -> Resumed {
+    Resumed {
+        unresolved: answers
+            .iter()
+            .map(|(id, a)| unresolved_item(id.clone(), a.clone(), why))
+            .collect(),
+        ..Resumed::default()
+    }
 }
 
-fn answer_feature(id: &str) -> Option<(&str, &str)> {
+/// Whether the answer `id` is given for faces of the part: a feature question's, a datum's
+/// faces and the settings that follow its datum (`datum.A.flatness`, `datum.B.control`), a
+/// general measurement (`length:planes:...`, `location:holes:...`), or an added requirement
+/// (`extra.*`).
+fn is_geometric(id: &str) -> bool {
+    answer_feature(id).is_some()
+        || id.starts_with("datum.")
+        || crate::rules::general_rows::is_id(id)
+        || id.starts_with("extra.")
+}
+
+pub(crate) fn answer_feature(id: &str) -> Option<(&str, &str)> {
     let (question, feature) = id.split_once(':')?;
     // Only feature-question keys, never colon-containing literal text or part notes.
     matches!(
         question,
         "hole.function"
             | "hole.full_thread"
+            | "hole.general_sizes"
             | "hole.frame"
             | "hole.position"
             | "hole.location"
@@ -773,17 +1610,14 @@ fn answer_feature(id: &str) -> Option<(&str, &str)> {
     .then_some((question, feature))
 }
 
-/// Match geometric supports, never feature list positions or dimensions. Defining faces
-/// can grow (e.g. a bore gaining its floor): allow a unique same-family superset, but never
-/// partial overlap, a family change or a choice between candidates. Collisions, even with
 /// How saved feature IDs are matched to this part's features.
 #[derive(Clone, Copy)]
 enum Matching<'a> {
     /// By geometric face support: the saved face indices are proven to be this part's.
     Support,
     Mapped(&'a BTreeMap<usize, Result<usize, String>>),
-    /// Only to the feature with the same ID; face indices are not proven, so a datum's faces
-    /// must at least exist on the part.
+    /// Prefer the same ID, then a unique same-family strict ID-face superset.
+    /// Face indices are not proven, so a datum's faces must at least exist on the part.
     Exact {
         face_count: usize,
     },
@@ -792,7 +1626,8 @@ enum Matching<'a> {
 /// Match geometric supports, never feature list positions or dimensions. Defining faces
 /// can grow (e.g. a bore gaining its floor): allow a unique same-family superset, but never
 /// partial overlap, a family change or a choice between candidates. Collisions, even with
-/// equal values, require review rather than silently merging independently saved answers.
+/// equal values, require review rather than silently merging independently saved answers,
+/// except a hole set's members: one answer for each member, all the same, is the set's.
 pub fn rematch(answers: &Map<String, Value>, features: &[crate::features::Feature]) -> Resumed {
     rematch_by(answers, features, Matching::Support)
 }
@@ -805,6 +1640,13 @@ fn rematch_by(
     let mut out = Resumed::default();
     let mut proposals: BTreeMap<String, Vec<(&str, Value)>> = BTreeMap::new();
     let mut sources: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    // Paul's hole-sets decision ("one set, like the callout"): equal through holes are one set,
+    // asked once. A saved answer on a hole that is now a member of a set is the set's to take.
+    let sets: Vec<(&crate::features::Feature, Vec<&str>)> = features
+        .iter()
+        .filter(|s| s.id.starts_with("hole_patterns.set:"))
+        .map(|s| (s, s.members.iter().map(String::as_str).collect()))
+        .collect();
     for (id, answer) in answers {
         let refuse = |reason: String| UnresolvedAnswer {
             id: id.clone(),
@@ -832,6 +1674,29 @@ fn rematch_by(
             }
         };
         let Some((question, old)) = answer_feature(id) else {
+            if crate::rules::general_rows::is_id(id) {
+                match matching {
+                    Matching::Mapped(_) => match crate::rules::general_rows::remap_id(id, mapped) {
+                        Ok(new_id) => proposals.entry(new_id).or_default().push((id, value)),
+                        Err(reason) => out.unresolved.push(refuse(reason)),
+                    },
+                    Matching::Exact { face_count } => {
+                        if let Err(reason) = crate::rules::general_rows::remap_id(id, |i| {
+                            (i < face_count).then_some(i).ok_or_else(|| {
+                                format!("names a face this part does not have ({face_count} faces)")
+                            })
+                        }) {
+                            out.unresolved.push(refuse(reason));
+                        } else {
+                            proposals.entry(id.clone()).or_default().push((id, value));
+                        }
+                    }
+                    Matching::Support => {
+                        proposals.entry(id.clone()).or_default().push((id, value));
+                    }
+                }
+                continue;
+            }
             if let Matching::Exact { face_count } = matching
                 && id.starts_with("datum.")
                 && let Some(faces) = answer.as_array()
@@ -889,12 +1754,36 @@ fn rematch_by(
             .unwrap_or_default();
         let exact: Vec<_> = candidates.iter().copied().filter(|f| f.id == old).collect();
         let candidates = match matching {
+            Matching::Exact { .. } if exact.is_empty() => candidates
+                .into_iter()
+                .filter(|f| {
+                    let Some((_, faces)) = f.id.split_once(':') else {
+                        return false;
+                    };
+                    let Some(faces) = faces
+                        .split('.')
+                        .map(|i| i.parse::<usize>().ok())
+                        .collect::<Option<BTreeSet<_>>>()
+                    else {
+                        return false;
+                    };
+                    let saved: BTreeSet<_> = support.as_ref().unwrap().iter().copied().collect();
+                    saved.len() < faces.len() && saved.is_subset(&faces)
+                })
+                .collect(),
             Matching::Exact { .. } => exact,
             Matching::Support if exact.is_empty() => candidates,
             Matching::Support => exact,
             Matching::Mapped(_) => candidates,
         };
         if let [feature] = candidates.as_slice() {
+            // A General sizes row on one hole of a set is that hole's (#449, #451): the set's
+            // hole function is asked for the others.
+            let feature = sets
+                .iter()
+                .find(|(_, members)| members.contains(&feature.id.as_str()))
+                .filter(|_| question != "hole.general_sizes")
+                .map_or(*feature, |(set, _)| *set);
             sources.entry(&feature.id).or_default().insert(old);
             proposals
                 .entry(format!("{question}:{}", feature.id))
@@ -905,11 +1794,7 @@ fn rematch_by(
                 id: id.clone(),
                 feature: Some(old.into()),
                 answer: answer.clone(),
-                reason: if let Matching::Exact { .. } = matching {
-                    "this part has no feature with the saved ID, and without verified face \
-                     evidence its faces cannot be matched"
-                        .into()
-                } else if candidates.is_empty() {
+                reason: if candidates.is_empty() {
                     "no same-family feature contains the saved geometric faces".into()
                 } else {
                     format!(
@@ -925,6 +1810,70 @@ fn rematch_by(
     // Payload encoding is byte-sensitive: preserve the original answer insertion order.
     proposals.sort_by_key(|(_, old)| answers.keys().position(|id| id == old[0].0));
     for (new, old) in proposals {
+        let set = answer_feature(&new)
+            .and_then(|(_, feature)| sets.iter().find(|(set, _)| set.id == feature));
+        // The set's members' own answers: one for each member, all the same, are the set's.
+        // Answers that differ, or some members unanswered, ask the set's question again.
+        let members_given: BTreeSet<&str> = old
+            .iter()
+            .filter_map(|(id, _)| answer_feature(id).map(|(_, f)| f))
+            .collect();
+        let set_conflict = set.and_then(|(set, members)| {
+            let from_members = old
+                .iter()
+                .any(|(id, _)| answer_feature(id).is_some_and(|(_, f)| members.contains(&f)));
+            if !from_members {
+                return None;
+            }
+            let agree = old.iter().all(|(_, value)| *value == old[0].1);
+            let whole = members.iter().all(|m| members_given.contains(m))
+                || members_given.contains(set.id.as_str());
+            let given = || {
+                old.iter()
+                    .map(|(id, value)| format!("{id} = {value}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            if !agree {
+                Some(format!(
+                    "equal through holes are one set now ({}): their saved answers differ \
+                     ({}); answer the set's question",
+                    set.id,
+                    given()
+                ))
+            } else if !whole {
+                Some(format!(
+                    "equal through holes are one set now ({}): only {} saved; answer the \
+                     set's question",
+                    set.id,
+                    given()
+                ))
+            } else {
+                Some(String::new())
+            }
+        });
+        if let Some(reason) = set_conflict {
+            if reason.is_empty() {
+                let answer = old[0].1.clone();
+                out.answers.insert(new.clone(), answer);
+                for (id, _) in &old {
+                    if *id != new {
+                        out.migrated.push(((*id).into(), new.clone()));
+                    }
+                }
+            } else {
+                for (id, answer) in old {
+                    out.unresolved.push(UnresolvedAnswer {
+                        id: id.into(),
+                        feature: answer_feature(id).map(|(_, f)| f.into()),
+                        answer: answer.clone(),
+                        automatic: false,
+                        reason: reason.clone(),
+                    });
+                }
+            }
+            continue;
+        }
         let merged_features = answer_feature(&new)
             .and_then(|(_, feature)| sources.get(feature))
             .is_some_and(|sources| sources.len() > 1);
@@ -984,6 +1933,64 @@ fn rematch_by(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn feature(id: &str, members: &[&str]) -> crate::features::Feature {
+        let faces = id
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .split('.')
+            .map(|f| f.parse().unwrap())
+            .collect();
+        crate::features::Feature {
+            id: id.into(),
+            family: id.split([':', '.']).next().unwrap().into(),
+            record: Map::new(),
+            faces,
+            members: members.iter().map(|m| (*m).into()).collect(),
+            notes: Vec::new(),
+        }
+    }
+
+    /// Paul's hole-sets decision: equal through holes are one set. Each member's own saved
+    /// answer, all the same, is the set's; answers that differ, or a member left unanswered,
+    /// ask the set's question again, reported with both answers, never dropped.
+    #[test]
+    fn a_new_hole_sets_members_answers_become_the_sets_or_ask_it() {
+        let features = [
+            feature("holes:26", &[]),
+            feature("holes:28", &[]),
+            feature("hole_patterns.set:26.28", &["holes:26", "holes:28"]),
+        ];
+        let answers = |a: &str, b: Option<&str>| {
+            let mut m = Map::new();
+            m.insert("hole.function:holes:26".into(), json!(a));
+            if let Some(b) = b {
+                m.insert("hole.function:holes:28".into(), json!(b));
+            }
+            m
+        };
+        let out = rematch(&answers("clearance:M8", Some("clearance:M8")), &features);
+        assert_eq!(
+            out.answers.get("hole.function:hole_patterns.set:26.28"),
+            Some(&json!("clearance:M8"))
+        );
+        assert_eq!(out.answers.len(), 1);
+        assert_eq!(out.migrated.len(), 2);
+        assert!(out.unresolved.is_empty());
+        for (given, why) in [
+            (answers("clearance:M8", Some("clearance:M6")), "differ"),
+            (answers("clearance:M8", None), "only"),
+        ] {
+            let out = rematch(&given, &features);
+            assert!(out.answers.is_empty(), "{out:?}");
+            assert_eq!(out.unresolved.len(), given.len());
+            for u in &out.unresolved {
+                assert!(u.reason.contains("hole_patterns.set:26.28") && u.reason.contains(why));
+                assert_eq!(&u.answer, &given[&u.id]);
+            }
+        }
+    }
 
     #[test]
     fn text_chunks_require_the_marked_ordered_list() {
@@ -1055,6 +2062,7 @@ ENDSEC;END-ISO-10303-21;"#
     fn what_is_not_a_payload_is_passed_over() {
         assert!(decode("not base64!").is_none());
         assert!(decode(&STANDARD.encode(r#"{"schema":4,"answers":{}}"#)).is_none());
+        assert!(decode_any(&STANDARD.encode(r#"{"schema":4,"answers":{}}"#)).is_some());
         assert!(decode(&STANDARD.encode(r#"{"schema":2,"answers":{}}"#)).is_some());
         assert!(decode(&STANDARD.encode(r#"{"schema":2.0,"answers":{}}"#)).is_some());
         assert!(decode(&STANDARD.encode(r#"{"schema":"2","answers":{}}"#)).is_none());

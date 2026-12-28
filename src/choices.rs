@@ -30,12 +30,22 @@ pub const GENERAL: &str = "general";
 pub const NONE: &str = "none";
 
 /// Purposes, in the order they are offered, for holes and for turned diameters.
-pub const HOLE_PURPOSES: [(&str, &str); 4] = [
+pub const HOLE_PURPOSES: [(&str, &str); 6] = [
     ("clearance", "A bolt passes through"),
     ("tapped", "A screw threads into it"),
     ("fit", "A pin, shaft or bearing fits in it"),
     (GENERAL, "Nothing in particular"),
+    (HEAT_SET_INSERT, "A threaded insert is melted into it"),
+    (
+        PRINTED_THREAD,
+        "A screw threads into a thread printed in it",
+    ),
 ];
+/// A printed plastic part's hole functions beside clearance, tapped and fit (see
+/// `docs/process.md`); each is written as a note on the hole.
+pub const HEAT_SET_INSERT: &str = "heat-set insert";
+pub const PRINTED_THREAD: &str = "printed thread";
+pub const PRINTED_HOLES: [&str; 2] = [HEAT_SET_INSERT, PRINTED_THREAD];
 pub const TURNED_PURPOSES: [(&str, &str); 4] = [
     ("fit", "It fits into a bore or bearing"),
     ("thread", "It is threaded"),
@@ -77,7 +87,7 @@ pub fn describe<S: AsRef<str>>(
         return Ok(Vec::new());
     }
     let hole = qid.starts_with("hole.function:");
-    let purposes = if hole {
+    let purposes: &[(&str, &str)] = if hole {
         &HOLE_PURPOSES
     } else {
         &TURNED_PURPOSES
@@ -206,6 +216,9 @@ pub fn callout(value: &str, d: f64, _hole: bool) -> Result<String, String> {
         }
         _ => {}
     }
+    if PRINTED_HOLES.contains(&value) {
+        return Ok(format!("⌀{} for a {value}", fmt3(d)));
+    }
     let fit = match kind {
         "clearance" => "H11",
         "fit" => spec,
@@ -294,11 +307,46 @@ pub fn interpret<S: AsRef<str>>(
         return refuse(format!("Measure from one of: {}.", joined()));
     }
     if qid == "part.general_tolerance" {
+        // A block as a title block states it (#228): `.XX ±.01, .XXX ±.005, angles ±1°`,
+        // read back in its canonical spelling for checking.
+        match crate::tolerance_block::parse(&typed) {
+            Ok(Some(block)) => return Ok(block.text()),
+            Err(why) => return refuse(why),
+            Ok(None) => {}
+        }
+        // A ± figure of the person's own where a ± figure is offered (a printed part's),
+        // written as the general tolerance note.
+        static FIGURE: LazyLock<Regex> = LazyLock::new(|| {
+            pattern(
+                r"^(?:±|\+-|\+/-){S}*([0-9]+(?:\.[0-9]+)?){S}*(?:mm)?(?:{S}*or{S}*(?:±|\+-|\+/-)?{S}*([0-9]+(?:\.[0-9]+)?){S}*%)?$",
+            )
+        });
+        let offered = options
+            .iter()
+            .any(|o| crate::tolerancing::plus_minus(o.as_ref()).is_some());
+        if offered && let Some(figure) = FIGURE.captures(&typed.to_lowercase()) {
+            let number = |m: &str| pyfmt::parse_float(m).map(pyfmt::g);
+            if let Some(mm) = number(&figure[1]) {
+                let named = match figure.get(2).and_then(|p| number(p.as_str())) {
+                    Some(percent) => format!("±{mm} mm or ±{percent} %"),
+                    None => format!("±{mm} mm"),
+                };
+                if crate::tolerancing::plus_minus(&named).is_some() {
+                    return Ok(named);
+                }
+            }
+        }
         static GRADE: LazyLock<Regex> =
-            LazyLock::new(|| pattern(r"^(?:iso{S}*)?(?:2768{S}*-?{S}*)?([fmcv])$"));
+            LazyLock::new(|| pattern(r"^(?:iso{S}*)?(?:2768{S}*-?{S}*)?([fmcv])([hkl])?$"));
         if let Some(grade) = GRADE.captures(&typed.to_lowercase()) {
             // GRADE has a mandatory capture group 1.
-            let named = format!("ISO 2768-{}", &grade[1]);
+            let named = format!(
+                "ISO 2768-{}{}",
+                &grade[1],
+                grade
+                    .get(2)
+                    .map_or(String::new(), |g| g.as_str().to_ascii_uppercase())
+            );
             if options.iter().any(|o| o.as_ref() == named) {
                 return Ok(named);
             }
@@ -326,6 +374,23 @@ pub fn check<S: AsRef<str>>(
     if options.iter().any(|o| o.as_ref() == value) {
         return Ok(());
     }
+    // Surface finish and the general tolerance can be decided none (#228: a drawing that states
+    // a coating and no roughness, or no general tolerance): nothing is written, and the
+    // decision is stored.
+    if (qid == "part.surface_finish" || qid == "part.general_tolerance")
+        && value.trim().eq_ignore_ascii_case("none")
+    {
+        return Ok(());
+    }
+    // A general tolerance block is taken in any spelling the parser reads (one line of text,
+    // #228); the intent and the file get its canonical spelling.
+    if qid == "part.general_tolerance"
+        && crate::tolerance_block::parse(value)
+            .map_err(SpecError)?
+            .is_some()
+    {
+        return Ok(());
+    }
     let meant = interpret(qid, value, options, diameter, depth)?;
     if meant != *value {
         return refuse(format!(
@@ -338,7 +403,9 @@ pub fn check<S: AsRef<str>>(
 }
 
 /// A tolerance zone typed in mm (`0.15`, `⌀0.1`), or [`NONE`]; Python's `_zone`, which the
-/// added requirements (`extras`) use too.
+/// added requirements (`extras`) use too. The zone is kept as typed (the shortest decimal that
+/// reads back as it, `2` for a whole number), not rounded to 0.001 mm: an inch drawing's 0.002 in is 0.0508 mm (#427,
+/// as added requirements since #411).
 pub fn zone(typed: &str) -> Result<String, SpecError> {
     let lower = typed.to_lowercase();
     let low = pyfmt::strip(lower.trim_start_matches(['⌀', 'ø']));
@@ -351,7 +418,11 @@ pub fn zone(typed: &str) -> Result<String, SpecError> {
     if !(0.0 < value && value <= 10.0) {
         return refuse("A tolerance zone is more than 0 and at most 10 mm.");
     }
-    Ok(fmt3(value))
+    // `repr` without Python's whole-number ".0", so `2` still reads as `2`.
+    let exact = pyfmt::repr(value);
+    Ok(exact
+        .strip_suffix(".0")
+        .map_or(exact.clone(), str::to_owned))
 }
 
 /// A fit tabulated at diameter `d`, from its letter(s) and grade digits (`"g"`, `"6"` is `g6`;

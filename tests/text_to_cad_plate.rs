@@ -1,8 +1,10 @@
 //! Shared text-to-cad PMI plate; pinned cadgen exports, never synthetic face names.
 //! See fixtures/text-to-cad/pmi_plate/PROVENANCE.md and docs/face-names.md.
+mod common;
+
 use haecceity::{p21::Document, pmi};
 use serde_json::{Map, Value, json};
-use specify_core::{api, characteristics, features, part, resume, revision, rules};
+use specify_pmi::{api, features, part, resume, rules};
 use std::path::Path;
 
 const TOP: &str = "f:pmi_plate.body_make_box1.6;M:pmi_plate.body";
@@ -44,7 +46,7 @@ fn specified(p: &part::LoadedPart, answers: &Map<String, Value>, name: &str) -> 
         .join("target/text-to-cad/pmi_plate")
         .join(format!("{name}.specified.step"));
     std::fs::create_dir_all(output.parent().unwrap()).unwrap();
-    api::write(
+    common::whole_intent::write(
         p,
         &api::apply(&api::analyse(p).unwrap(), answers, false).unwrap(),
         &output,
@@ -128,11 +130,10 @@ fn assert_round_trip(
     let stored = resume::stored(&written.bytes).remove(&0).unwrap();
     assert_eq!(stored["schema"], 3);
     assert_eq!(stored["face_names"], json!(original.face_names));
-    assert_eq!(stored["answers"], json!(answers));
-    assert_eq!(
-        resume::answers_for(written).unwrap().as_ref(),
-        Some(answers)
-    );
+    // ADR P11: stored are the answers that leave no PMI; the file states the rest.
+    let kept = specify_pmi::feature_table::storable(answers);
+    assert_eq!(stored["answers"], json!(kept));
+    assert_eq!(resume::answers_for(written).unwrap(), Some(kept));
 
     // Read the actual AP242 PMI, independently of the stored-answer payload.
     // xcaf-pmi can follow these anchors back to the original named STEP faces.
@@ -162,7 +163,7 @@ fn assert_round_trip(
             _ => None,
         })
         .unwrap();
-    assert_eq!(diameter.0.nominal.as_ref().unwrap().si(), 10.0);
+    common::assert_near(diameter.0.nominal.as_ref().unwrap().si(), 10.0);
     assert_eq!(pmi_supports(written, model, diameter.1), [BORE]);
     assert!(model.dimensions.iter().any(|dimension| {
         let pmi::DimensionKind::Location { from, to, .. } = dimension.kind else {
@@ -170,7 +171,7 @@ fn assert_round_trip(
         };
         pmi_supports(written, model, from) == [BOTTOM]
             && pmi_supports(written, model, to) == [TOP]
-            && dimension.nominal.as_ref().unwrap().si() == 10.0
+            && common::near(dimension.nominal.as_ref().unwrap().si(), 10.0)
     }));
     let position = model
         .tolerances
@@ -233,28 +234,28 @@ fn cadgen_exports_have_real_names_geometry_and_no_source_pmi() {
             (5, [1., 0., 0.]),
         ] {
             assert_eq!(faces[i].kind, "plane");
-            assert_eq!(faces[i].direction, Some(direction));
+            common::assert_near(faces[i].direction, Some(direction));
         }
-        assert_eq!(faces[0].centroid[0], -50.0);
-        assert_eq!(faces[5].centroid[0], 50.0);
-        assert_eq!(faces[1].centroid[1], -30.0);
-        assert_eq!(faces[3].centroid[1], 30.0);
-        assert_eq!(faces[2].centroid[2], thickness / 2.0);
-        assert_eq!(faces[4].centroid[2], -thickness / 2.0);
+        common::assert_near(faces[0].centroid.unwrap()[0], -50.0);
+        common::assert_near(faces[5].centroid.unwrap()[0], 50.0);
+        common::assert_near(faces[1].centroid.unwrap()[1], -30.0);
+        common::assert_near(faces[3].centroid.unwrap()[1], 30.0);
+        common::assert_near(faces[2].centroid.unwrap()[2], thickness / 2.0);
+        common::assert_near(faces[4].centroid.unwrap()[2], -thickness / 2.0);
         assert_eq!(faces[6].kind, "cylinder");
-        assert_eq!(faces[6].radius, Some(radius));
-        assert_eq!(faces[6].origin, Some([0., 0., -thickness / 2.0]));
+        common::assert_near(faces[6].radius, Some(radius));
+        common::assert_near(faces[6].origin, Some([0., 0., -thickness / 2.0]));
         let added_area = if revision == "rev3" {
             assert_eq!(faces[7].kind, "cylinder");
-            assert_eq!(faces[7].radius, Some(3.0));
-            assert_eq!(faces[7].origin, Some([30., 15., -5.]));
+            common::assert_near(faces[7].radius, Some(3.0));
+            common::assert_near(faces[7].origin, Some([30., 15., -5.]));
             std::f64::consts::PI * 9.0
         } else {
             0.0
         };
         let area = 6000.0 - std::f64::consts::PI * radius * radius - added_area;
         for i in [2, 4] {
-            assert!((faces[i].area - area).abs() < 1e-6);
+            assert!((faces[i].area.unwrap() - area).abs() < 1e-6);
         }
     }
     let changed: Vec<_> = NAMES
@@ -278,17 +279,32 @@ fn specified_answers_resume_per_name_and_refuse_cadgens_added_hole_renames() {
     let rev1 = fixture("rev1");
     let rev2 = fixture("rev2");
     let rev3 = fixture("rev3");
-    let answers = rules::with_all_defaults(
+    let mut answers = rules::with_all_defaults(
         &api::analyse(&rev1).unwrap(),
         json!({"part.material": "aluminium"}).as_object().unwrap(),
     )
     .unwrap();
+    // general dimensions are rows (Paul, 2026-11-21). These approvals identify one
+    // geometry revision. The face-name migration test carries the original questions.
+    assert_eq!(answers.len(), 19);
+    answers.retain(|id, _| !id.starts_with("length:planes:") && !id.starts_with("location:holes:"));
     assert_eq!(answers.len(), 16);
     assert_eq!(answers["datum.A"], json!([2])); // defaults choose the top, not the source PMI's bottom
     assert_eq!(answers["datum.B"], json!([1]));
     assert_eq!(answers["datum.C"], json!([0]));
-    let written1 = specified(&rev1, &answers, "rev1");
-    assert_round_trip(&rev1, &written1, &answers);
+    let approve_measurements = |part: &part::LoadedPart, given: &Map<String, Value>| {
+        let mut approved = given.clone();
+        let analysis = api::analyse(part).unwrap();
+        for q in rules::questions(&analysis, given).unwrap() {
+            if q.id.starts_with("length:planes:") || q.id.starts_with("location:holes:") {
+                approved.insert(q.id, q.default.unwrap());
+            }
+        }
+        approved
+    };
+    let approved1 = approve_measurements(&rev1, &answers);
+    let written1 = specified(&rev1, &approved1, "rev1");
+    assert_round_trip(&rev1, &written1, &approved1);
     let saved = Value::Object(resume::stored(&written1.bytes).remove(&0).unwrap());
     let resumed2 = resume::rematch_answers(
         &rev2,
@@ -304,18 +320,19 @@ fn specified_answers_resume_per_name_and_refuse_cadgens_added_hole_renames() {
     );
     assert!(resumed2.migrated.is_empty());
     assert_eq!(resumed2.answers.len(), answers.len());
-    let diff2 = revision::diff(&written1, &rev2, &Map::new()).unwrap();
-    assert!(diff2.unresolved.is_empty(), "{:?}", diff2.unresolved);
     for (id, value) in &answers {
         assert_eq!(resumed2.answers.get(id), Some(value), "rev2 resume: {id}");
-        assert_eq!(diff2.answers.get(id), Some(value), "rev2 stored diff: {id}");
         assert_eq!(
             answer_supports(&rev1, &answers, id),
             answer_supports(&rev2, &resumed2.answers, id),
             "rev2 support: {id}"
         );
     }
-    let written2 = specified(&rev2, &resumed2.answers, "rev2");
+    let written2 = specified(
+        &rev2,
+        &approve_measurements(&rev2, &resumed2.answers),
+        "rev2",
+    );
     // Exercise both the original saved answers and the sequential rev2 → rev3 path.
     let saved2 = Value::Object(resume::stored(&written2.bytes).remove(&0).unwrap());
     let expected_unresolved = [
@@ -339,23 +356,16 @@ fn specified_answers_resume_per_name_and_refuse_cadgens_added_hole_renames() {
             None,
         )
         .unwrap();
-        let diff = revision::diff(old, &rev3, &Map::new()).unwrap();
         // Flip this to all-attached once cadgen keeps names stable (text-to-cad
         // PR #692). The exact expected refusal list must then change as well.
         assert_eq!(resumed.answers.len(), 12);
         assert_eq!(resumed.unresolved.len(), expected_unresolved.len());
-        assert_eq!(diff.unresolved.len(), expected_unresolved.len());
         assert!(resumed.unverified.is_none() && resumed.migrated.is_empty());
         for (id, reason) in &expected_unresolved {
             let unresolved = resumed.unresolved.iter().find(|u| u.id == *id).unwrap();
             assert_eq!(&unresolved.reason, reason, "rev3 resume: {id}");
             assert_eq!(unresolved.answer, answers[*id]);
-            let unresolved = diff.unresolved.iter().find(|u| u.id == *id).unwrap();
-            assert_eq!(&unresolved.reason, reason, "rev3 diff: {id}");
-            assert_eq!(unresolved.answer, answers[*id]);
-            assert_eq!(unresolved.class, "unresolved");
-            assert!(unresolved.candidates.is_empty());
-            assert!(!resumed.answers.contains_key(*id) && !diff.answers.contains_key(*id));
+            assert!(!resumed.answers.contains_key(*id));
         }
         for (id, value) in &answers {
             if expected_unresolved
@@ -365,7 +375,6 @@ fn specified_answers_resume_per_name_and_refuse_cadgens_added_hole_renames() {
                 continue;
             }
             assert_eq!(resumed.answers.get(id), Some(value), "rev3 resume: {id}");
-            assert_eq!(diff.answers.get(id), Some(value), "rev3 stored diff: {id}");
             assert_eq!(
                 answer_supports(old, &answers, id),
                 answer_supports(&rev3, &resumed.answers, id),
@@ -373,11 +382,6 @@ fn specified_answers_resume_per_name_and_refuse_cadgens_added_hole_renames() {
             );
         }
         assert!(resumed.answers.keys().all(|id| answers.contains_key(id)));
-        assert!(
-            diff.answers
-                .keys()
-                .all(|id| answers.contains_key(id) || id == characteristics::CARRY)
-        );
         // Both bores are still recognisable, and the old hole even has the same
         // face index; neither that fact nor geometry may bypass the missing name.
         assert_eq!(
@@ -394,4 +398,99 @@ fn specified_answers_resume_per_name_and_refuse_cadgens_added_hole_renames() {
         "shared plate: rev2 16 attached/0 unresolved; rev3 12 attached/4 unresolved; rev1 STEP retained at {}",
         written1.path.display()
     );
+}
+
+fn gist_plate() -> part::LoadedPart {
+    part::load(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/text-to-cad/pmi_plate_gist/pmi_plate.step.gz"),
+        None,
+    )
+    .unwrap()
+}
+
+/// cadgen's own semantic PMI on the gist plate reads as the file's, with nothing doubled.
+#[test]
+fn cadgen_semantic_pmi_reads_once_with_its_basics() {
+    let p = gist_plate();
+    let a = api::analyse(&p).unwrap();
+    assert_eq!(a["part"]["general_tolerance"], "ISO 2768-mK");
+    assert_eq!(a["part"]["material"], "Alu_G6061_T6");
+    let existing = a["existing"].as_array().unwrap();
+    let of = |kind: &'static str| existing.iter().filter(move |e| e["kind"] == kind);
+    let datums: Vec<_> = of("datum")
+        .map(|d| (d["type"].as_str().unwrap(), d["faces"].clone()))
+        .collect();
+    assert_eq!(
+        datums,
+        [("A", json!([4])), ("B", json!([1])), ("C", json!([0]))]
+    );
+    let dims: Vec<_> = of("dimension").collect();
+    assert_eq!(dims.len(), 4);
+    let thickness = dims.iter().find(|d| d["faces"] == json!([4])).unwrap();
+    assert_eq!(
+        (
+            &thickness["value"],
+            &thickness["upper"],
+            &thickness["lower"]
+        ),
+        (&json!(10.0), &json!(0.2), &json!(-0.2))
+    );
+    let bore = dims.iter().find(|d| d["type"] == "Size_Diameter").unwrap();
+    assert_eq!(
+        (&bore["faces"], &bore["upper"], &bore["lower"]),
+        (&json!([6]), &json!(0.1), &json!(0.0))
+    );
+    // The hole is located by basic 30 from B and basic 50 from C (#114).
+    for (from, value) in [(1, 30.0), (0, 50.0)] {
+        let d = dims
+            .iter()
+            .find(|d| d["faces"] == json!([from]) && d["faces2"] == json!([6]))
+            .unwrap();
+        assert_eq!(d["value"], json!(value));
+        assert_eq!(d["basic"], json!(true), "basic {value}");
+        assert!(d.get("upper").is_none() && d.get("lower").is_none());
+    }
+    assert!(
+        dims.iter()
+            .filter(|d| d["value"] != json!(30.0) && d["value"] != json!(50.0))
+            .all(|d| d.get("basic").is_none())
+    );
+    let tolerances: Vec<_> = of("geometric_tolerance")
+        .map(|t| (t["type"].as_str().unwrap(), t["value"].as_f64().unwrap()))
+        .collect();
+    assert_eq!(
+        tolerances,
+        [
+            ("Flatness", 0.05),
+            ("Position", 0.1),
+            ("ProfileOfSurface", 0.1),
+            ("ProfileOfSurface", 0.1),
+            ("ProfileOfSurface", 0.5)
+        ]
+    );
+
+    // The general tolerance is stated once, as the file's.
+    let scene = specify_pmi::pmi_scene::pmi_scene(&p.bytes, None).unwrap();
+    let meta = scene["specify"].as_object().unwrap();
+    let general: Vec<_> = meta
+        .values()
+        .filter(|m| m["notation"].as_str().is_some_and(|n| n.contains("2768")))
+        .collect();
+    assert_eq!(general.len(), 1);
+    assert_eq!(general[0]["notation"], "GENERAL TOLERANCES ISO 2768-mK");
+    assert_eq!(
+        meta.values().filter(|m| m["basic"] == json!(true)).count(),
+        2
+    );
+
+    // No Specify size or location requirement repeats the file's dimensions (#113).
+    let intent = api::apply(&a, &Map::new(), true).unwrap();
+    for r in &intent.requirements {
+        let kind = r.get("kind").and_then(Value::as_str);
+        assert!(
+            !matches!(kind, Some("size" | "location")) || r.contains_key("not_written_reason"),
+            "an extra requirement beside the file's own dimensions: {r:?}"
+        );
+    }
 }

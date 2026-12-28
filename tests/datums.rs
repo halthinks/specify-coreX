@@ -1,10 +1,10 @@
-//! Datums as face sets or holes, datum controls, and a frame per tolerance: specify-core's
+//! Datums as face sets or holes, datum controls, and a frame per tolerance: specify-pmi's
 //! `tests/test_datums.py`.
 //!
 //! CTC-03 is answered as NIST's drawing specifies it (nist_ctc_03_asme1_rc.pdf): A is two
 //! coplanar flange faces, B and C are holes, D is the web, and the switch-mounting holes are
 //! located from D|B|C. Values are NIST's in inches; sizes use H11. Python's analyses of CTC-03,
-//! the plate, the spool and the slotted block are the oracle's captured ones.
+//! the plate, the spool and the slotted block are the captured ones.
 //!
 //! Not here: `test_nist_datum_scheme_round_trips` writes the file and reads it back (stage 3,
 //! the writer); its rules side, the tolerances the intent asks for, is
@@ -14,10 +14,10 @@
 mod common;
 
 use serde_json::{Map, Value, json};
-use specify_core::pyfmt::g;
-use specify_core::rules::{
-    Control, Datum, DatumKind, Datums, Error, Faces, Question, apply_with_defaults, datum_control,
-    datum_kind, default_datums, questions, questions_proposing,
+use specify_pmi::pyfmt::g;
+use specify_pmi::rules::{
+    Control, Datum, DatumCandidates, DatumKind, Datums, Error, Faces, Question,
+    apply_with_defaults, datum_control, datum_kind, default_datums, questions, questions_proposing,
 };
 
 const INCH: f64 = 25.4;
@@ -303,7 +303,7 @@ fn default_datum_a_takes_every_coplanar_face() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|f| f["kind"] == "plane" && f["centroid"][2] == json!(-5.0))
+        .filter(|f| f["kind"] == "plane" && common::near_json(&f["centroid"][2], -5.0))
         .map(|f| f["id"].as_i64().unwrap())
         .collect();
     assert_eq!(bottoms.len(), 2);
@@ -359,16 +359,21 @@ fn faces(specs: &[Value]) -> Faces {
 // test_datums.py::test_a_bore_parallel_to_datum_a_gets_no_control
 #[test]
 fn a_bore_parallel_to_datum_a_gets_no_control() {
-    // A cross-bore runs along A: it would need parallelism, which v1 cannot write.
+    // A cross-bore runs along A: it would need parallelism, which v1 cannot write. The square
+    // test reads each face's exact plane or axis (haecceity's), not its rounded direction.
     let faces = faces(&[
-        json!({"kind": "plane", "direction": [0, 0, 1]}),
-        json!({"kind": "cylinder", "direction": [1, 0, 0]}),
-        json!({"kind": "cylinder", "direction": [0, 0, 1]}),
+        json!({"kind": "plane", "direction": [0, 0, 1],
+               "plane": {"normal": [0, 0, 1], "point": [0, 0, 0]}}),
+        json!({"kind": "cylinder", "direction": [1, 0, 0],
+               "axis": {"point": [0, 0, 0], "direction": [1, 0, 0], "radius": 2.0}}),
+        json!({"kind": "cylinder", "direction": [0, 0, 1],
+               "axis": {"point": [0, 0, 0], "direction": [0, 0, 1], "radius": 2.0}}),
     ]);
     let datum = |faces: Vec<i64>, kind| Datum {
         faces,
         kind,
         existing: false,
+        normal: None,
     };
     let plane = datum(vec![0], DatumKind::Plane);
     let across = Datums(vec![
@@ -387,43 +392,29 @@ fn a_bore_parallel_to_datum_a_gets_no_control() {
     );
 }
 
-// test_datums.py::test_turned_datum_b_takes_every_face_of_a_split_bore
+// test_datums.py::test_turned_datum_b_takes_every_face_of_a_split_bore. Grouping split faces
+// by axis and diameter, and ordering the groups by total area, are quiddity's
+// (`datums::candidates`); Specify takes the largest seat, every face of it, and B square to it.
 #[test]
 fn turned_datum_a_takes_every_face_of_the_greatest_area_seat() {
-    let common = json!({"kind": "cylinder", "direction": [0, 0, 1], "origin": [0, 0, 0],
-                        "radius": 5.0, "centroid": [0, 0, 0]});
-    let with = |extra: Value| {
-        let mut face = common.clone();
-        for (k, v) in extra.as_object().unwrap() {
-            face[k] = v.clone();
-        }
-        face
-    };
     let faces = faces(&[
         json!({"kind": "plane", "direction": [0, 0, 1], "centroid": [0, 0, 0], "area": 100.0}),
-        with(json!({"area": 20.0})),
-        with(json!({"area": 20.0})),
-        with(json!({"radius": 9.0, "area": 10.0})),
+        json!({"kind": "cylinder", "direction": [0, 0, 1], "origin": [0, 0, 0], "radius": 5.0}),
+        json!({"kind": "cylinder", "direction": [0, 0, 1], "origin": [0, 0, 0], "radius": 5.0}),
+        json!({"kind": "cylinder", "direction": [0, 0, 1], "origin": [0, 0, 0], "radius": 9.0}),
     ]);
-    let (a, b, c) = default_datums(&faces, true).unwrap();
+    let candidates: DatumCandidates = serde_json::from_value(json!({
+        "axes": [
+            {"faces": [2, 1], "direction": [0, 0, 1]},
+            {"faces": [3], "direction": [0, 0, 1]}
+        ],
+        "planes": [{"faces": [0], "face_areas": [100.0], "normal": [0, 0, 1], "area": 100.0}]
+    }))
+    .unwrap();
+    let (a, b, c) = default_datums(&candidates, &faces, true).unwrap();
     assert_eq!(a, [1, 2]);
     assert_eq!(b, [0]);
     assert!(c.is_empty());
-    // Equal diameters are one feature even when the seam splits their faces.
-    let split = Faces::from_values(
-        &faces
-            .iter()
-            .map(|f| {
-                json!({
-                    "id": f.id, "kind": f.kind, "direction": f.direction, "centroid": f.centroid,
-                    "origin": f.origin, "radius": if f.id == 3 { Some(4.0) } else { f.radius },
-                    "area": f.area
-                })
-            })
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    assert_eq!(default_datums(&split, true).unwrap().0, [1, 2]);
 }
 
 // test_datums.py::test_a_datum_bore_on_a_turned_part_keeps_its_fit
@@ -506,4 +497,78 @@ fn a_datum_given_or_removed_is_always_asked() {
         .collect();
     assert!(!positions.is_empty());
     assert!(positions.iter().all(|q| q.frame.as_deref() == Some("A|B")));
+}
+
+// #217: a datum without the one before it makes no sense, so C is not asked once B is
+// decided none, nor B (or C) once A is. A letter the person gave stays asked.
+#[test]
+fn a_later_datum_is_not_asked_once_the_one_before_is_none() {
+    let plate = analysis("parts/plate");
+    let fresh = questions(&plate, &Map::new()).unwrap();
+    assert!(ids(&fresh).contains(&"datum.B"));
+    assert!(ids(&fresh).contains(&"datum.C"));
+    let no_b = questions(&plate, &answers(json!({"datum.B": []}))).unwrap();
+    assert!(ids(&no_b).contains(&"datum.B"));
+    assert!(!ids(&no_b).contains(&"datum.C"));
+    let no_a = questions(&plate, &answers(json!({"datum.A": []}))).unwrap();
+    assert!(ids(&no_a).contains(&"datum.A"));
+    assert!(
+        !ids(&no_a)
+            .iter()
+            .any(|id| *id == "datum.B" || *id == "datum.C")
+    );
+    let given = questions(&plate, &answers(json!({"datum.B": [], "datum.C": []}))).unwrap();
+    assert!(ids(&given).contains(&"datum.C"));
+}
+
+/// #427: an inch drawing's zone typed through the interview keeps its exact value. CTC-05 is
+/// in inches; its linear pattern's position answered as 0.002 in (0.0508 mm) is written as
+/// 0.002 in. Before, a zone's answer read as rounded to 0.001 mm, so 0.0508 was refused as
+/// "reads as '0.051'" and the editor, which sends the read form, stored 0.051.
+#[test]
+fn an_inch_position_answer_is_written_as_given() {
+    let part = specify_pmi::part::load(
+        &common::fixtures().join("nist/nist_ctc_05_asme1_ap242.stp.gz"),
+        None,
+    )
+    .unwrap();
+    let analysis = specify_pmi::api::analyse(&part).unwrap();
+    let id = "hole.position:hole_patterns.linear:84.85.86.87.88.89";
+    let given = answers(json!({"part.material": "6061-T6", id: g(0.002 * INCH)}));
+    assert_eq!(given[id], "0.0508");
+    let intent = specify_pmi::api::apply(&analysis, &given, true).unwrap();
+    let bytes = specify_pmi::writer::write_bytes(&part, &intent, Some(&given))
+        .unwrap()
+        .0;
+    let written = specify_pmi::part::load_bytes("written.step", bytes).unwrap();
+    let after = specify_pmi::api::analyse(&written).unwrap();
+    let pattern: Vec<i64> = analysis["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "hole_patterns.linear:84.85.86.87.88.89")
+        .unwrap()["faces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_i64().unwrap())
+        .collect();
+    let positions: Vec<&Value> = after["existing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            e["type"] == "Position"
+                && e["faces"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| pattern.contains(&f.as_i64().unwrap()))
+        })
+        .collect();
+    assert!(!positions.is_empty(), "{:#}", after["existing"]);
+    assert!(
+        positions.iter().any(|p| p["text"] == "⌖ ⌀0.002Ⓜ A B C"),
+        "{positions:#?}"
+    );
 }

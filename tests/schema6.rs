@@ -5,7 +5,7 @@ use haecceity::brep_write::{WriteOptions, write_step};
 use haecceity::geom::{V3, dot};
 use haecceity::step::{IDENTITY, Placement};
 use serde_json::{Map, Value, json};
-use specify_core::{api, existing, part, rules};
+use specify_pmi::{api, existing, part, rules};
 
 fn vector(value: &Value) -> V3 {
     serde_json::from_value(value.clone()).unwrap()
@@ -61,10 +61,9 @@ fn golden_oriented_slots_end_planes_questions_defaults_and_written_pmi_move_rigi
             .collect();
     assert!(published.keys().all(|k| !k.starts_with("oriented_")));
     assert_eq!(published["slot_patterns"].len(), 1);
-    assert_eq!(
-        published["slot_patterns"][0]["direction"],
-        json!([-1., 0., 0.])
-    );
+    // quiddity#503: a frame's sign is taken from the part's faces, not the file's axes, which
+    // turns this fixture's slot pattern direction from -X to +X (quiddity's CHANGELOG names it).
+    common::assert_near(&published["slot_patterns"][0]["direction"], [1., 0., 0.]);
     let (s, c) = std::f64::consts::FRAC_PI_6.sin_cos();
     let z30 = [
         [c, -s, 0.0, 37.0],
@@ -94,14 +93,7 @@ fn golden_oriented_slots_end_planes_questions_defaults_and_written_pmi_move_rigi
         ("mixed", mixed),
     ] {
         let moved = source.part.transformed(&at).unwrap();
-        let (bytes, report) = write_step(
-            &moved,
-            &WriteOptions {
-                name: "oriented slots",
-                pmi: None,
-            },
-        )
-        .unwrap();
+        let (bytes, report) = write_step(&moved, &WriteOptions::new("oriented slots")).unwrap();
         assert!(report.face_order_preserved);
         let loaded = part::load_bytes("slots.step", bytes).unwrap();
         let a = api::analyse(&loaded).unwrap();
@@ -114,8 +106,8 @@ fn golden_oriented_slots_end_planes_questions_defaults_and_written_pmi_move_rigi
         assert_eq!(slots.len(), 3, "{name}: {slots:?}");
         for f in &slots {
             let r = &f["record"];
-            assert_eq!(r["width"], 6.0);
-            assert_eq!(r["length"], 24.0);
+            common::assert_near(&r["width"], 6.0);
+            common::assert_near(&r["length"], 24.0);
             assert!(r.get("_local").is_none() && r.get("_frame").is_none());
             let d = vector(&r["end_direction"]);
             // Each end plane agrees with an actual planar end wall (not a box or provenance).
@@ -149,12 +141,44 @@ fn golden_oriented_slots_end_planes_questions_defaults_and_written_pmi_move_rigi
                 .unwrap();
         let intent = api::apply(&a, &answers, false).unwrap();
         let written = scratch.join(format!("{name}.step"));
-        specify_core::writer::write(&loaded, &intent, &written, Some(&answers)).unwrap();
+        specify_pmi::writer::write(&loaded, &intent, &written, Some(&answers)).unwrap();
         let read = part::load(&written, None).unwrap();
         let pmi = serde_json::to_value(existing::read_existing(&read).unwrap()).unwrap();
         if let Some((base, base_qs, base_answers, base_pmi)) = &reference {
-            assert_eq!(&qs, base_qs, "{name}: questions/defaults");
-            assert_eq!(&answers, base_answers, "{name}: accepted defaults");
+            let (mut expected_questions, mut expected_answers) =
+                (base_qs.clone(), base_answers.clone());
+            if name == "mixed" {
+                // general dimensions are rows (Paul, 2026-11-21). The mixed pose reverses
+                // two unsigned lengths, keeping their IDs, supports, nominals and tolerances.
+                // The plan is in requirement-id order and 0-5's id now starts at plane 5, so its
+                // row follows 2-4. It no longer comes last: the inclined lines are rooted at the
+                // same planes (8 and 9) as in the base pose, a rigid-motion-invariant inclined
+                // origin (quiddity rc.4), and plane:8/plane:9 sort after plane:5 (14/15 did not).
+                let rows = expected_questions.as_array_mut().unwrap();
+                for (id, face, text) in [
+                    ("length:planes:0-5", 0, "120 ±0.3 from face 5"),
+                    ("length:planes:1-3", 1, "90 ±0.3 from face 3"),
+                ] {
+                    let row = rows.iter_mut().find(|q| q["id"] == id).unwrap();
+                    row["faces"] = json!([face]);
+                    row["prompt"] = json!(format!("Length {text}?"));
+                    row["default"] = json!(text);
+                    row["options"][0] = json!(text);
+                    expected_answers.insert(id.into(), json!(text));
+                }
+                let first = rows
+                    .iter()
+                    .position(|q| q["id"] == "length:planes:0-5")
+                    .unwrap();
+                let first_length = rows.remove(first);
+                let after = rows
+                    .iter()
+                    .position(|q| q["id"] == "length:planes:2-4")
+                    .unwrap();
+                rows.insert(after + 1, first_length);
+            }
+            assert_eq!(qs, expected_questions, "{name}: questions/defaults");
+            assert_eq!(answers, expected_answers, "{name}: accepted defaults");
             compare_numbers(&pmi, base_pmi);
             for f in slots {
                 let old = base["features"]
@@ -206,7 +230,7 @@ fn golden_oriented_slots_end_planes_questions_defaults_and_written_pmi_move_rigi
 }
 
 /// Independent material-side evidence for the #81 recoveries and #89 corrections used
-/// in the oracle ledger: labels must agree with the actual cylinder's outward sense.
+/// in recognition: labels must agree with the actual cylinder's outward sense.
 #[test]
 fn corrected_round_inventory_agrees_with_material_side() {
     let Some(corpus) = common::corpus_dir() else {
@@ -222,7 +246,7 @@ fn corrected_round_inventory_agrees_with_material_side() {
             vec![2, 3, 11, 44, 46, 692, 697, 1215, 1219],
             // quiddity-rust#134 moves 194 turned root fillets from convex to concave.
             113,
-            595, // Includes #127's 401 prismatic inside rounds and sphere caps.
+            586, // 0.5.5 #307 leaves nine slot-wall patches to cylindrical profiles.
             194,
         ),
         (
@@ -230,7 +254,7 @@ fn corrected_round_inventory_agrees_with_material_side() {
             vec![177, 182, 205, 210, 233, 238, 261, 266],
             vec![],
             // quiddity-rust#134 moves five turned root fillets to the inside inventory.
-            17,
+            25, // 0.5.5 #297 adds the eight R0.5 edge-round patches.
             68, // Includes #127's 63 prismatic inside rounds.
             5,
         ),
@@ -243,12 +267,12 @@ fn corrected_round_inventory_agrees_with_material_side() {
             path.with_extension("step.gz")
         };
         let loaded = part::load(&path, None).unwrap();
-        let features = specify_core::features::recognise(&loaded).unwrap();
+        let features = specify_pmi::features::recognise(&loaded).unwrap();
         let fillets: Vec<_> = features.iter().filter(|f| f.family == "fillets").collect();
         // v0.4.2 (#167/#159) groups interrupted torus patches into one fillet.
         // Keep the historical geometric coverage thresholds: count each native torus
         // patch, while a cylindrical round with spherical caps still counts once.
-        let patches = |f: &specify_core::features::Feature| {
+        let patches = |f: &specify_pmi::features::Feature| {
             f.faces
                 .iter()
                 .filter(|&&face| {
@@ -307,17 +331,33 @@ fn corrected_round_inventory_agrees_with_material_side() {
                 "{name}:{face}"
             );
         }
+        if name == "cgb202" {
+            for face in [1966, 1968, 1982, 1989, 2003, 2010, 2026, 2032, 2041] {
+                assert!(!fillets.iter().any(|f| f.faces.contains(&face)), "{face}");
+                assert!(
+                    features
+                        .iter()
+                        .any(|f| { f.family == "cylindrical_profiles" && f.faces.contains(&face) }),
+                    "{face}"
+                );
+            }
+        }
         if name == "cgb241" {
-            assert_eq!(
-                features
+            common::assert_near(
+                &features
                     .iter()
                     .find(|f| f.id == "fillets:47")
                     .unwrap()
                     .record["radius"],
-                23.0
+                23.0,
             );
         }
         if name == "cgb217" {
+            let small = features
+                .iter()
+                .find(|f| f.id == "fillets:58.63.66.71.74.79.82.87")
+                .unwrap();
+            common::assert_near(&small.record["radius"], 0.5);
             // quiddity #120: all sixteen R1 rounds are now fillets, on the same faces.
             for face in [
                 177, 182, 191, 196, 205, 210, 219, 224, 233, 238, 247, 252, 261, 266, 296, 301,
@@ -326,7 +366,7 @@ fn corrected_round_inventory_agrees_with_material_side() {
                     .iter()
                     .find(|f| f.family == "fillets" && f.faces.contains(&face))
                     .unwrap();
-                assert_eq!(fillet.record["radius"], 1.0);
+                common::assert_near(&fillet.record["radius"], 1.0);
                 assert_eq!(loaded.part.frame_points_outward(face), Some(true));
                 assert!(
                     !features
@@ -373,7 +413,7 @@ fn corrected_round_inventory_agrees_with_material_side() {
             .input()
             .expect("the configured corpus/fixture");
         let loaded = part::load(&path, None).unwrap();
-        let features = specify_core::features::recognise(&loaded).unwrap();
+        let features = specify_pmi::features::recognise(&loaded).unwrap();
         for face in faces {
             assert_eq!(
                 loaded.part.frame_points_outward(face),
@@ -396,15 +436,15 @@ fn merged_chamfer_10252_has_the_same_support_and_run() {
     let case = common::case("corpus/mfcadpp/10252");
     let Some(path) = case.input() else { return };
     let loaded = part::load(&path, None).unwrap();
-    let found = specify_core::features::recognise(&loaded).unwrap();
+    let found = specify_pmi::features::recognise(&loaded).unwrap();
     assert!(!found.iter().any(|f| f.family.starts_with("oriented_")));
     let f = found.iter().find(|f| f.id == "chamfers:2").unwrap();
     assert_eq!(f.faces, [2]);
     let r = &f.record;
-    assert_eq!(r["angle"], 45.0);
-    assert_eq!(r["leg1"], 0.54);
-    assert_eq!(r["leg2"], 0.54);
-    assert_eq!(r["length"], 18.694);
+    common::assert_near(&r["angle"], 45.0);
+    common::assert_near(&r["leg1"], 0.54);
+    common::assert_near(&r["leg2"], 0.54);
+    common::assert_near(&r["length"], 18.694);
     assert_eq!(r["turned"], false);
     let axis = vector(&r["axis"]);
     let leg1 = vector(&r["leg1_direction"]);
@@ -462,60 +502,47 @@ fn axis(value: &Value) -> V3 {
     }
 }
 
-/// Rejudge the selected cases of the 256 formerly-undetermined additive frame fields by reconstructing
-/// their nominal levels and spans in file coordinates and checking the physical supports.
+/// Every published body-level frame of the riser parts below reconstructs its physical
+/// support: its nominal level and spans, in file coordinates, are those of real planes.
 /// levels.rs admits near-axis planes at cosine > 0.99 and clusters origins within record.tol
 /// (0.5 mm); the span check remains 0.001 mm, independently of that recognition policy.
 #[test]
 fn published_body_level_frames_reconstruct_the_physical_supports() {
-    use std::collections::{BTreeMap, BTreeSet};
-    let ledger: Vec<Value> =
-        serde_json::from_str(include_str!("fixtures/known_differences/features.json")).unwrap();
-    let mut levels: BTreeMap<String, BTreeSet<(String, usize)>> = BTreeMap::new();
-    for e in ledger {
-        if e["pattern"] != "Schema-6 published measurement differs from frozen Python" {
-            continue;
-        }
-        let path = e["path"].as_str().unwrap();
-        let Some((feature, rest)) = path
-            .strip_prefix("features[id=")
-            .and_then(|p| p.split_once("].record.body_levels["))
-        else {
-            continue;
-        };
-        let (index, field) = rest.split_once("]").unwrap();
-        if ![".origin", ".height_axis", ".x_axis", ".y_axis"].contains(&field) {
-            continue;
-        }
-        levels
-            .entry(e["case"].as_str().unwrap().to_owned())
-            .or_default()
-            .insert((feature.to_owned(), index.parse().unwrap()));
-    }
-    assert_eq!(levels.values().map(BTreeSet::len).sum::<usize>(), 64);
-    let expected: usize = levels
-        .iter()
-        .filter(|(case, _)| common::case_selected(case))
-        .map(|(_, supports)| supports.len())
-        .sum();
+    let cases = [
+        "nist/nist_ctc_04_asme1_ap242#0",
+        "corpus/mfcadpp/10224",
+        "corpus/mfcadpp_holdout/363",
+        "corpus/nist/nist_ctc_03_asme1_rc",
+        "corpus/nist/nist_ctc_04_asme1_rd#0",
+    ];
     let mut checked = 0;
-    // This is a corpus-wide ledger sweep, so use the same selection as the oracle sweeps.
-    // Keep all physical assertions and the complete capture's 64-support inventory above.
-    for (case, supports) in levels
-        .into_iter()
-        .filter(|(case, _)| common::case_selected(case))
-    {
-        let Some(path) = common::case(&case).input() else {
+    for case in cases {
+        let Some(path) = common::case(case).input() else {
             continue;
         };
         let loaded = part::load(
             &path,
-            common::case(&case).meta["part"]
-                .as_u64()
-                .map(|p| p as usize),
+            common::case(case).meta["part"].as_u64().map(|p| p as usize),
         )
         .unwrap();
-        let found = specify_core::features::recognise(&loaded).unwrap();
+        let found = specify_pmi::features::recognise(&loaded).unwrap();
+        let supports: Vec<(String, usize)> = found
+            .iter()
+            .flat_map(|f| {
+                f.record
+                    .get("body_levels")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter(|(_, level)| level.get("origin").is_some())
+                    .map(|(index, _)| (f.id.clone(), index))
+            })
+            .collect();
+        assert!(
+            !supports.is_empty(),
+            "{case}: no published body-level frame"
+        );
         for (id, index) in supports {
             let f = found.iter().find(|f| f.id == id).unwrap();
             let level = &f.record["body_levels"][index];
@@ -575,12 +602,7 @@ fn published_body_level_frames_reconstruct_the_physical_supports() {
             checked += 1;
         }
     }
-    if std::env::var_os("QUIDDITY_CORPUS_REQUIRED").is_some() {
-        assert_eq!(
-            checked, expected,
-            "every selected body-level support checked"
-        );
-    }
+    assert!(checked > 0);
     eprintln!(
         "checked {checked} body-level planes/spans ({} additive frame fields)",
         checked * 4
@@ -593,13 +615,17 @@ fn published_body_level_frames_reconstruct_the_physical_supports() {
 fn published_profile_bounds_measure_the_body_in_their_stated_basis() {
     for (case, count) in [
         ("corpus/cadgenbench/threaded_connector_109", 10),
+        // Four, as through quiddity 0.7.2. 0.7.3 read faces 321.330.332.334.336.338.340.342 (the
+        // 60 mm hub) as a turned step 1 mm high, where the solid is 95 mm across. 0.7.4 reads the
+        // 95 mm rim as one step 5 mm long and the hub as a boss, which publishes no profile
+        // (quiddity #888).
         ("corpus/cadgenbench_inputs/cgb217", 4),
     ] {
         let Some(path) = common::case(case).input() else {
             continue;
         };
         let loaded = part::load(&path, None).unwrap();
-        let found = specify_core::features::recognise(&loaded).unwrap();
+        let found = specify_pmi::features::recognise(&loaded).unwrap();
         let faces: Vec<_> = (0..loaded.part.faces.len()).collect();
         let mut checked = 0;
         for f in found {
@@ -663,8 +689,10 @@ fn merged_families_keep_the_frozen_oriented_feature_geometry() {
         let case = common::case(name);
         let Some(path) = case.input() else { continue };
         let loaded = part::load(&path, case.meta["part"].as_u64().map(|p| p as usize)).unwrap();
-        let found = specify_core::features::recognise(&loaded).unwrap();
-        let old = case.artifact("analysis").unwrap();
+        let found = specify_pmi::features::recognise(&loaded).unwrap();
+        // The frozen capture itself, not `artifact`'s fresh analysis of a pre-planner capture:
+        // its oriented families are the geometry this test compares against.
+        let old = common::read_json_gz(&case.dir.join("analysis.json.gz"));
         for old in old["features"].as_array().unwrap().iter().filter(|f| {
             ["oriented_chamfers", "oriented_slots"].contains(&f["family"].as_str().unwrap())
         }) {

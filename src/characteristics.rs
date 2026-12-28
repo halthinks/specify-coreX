@@ -59,6 +59,11 @@ struct History {
     faces: String,
     high_water: u64,
     entries: Vec<Entry>,
+    /// The numbers retired (allocated once, no longer any requirement's), when the history
+    /// records them. A history written before they were recorded has none: every number below
+    /// its high-water mark that no entry holds is then taken as retired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retired: Option<Vec<u64>>,
 }
 
 struct Item {
@@ -117,7 +122,7 @@ enum ValueHint {
         Option<Vec<Vec<String>>>,
     ),
     Texture(pmi::MaterialRemoval, Vec<(String, String)>),
-    Thread(Option<String>),
+    Thread(String, Map<String, Value>),
     Knurl(pmi::KnurlPattern),
 }
 
@@ -148,6 +153,8 @@ fn dimension_hint(d: &pmi::Dimension) -> ValueHint {
             DimensionHint::Limits(measure(Some(b.upper())), measure(Some(b.lower())))
         }
         pmi::DimTolerance::Fit { class, .. } => DimensionHint::Fit(*class),
+        // A tolerance form this build does not know has no hint: its value is not compared.
+        _ => return ValueHint::None,
     };
     ValueHint::Dimension(measure(d.nominal.as_ref()), tolerance)
 }
@@ -210,11 +217,14 @@ fn items(p: &PartPmi, prov: Option<&PartProvenance>, doc: Option<&Document>) -> 
                 faces_of(p, &[*from]),
                 "dimensional_location",
             ),
+            // A kind this build does not know keeps its place (items are positional) but
+            // carries no type or support.
+            _ => (keys::UNRECOGNISED, vec![], vec![], "unrecognised"),
         };
-        let role = if matches!(d.kind, DimensionKind::Size { .. }) {
-            "size"
-        } else {
-            "location"
+        let role = match d.kind {
+            DimensionKind::Size { .. } => "size",
+            DimensionKind::Location { .. } => "location",
+            _ => "unrecognised",
         };
         let planner = p
             .attributes
@@ -249,12 +259,14 @@ fn items(p: &PartPmi, prov: Option<&PartProvenance>, doc: Option<&Document>) -> 
             ToleranceTarget::Dimension(d) => match p.dimensions.get(d.0).map(|d| &d.kind) {
                 Some(DimensionKind::Size { feature, .. }) => faces_of(p, &[*feature]),
                 Some(DimensionKind::Location { from, to, .. }) => faces_of(p, &[*from, *to]),
-                None => vec![],
+                Some(_) | None => vec![],
             },
             ToleranceTarget::Relation {
                 relating, related, ..
             } => faces_of(p, &[*relating, *related]),
             ToleranceTarget::WholePart => vec![],
+            // A target this build does not know supports no face.
+            _ => vec![],
         };
         add(
             "geometric_tolerance",
@@ -266,6 +278,7 @@ fn items(p: &PartPmi, prov: Option<&PartProvenance>, doc: Option<&Document>) -> 
                 ToleranceTarget::Dimension(_) => "dimension",
                 ToleranceTarget::Relation { .. } => "relation",
                 ToleranceTarget::WholePart => "whole_part",
+                _ => "unrecognised",
             },
             ValueHint::Tolerance(
                 measure(t.magnitude.as_ref()),
@@ -328,7 +341,10 @@ fn items(p: &PartPmi, prov: Option<&PartProvenance>, doc: Option<&Document>) -> 
             faces_of(p, &[t.feature]),
             vec![],
             "feature",
-            ValueHint::Thread(t.qualifier.clone()),
+            {
+                let (text, fields) = crate::existing::thread_signature(t, p);
+                ValueHint::Thread(text, fields)
+            },
             root(
                 doc,
                 prov.map_or(&[], |v| &v.threads[i]),
@@ -354,12 +370,247 @@ fn items(p: &PartPmi, prov: Option<&PartProvenance>, doc: Option<&Document>) -> 
     out
 }
 
+/// Each numbered requirement of `p` (datums, dimensions, tolerances, surface textures,
+/// threads, knurls) by haecceity collection and index, with what it measures: kind, type,
+/// faces and reference. Two requirements with the same are the same measurement, whatever
+/// their values (ADR P11: a save does not state again what the file states).
+pub(crate) fn measures(p: &PartPmi) -> Vec<((&'static str, usize), String)> {
+    let lengths = [
+        ("datums", p.datums.len()),
+        ("dimensions", p.dimensions.len()),
+        ("tolerances", p.tolerances.len()),
+        ("surface_textures", p.surface_textures.len()),
+        ("threads", p.threads.len()),
+        ("knurls", p.knurls.len()),
+    ];
+    let at = lengths
+        .into_iter()
+        .flat_map(|(collection, len)| (0..len).map(move |i| (collection, i)));
+    at.zip(items(p, None, None))
+        .map(|(at, item)| {
+            let k = item.key;
+            (
+                at,
+                format!("{} {} {:?} {:?}", k.kind, k.r#type, k.faces, k.reference),
+            )
+        })
+        .collect()
+}
+
+/// What one requirement of [`measures`] states, value included: for comparing a plan with
+/// what a file states (`carry`'s check that an answer restates a requirement exactly).
+#[derive(PartialEq, Eq)]
+pub(crate) struct Statement {
+    pub kind: String,
+    pub r#type: String,
+    /// Every face it sits on, both sides of a location.
+    pub on: BTreeSet<usize>,
+    value: ValueHint,
+}
+
+impl Statement {
+    /// Whether two requirements state the same, wherever they sit: kind, type and value.
+    pub(crate) fn same_value(&self, other: &Statement) -> bool {
+        self.kind == other.kind && self.r#type == other.r#type && self.value == other.value
+    }
+
+    /// Its type and value in short notation (`Size_Diameter 5 H7`, `Position 0.2 | A | B`).
+    pub(crate) fn text(&self) -> String {
+        let n = |v: &str| {
+            let t = v.trim_end_matches('0').trim_end_matches('.');
+            if t.is_empty() || t == "-" {
+                "0".to_string()
+            } else {
+                t.to_string()
+            }
+        };
+        let value = match &self.value {
+            ValueHint::None => String::new(),
+            ValueHint::Dimension(nominal, tolerance) => {
+                let tolerance = match tolerance {
+                    DimensionHint::None => String::new(),
+                    DimensionHint::Basic => " basic".into(),
+                    DimensionHint::Deviations(u, l) => format!(" +{} {}", n(u), n(l)),
+                    DimensionHint::Limits(u, l) => format!(" [{}, {}]", n(l), n(u)),
+                    DimensionHint::Fit(class) => format!(" {class}"),
+                };
+                format!("{}{tolerance}", n(nominal))
+            }
+            ValueHint::Tolerance(magnitude, _, datums) => {
+                let mut out = n(magnitude);
+                for compartment in datums.iter().flatten() {
+                    out.push_str(&format!(" | {}", compartment.join("-")));
+                }
+                out
+            }
+            ValueHint::Texture(_, parameters) => parameters
+                .iter()
+                .map(|(c, v)| format!("{c} {}", n(v)))
+                .collect::<Vec<_>>()
+                .join(" "),
+            ValueHint::Thread(text, _) => text.clone(),
+            ValueHint::Knurl(_) => String::new(),
+        };
+        format!("{} {value}", self.r#type).trim().to_string()
+    }
+
+    /// The datum letters a tolerance frame cites (`A`, `B` of `| A | B`), none for anything else.
+    pub(crate) fn datums(&self) -> Vec<String> {
+        match &self.value {
+            ValueHint::Tolerance(_, _, Some(compartments)) => {
+                compartments.iter().flatten().cloned().collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// A size dimension with no tolerance of its own: one the general tolerance covers.
+    pub(crate) fn general_size(&self) -> bool {
+        self.kind == "dimension"
+            && self.r#type.starts_with("Size_")
+            && matches!(self.value, ValueHint::Dimension(_, DimensionHint::None))
+    }
+
+    /// A dimension, size or length, with no tolerance of its own: one the general tolerance
+    /// covers (a hole's General stage size or depth, #451).
+    pub(crate) fn general_dimension(&self) -> bool {
+        self.kind == "dimension"
+            && matches!(self.value, ValueHint::Dimension(_, DimensionHint::None))
+    }
+}
+
+/// Each requirement of [`measures`]'s kinds in `p`, in its order, with its value.
+pub(crate) fn statements(p: &PartPmi) -> Vec<Statement> {
+    items(p, None, None)
+        .into_iter()
+        .map(|item| {
+            let mut on: BTreeSet<usize> = item.key.faces.into_iter().collect();
+            on.extend(item.key.reference);
+            Statement {
+                kind: item.key.kind,
+                r#type: item.key.r#type,
+                on,
+                value: item.value_hint,
+            }
+        })
+        .collect()
+}
+
+/// What [`against`] says of one planned requirement: what it measures, and `None` or
+/// `Some((same value, the numbers of the file's requirements that measure it))`.
+pub(crate) type Against = (String, Option<(bool, Vec<u64>)>);
+
+/// Each requirement `planned` makes, against what `before` (the file's PMI, with its provenance
+/// and document) states: `None` when the file states nothing that measures the same (kind, type,
+/// faces, reference); else whether one it states has the same value, and the characteristic
+/// numbers of those that measure it (to tell a requirement the list also removes).
+pub(crate) fn against(
+    planned: &PartPmi,
+    before: &PartPmi,
+    prov: &PartProvenance,
+    doc: &Document,
+) -> Vec<Against> {
+    let stated = items(before, Some(prov), Some(doc));
+    let mut planned_items = items(planned, None, None);
+    as_the_file_keys_its_target_datums(&mut planned_items, planned, before);
+    // The items are the datums, then the dimensions, in their collections' order.
+    planned_items
+        .into_iter()
+        .enumerate()
+        .map(|(new, item)| {
+            let k = &item.key;
+            let text = format!("{} {} {:?} {:?}", k.kind, k.r#type, k.faces, k.reference);
+            let same_key: Vec<&Item> = stated
+                .iter()
+                .enumerate()
+                .filter(|(old, s)| {
+                    s.key.kind == k.kind
+                        && s.key.r#type == k.r#type
+                        && s.key.faces == k.faces
+                        && s.key.reference == k.reference
+                        && !(k.kind == "dimension"
+                            && crate::dimensioning::another_shared_size(
+                                planned,
+                                new - planned.datums.len(),
+                                before,
+                                old - before.datums.len(),
+                            ))
+                })
+                .map(|(_, s)| s)
+                .collect();
+            if same_key.is_empty() {
+                return (text, None);
+            }
+            let same = same_key.iter().any(|s| s.value_hint == item.value_hint);
+            let numbers = same_key
+                .iter()
+                .filter_map(|s| number(doc, s.entity))
+                .collect();
+            (text, Some((same, numbers)))
+        })
+        .collect()
+}
+
+/// A numbered kind of requirement in the file (as [`measures`] lists them), with where it
+/// is in haecceity's collections and its characteristic number, if it has one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Located {
+    pub at: (&'static str, usize),
+    pub kind: String,
+    pub r#type: String,
+    pub faces: Vec<usize>,
+    pub reference: Vec<usize>,
+    pub number: Option<u64>,
+    /// The STEP entity its number is (or would be) on.
+    pub entity: u64,
+}
+
+/// Every requirement of [`measures`]'s kinds in `p`, located, with its number in `doc`.
+pub(crate) fn located(p: &PartPmi, prov: &PartProvenance, doc: &Document) -> Vec<Located> {
+    let at = measures(p).into_iter().map(|(at, _)| at);
+    let mut located: Vec<_> = at
+        .zip(items(p, Some(prov), Some(doc)))
+        .map(|(at, item)| Located {
+            at,
+            number: number(doc, item.entity),
+            entity: item.entity,
+            kind: item.key.kind,
+            r#type: item.key.r#type,
+            faces: item.key.faces,
+            reference: item.key.reference,
+        })
+        .collect();
+    // A standalone hole note can be removed by its property entity. It has no
+    // characteristic number, and a compound attribute set must stay whole.
+    for (i, set) in p.attributes.iter().enumerate() {
+        if let (Some(pmi::NoteOwner::Feature(feature)), [(key, AttributeValue::Text(text))]) =
+            (set.on, set.items.as_slice())
+            && set.name == crate::writer::SEMANTIC_TEXT
+            && key == crate::writer::HOLE_NOTE
+        {
+            let entity = root(Some(doc), &prov.attributes[i], "property_definition");
+            if entity != 0 {
+                located.push(Located {
+                    at: ("attributes", i),
+                    kind: "note".into(),
+                    r#type: text.clone(),
+                    faces: faces_of(p, &[feature]),
+                    reference: vec![],
+                    number: None,
+                    entity,
+                });
+            }
+        }
+    }
+    located
+}
+
 /// The pinned reader does not consume ids on thread/knurl definition shapes. Strip just
 /// these inverse annotations before its replace planner checks for outside references.
 pub(crate) fn before_replace(doc: &Document, parts: &[PartProvenance]) -> Edit {
     let targets: BTreeSet<_> = parts.iter().flat_map(PartProvenance::all).collect();
     let mut edit = Edit::new();
-    for (&id, e) in &doc.graph().entities {
+    for (id, e) in doc.iter() {
         if let RawEntity::Simple {
             name, attributes, ..
         } = e
@@ -433,7 +684,7 @@ pub(crate) fn read_parsed(
 pub fn read(loaded: &LoadedPart) -> Result<Vec<Characteristic>, String> {
     let doc = Document::parse(loaded.bytes.to_vec()).map_err(|e| e.to_string())?;
     let defs = haecceity::step::read_part_definitions(&loaded.bytes).map_err(|e| e.to_string())?;
-    let p = pmi::read(&doc, &defs).map_err(|e| e.to_string())?;
+    let p = crate::pmi_read::read(&doc, &defs).map_err(|e| e.to_string())?;
     let i = loaded.binding.part;
     Ok(read_parsed(&doc, &p.parts[i], &p.provenance.parts[i]))
 }
@@ -472,6 +723,10 @@ fn validate(h: &History) -> Result<(), String> {
     if !matches!(h.schema, 1 | 2)
         || numbers.len() != h.entries.len()
         || numbers.iter().any(|n| *n == 0 || *n > h.high_water)
+        || h.retired
+            .iter()
+            .flatten()
+            .any(|n| *n == 0 || *n > h.high_water || numbers.contains(n))
     {
         return Err(format!(
             "{PROPERTY}: invalid schema, duplicate number or high-water mark"
@@ -481,15 +736,29 @@ fn validate(h: &History) -> Result<(), String> {
 }
 
 fn attribute(h: &History) -> AttributeSet {
-    AttributeSet {
-        name: PROPERTY.into(),
-        description: None,
-        general_property: None,
-        on: None,
-        items: vec![(
+    crate::pmi_origin::attribute_set(
+        PROPERTY,
+        None,
+        vec![(
             "history".into(),
             AttributeValue::Text(serde_json::to_string(h).expect("history serializes")),
         )],
+    )
+}
+
+/// A planned datum whose letter the file sets up by datum targets is the file's datum: the
+/// writer resolves it there (haecceity's add, on the faces the targets lie on) and writes no
+/// datum feature, so it reads back keyed as the file keys it, by its own feature's faces (none
+/// for a datum set up by targets alone). `items` are `planned`'s, whose datums come first.
+fn as_the_file_keys_its_target_datums(items: &mut [Item], planned: &PartPmi, before: &PartPmi) {
+    for (item, d) in items.iter_mut().zip(&planned.datums) {
+        if let Some(file) = before
+            .datums
+            .iter()
+            .find(|f| f.label() == d.label() && !f.targets().is_empty())
+        {
+            item.key.faces = faces_of(before, &file.feature().into_iter().collect::<Vec<_>>());
+        }
     }
 }
 
@@ -509,11 +778,50 @@ fn same_support(old: &Key, new: &Key) -> bool {
                 && grows(&old.reference, &new.faces)))
 }
 
+/// The old depth carrier was the hole itself, rather than the two endpoint aspects.
+/// This compatibility key is used only in memory; current history keeps the real
+/// location key and no other size/location pair is interchangeable.
+fn legacy_depth_key(p: &PartPmi, index: usize) -> Option<Key> {
+    let plan = p.attributes.iter().find(|a| {
+        a.name == "specify dimension plan"
+            && a.on == Some(pmi::NoteOwner::Dimension(pmi::DimensionId(index)))
+    })?;
+    let AttributeValue::Text(text) = &plan.items.iter().find(|(k, _)| k == "requirement")?.1 else {
+        return None;
+    };
+    let plan: crate::dimensioning::Planned = serde_json::from_str(text).ok()?;
+    if !crate::dimensioning::is_straight_depth(&plan.required.kind)
+        || plan.required.covers.is_empty()
+    {
+        return None;
+    }
+    let mut faces = BTreeSet::new();
+    for id in &plan.required.covers {
+        let support = plan.supports.iter().find(|s| &s.feature == id)?;
+        if support.faces.is_empty() {
+            return None;
+        }
+        faces.extend(&support.faces);
+    }
+    Some(Key {
+        role: format!("size|planner:{}", keys::planner(&plan.required)),
+        kind: "dimension".into(),
+        r#type: "Size_CurveLength".into(),
+        faces: faces.into_iter().collect(),
+        reference: vec![],
+    })
+}
+
 #[derive(Clone, Copy)]
-pub(crate) enum Allocation {
+pub(crate) enum Allocation<'a> {
     Add,
     Replace,
-    Scoped,
+    /// Add after an edit took requirements out. A changed measurement can keep its number.
+    /// An explicit removal retires its number even if the list also fills the same gap.
+    Edit {
+        removed: &'a BTreeSet<u64>,
+        retired: &'a BTreeSet<u64>,
+    },
 }
 
 /// First allocate in inspection order; later additions use stable model order after matching
@@ -526,10 +834,14 @@ pub(crate) fn allocate(
     prov: &PartProvenance,
     doc: &Document,
     answers: Option<&Map<String, Value>>,
-    mode: Allocation,
+    mode: Allocation<'_>,
 ) -> Result<(), String> {
-    let replace = !matches!(mode, Allocation::Add);
-    let scoped = matches!(mode, Allocation::Scoped);
+    let replace = matches!(mode, Allocation::Replace);
+    let none = BTreeSet::new();
+    let (removed, retired) = match mode {
+        Allocation::Edit { removed, retired } => (removed, retired),
+        _ => (&none, &none),
+    };
     let fingerprint = resume::fingerprint(loaded).map_err(|e| e.to_string())?;
     let saved = history(before)?;
     let carried = answers
@@ -552,21 +864,75 @@ pub(crate) fn allocate(
         .iter()
         .filter_map(|item| Some((number(doc, item.entity)?, &item.value_hint)))
         .collect();
+    let unchanged = saved.clone();
     let mut old = saved.unwrap_or_default();
-    if let Some(h) = carried.filter(|_| !has_saved) {
-        old = h;
-        value_hints.clear();
+    // An older revision's history carried onto this part (`carry`): its numbers go to the
+    // requirements written now that it names, never to one the file already numbers. Where the
+    // file has a numbering of its own, that stands: an older number is kept only when the file
+    // neither uses it nor retired it (with no record of what it retired, only above its
+    // high-water mark), and the high-water mark becomes the larger of the two, so a number
+    // either history retired is never reused.
+    let transported = carried.is_some();
+    let taken: BTreeSet<u64> = prov
+        .all()
+        .into_iter()
+        .filter_map(|id| number(doc, id))
+        .collect();
+    let mut carried_numbers: BTreeSet<u64> = BTreeSet::new();
+    // What this part's history (and a carried one) records as retired: `None` when one of them
+    // was written before retired numbers were recorded.
+    let mut retired_before: Option<BTreeSet<u64>> = if has_saved {
+        old.retired.as_ref().map(|r| r.iter().copied().collect())
     } else {
-        old.entries = items(before, Some(prov), Some(doc))
-            .into_iter()
-            .filter_map(|item| {
-                Some(Entry {
-                    number: number(doc, item.entity)?,
-                    key: item.key,
+        Some(BTreeSet::new())
+    };
+    match carried {
+        Some(mut h) if !has_saved => {
+            h.entries.retain(|e| !taken.contains(&e.number));
+            carried_numbers = h.entries.iter().map(|e| e.number).collect();
+            retired_before = h.retired.as_ref().map(|r| r.iter().copied().collect());
+            old = h;
+            value_hints.clear();
+        }
+        other => {
+            old.entries = items(before, Some(prov), Some(doc))
+                .into_iter()
+                .filter_map(|item| {
+                    Some(Entry {
+                        number: number(doc, item.entity)?,
+                        key: item.key,
+                    })
                 })
-            })
-            .collect();
+                .collect();
+            if let Some(mut h) = other {
+                let live: BTreeSet<u64> = old.entries.iter().map(|e| e.number).collect();
+                let own = old
+                    .high_water
+                    .max(live.iter().copied().max().unwrap_or(0))
+                    .max(taken.iter().copied().max().unwrap_or(0));
+                let free = |n: u64| {
+                    !live.contains(&n)
+                        && !taken.contains(&n)
+                        && match &retired_before {
+                            Some(retired) => !retired.contains(&n),
+                            None => n > own,
+                        }
+                };
+                h.entries.retain(|e| free(e.number));
+                carried_numbers = h.entries.iter().map(|e| e.number).collect();
+                retired_before = match (retired_before, &h.retired) {
+                    (Some(mut mine), Some(theirs)) => {
+                        mine.extend(theirs.iter().copied());
+                        Some(mine)
+                    }
+                    _ => None,
+                };
+                old.entries.extend(h.entries);
+                old.high_water = old.high_water.max(h.high_water);
+            }
+        }
     }
+    let live_before: BTreeSet<u64> = old.entries.iter().map(|e| e.number).collect();
     old.high_water = old
         .high_water
         .max(old.entries.iter().map(|e| e.number).max().unwrap_or(0))
@@ -579,46 +945,66 @@ pub(crate) fn allocate(
                 .max()
                 .unwrap_or(0),
         );
-    if scoped {
-        // Foreign numbers reserve the high-water mark but cannot be claimed by a new
-        // Specify requirement on the same support. Shared datums retain their numbers.
-        let owned: BTreeSet<_> = before_items
-            .iter()
-            .filter(|item| {
-                item.key.kind == "datum"
-                    || match item.key.kind.as_str() {
-                        "dimension" => prov.dimensions.iter().any(|ids| {
-                            ids.contains(&item.entity) && crate::provenance::dimension(doc, ids)
-                        }),
-                        "geometric_tolerance" => {
-                            prov.tolerances.iter().enumerate().any(|(i, ids)| {
-                                ids.contains(&item.entity)
-                                    && before.tolerances[i].description.as_deref()
-                                        == Some(crate::provenance::MARKER)
-                            })
-                        }
-                        kind => {
-                            let (items, marker) = match kind {
-                                "thread" => (&prov.threads, "thread"),
-                                "knurl" => (&prov.knurls, "knurl"),
-                                _ => (&prov.surface_textures, "surface texture"),
-                            };
-                            items.iter().any(|ids| {
-                                ids.contains(&item.entity)
-                                    && crate::provenance::marked(doc, ids, marker)
-                            })
-                        }
-                    }
-            })
-            .filter_map(|item| number(doc, item.entity))
-            .collect();
-        old.entries.retain(|e| owned.contains(&e.number));
-    }
-    let new = items(p, None, None);
-    if !replace && new.is_empty() {
+    let mut new = items(p, None, None);
+    as_the_file_keys_its_target_datums(&mut new, p, before);
+    let legacy_depths: BTreeSet<_> = before
+        .dimensions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| {
+            (matches!(
+                d.kind,
+                DimensionKind::Size {
+                    kind: pmi::SizeKind::CurveLength,
+                    ..
+                }
+            ) && legacy_depth_key(before, i).is_some()
+                && crate::provenance::dimension(doc, &prov.dimensions[i]))
+            .then(|| number(doc, before_items[before.datums.len() + i].entity))
+            .flatten()
+        })
+        .collect();
+    let depth_keys: BTreeMap<_, _> = p
+        .dimensions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| {
+            matches!(
+                d.kind,
+                DimensionKind::Location {
+                    kind: pmi::LocationKind::LinearDistance,
+                    path: None,
+                    angle: None,
+                    ..
+                }
+            )
+            .then(|| legacy_depth_key(p, i).map(|key| (p.datums.len() + i, key)))
+            .flatten()
+        })
+        .collect();
+    let depth_predecessor = |entry: &Entry, n: usize| {
+        legacy_depths.contains(&entry.number)
+            && depth_keys
+                .get(&n)
+                .is_some_and(|key| entry.key.role == key.role && same_support(&entry.key, key))
+    };
+    let supports = |entry: &Entry, n: usize| {
+        same_support(&entry.key, &new[n].key) || depth_predecessor(entry, n)
+    };
+    if !replace && new.is_empty() && removed.is_empty() {
         return Ok(());
     }
-    let eligible = |item: &Item| replace || item.key.kind == "datum";
+    let eligible =
+        |item: &Item| replace || transported || item.key.kind == "datum" || !removed.is_empty();
+    // A change can match an old measurement; carry can use a transportable number.
+    // An explicit removal is permanent in either case.
+    let allowed = |e: &Entry, item: &Item| {
+        !retired.contains(&e.number)
+            && (replace
+                || item.key.kind == "datum"
+                || removed.contains(&e.number)
+                || carried_numbers.contains(&e.number))
+    };
     let mut used = BTreeSet::new();
     // A unique structural key (including a planner role) wins even after a value edit.
     // Only indistinguishable coexisting controls need value hints, so an insertion cannot
@@ -629,6 +1015,7 @@ pub(crate) fn allocate(
             && new.iter().filter(|other| other.key == item.key).count() == 1;
         if let Some((i, _)) = old.entries.iter().enumerate().find(|(i, e)| {
             !used.contains(i)
+                && allowed(e, item)
                 && e.key == item.key
                 && (unique
                     || value_hints
@@ -637,6 +1024,33 @@ pub(crate) fn allocate(
         }) {
             used.insert(i);
             matched[n] = Some(i);
+        }
+    }
+    // A corrected depth's predecessor is its authored depth measure, even if
+    // an old General location states the same span. Match it before ordinary
+    // support/value fallback can make the two entries ambiguous (CTC-04).
+    for (n, item) in new.iter().enumerate() {
+        if matched[n].is_some() || !eligible(item) {
+            continue;
+        }
+        let candidates: Vec<_> = old
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| !used.contains(i) && allowed(e, item) && depth_predecessor(e, n))
+            .collect();
+        if let [(i, entry)] = candidates.as_slice()
+            && new
+                .iter()
+                .enumerate()
+                .filter(|(n, item)| {
+                    matched[*n].is_none() && eligible(item) && depth_predecessor(entry, *n)
+                })
+                .count()
+                == 1
+        {
+            used.insert(*i);
+            matched[n] = Some(*i);
         }
     }
     // Planner role ids distinguish equal quantities on one support. When upgrading older
@@ -652,7 +1066,8 @@ pub(crate) fn allocate(
             .enumerate()
             .filter(|(i, e)| {
                 !used.contains(i)
-                    && same_support(&e.key, &item.key)
+                    && allowed(e, item)
+                    && supports(e, n)
                     && value_hints
                         .get(&e.number)
                         .is_some_and(|hint| **hint == item.value_hint)
@@ -664,7 +1079,7 @@ pub(crate) fn allocate(
                 .enumerate()
                 .filter(|(n, item)| {
                     matched[*n].is_none()
-                        && same_support(&e.key, &item.key)
+                        && supports(e, *n)
                         && value_hints
                             .get(&e.number)
                             .is_some_and(|hint| **hint == item.value_hint)
@@ -684,13 +1099,13 @@ pub(crate) fn allocate(
             .entries
             .iter()
             .enumerate()
-            .filter(|(i, e)| !used.contains(i) && same_support(&e.key, &item.key))
+            .filter(|(i, e)| !used.contains(i) && allowed(e, item) && supports(e, n))
             .collect();
         if let [(i, e)] = candidates.as_slice()
             && new
                 .iter()
                 .enumerate()
-                .filter(|(n, item)| matched[*n].is_none() && same_support(&e.key, &item.key))
+                .filter(|(n, _)| matched[*n].is_none() && supports(e, *n))
                 .count()
                 == 1
         {
@@ -707,7 +1122,7 @@ pub(crate) fn allocate(
     for n in order {
         let item = &new[n];
         let matched = matched[n];
-        if (!replace || scoped)
+        if !replace
             && item.key.kind == "datum"
             && before_items
                 .iter()
@@ -754,30 +1169,70 @@ pub(crate) fn allocate(
     // History and annotation emission keep semantic order, including on the first write:
     // only the assigned values change. This also keeps unchanged rewrites byte-identical.
     let mut entries = if replace { vec![] } else { old.entries.clone() };
+    entries.retain(|e| !removed.contains(&e.number));
+    // A carried entry nothing was written for is retired: below the high-water mark.
+    entries
+        .retain(|e| !carried_numbers.contains(&e.number) || allocations.contains(&Some(e.number)));
     for (item, number) in new.iter().zip(allocations) {
-        if let Some(number) = number
-            && !entries.iter().any(|e| e.number == number)
-        {
-            entries.push(Entry {
+        let Some(number) = number else {
+            continue;
+        };
+        // A number matched by support (an old General row now a planner row, its role
+        // gaining `|planner:`) records the key it is written under now.
+        match entries.iter_mut().find(|e| e.number == number) {
+            Some(entry) => entry.key = item.key.clone(),
+            None => entries.push(Entry {
                 key: item.key.clone(),
                 number,
-            });
+            }),
         }
     }
     if old.high_water > 0 {
-        p.attributes.push(attribute(&History {
+        // Every number live before and not now is retired, with those retired before.
+        let live: BTreeSet<u64> = entries.iter().map(|e| e.number).collect();
+        let retired = retired_before.map(|mut r| {
+            r.extend(live_before.difference(&live).copied());
+            r.retain(|n| !live.contains(n));
+            r.into_iter().collect()
+        });
+        let history = History {
             schema: 2,
             faces: fingerprint,
             high_water: old.high_water,
             entries,
-        }));
+            retired,
+        };
+        // Added to a part whose record already says the same: the file's record stands as
+        // it is, so a save that adds nothing keeps its bytes (ADR P11).
+        let same = |h: &History| {
+            h.schema == history.schema
+                && h.faces == history.faces
+                && h.high_water == history.high_water
+                && h.entries.len() == history.entries.len()
+                && h.entries.iter().all(|e| history.entries.contains(e))
+        };
+        match before.attributes.iter().find(|a| a.name == PROPERTY) {
+            Some(record) if !replace && unchanged.as_ref().is_some_and(same) => {
+                p.attributes.push(record.clone());
+            }
+            _ => p.attributes.push(attribute(&history)),
+        }
     }
     Ok(())
 }
 
 /// Numbers allocated by the same history/inspection walk as the STEP writer.
 pub(crate) fn planned_numbers(p: &PartPmi) -> Result<Vec<Option<u64>>, String> {
-    let h = history(p)?.unwrap_or_default();
+    planned_numbers_by(p, p)
+}
+
+/// [`planned_numbers`] of `p`'s requirements by the numbers allocated to `numbered`: a
+/// requirement of `p` that `numbered` does not have gets none.
+pub(crate) fn planned_numbers_by(
+    p: &PartPmi,
+    numbered: &PartPmi,
+) -> Result<Vec<Option<u64>>, String> {
+    let h = history(numbered)?.unwrap_or_default();
     let mut used = BTreeSet::new();
     Ok(items(p, None, None)
         .iter()
@@ -825,7 +1280,7 @@ pub(crate) fn annotate(
     after: &Document,
     defs: &[haecceity::step::PartDefinition],
 ) -> Result<Edit, String> {
-    let read = pmi::read(after, defs).map_err(|e| e.to_string())?;
+    let read = crate::pmi_read::read(after, defs).map_err(|e| e.to_string())?;
     let mut edit = Edit::new();
     for (p, prov) in read.parts.iter().zip(&read.provenance.parts) {
         let Some(h) = history(p)? else {
@@ -935,7 +1390,7 @@ pub(crate) fn carry_revision(
 ) -> Result<(), String> {
     let doc = Document::parse(old.bytes.to_vec()).map_err(|e| e.to_string())?;
     let defs = haecceity::step::read_part_definitions(&old.bytes).map_err(|e| e.to_string())?;
-    let read = pmi::read(&doc, &defs).map_err(|e| e.to_string())?;
+    let read = crate::pmi_read::read(&doc, &defs).map_err(|e| e.to_string())?;
     let i = old.binding.part;
     let Some(mut h) = history(&read.parts[i])? else {
         return Ok(());
@@ -984,6 +1439,22 @@ pub(crate) fn carry_revision(
     Ok(())
 }
 
+/// The numbers `p`'s history retired: those it records, or, for a history written before they
+/// were recorded, every number to its high-water mark that no entry holds (see [`History`]).
+/// None for a part without a (readable) history.
+pub(crate) fn retired_numbers(p: &PartPmi) -> BTreeSet<u64> {
+    let Ok(Some(h)) = history(p) else {
+        return BTreeSet::new();
+    };
+    match h.retired {
+        Some(retired) => retired.into_iter().collect(),
+        None => {
+            let held: BTreeSet<u64> = h.entries.iter().map(|e| e.number).collect();
+            (1..=h.high_water).filter(|n| !held.contains(n)).collect()
+        }
+    }
+}
+
 /// Only numbers actually carried by former characteristic roots count as retired; gaps below
 /// the high-water mark may instead be reserved foreign feature identifiers.
 pub(crate) fn retired(
@@ -1026,6 +1497,7 @@ mod history_tests {
             faces: "target fingerprint".into(),
             high_water: 6,
             entries: vec![entry(5, 10), entry(6, 11)],
+            retired: None,
         };
         let transport = Map::from_iter([(CARRY.into(), serde_json::to_value(&h).unwrap())]);
         let mut destination = PartPmi::default();

@@ -1,6 +1,6 @@
 //! Calling out a dimension: a size or a distance a person tolerances themselves, in place of
-//! what the general tolerance would have said of it. The rules side of specify-core's
-//! `tests/test_call_out.py`, on the oracle's captured analysis of the plate.
+//! what the general tolerance would have said of it. The rules side of specify-pmi's
+//! `tests/test_call_out.py`, on the captured analysis of the plate.
 //!
 //! Each test's write and read-back is the writer's (stage 3). `test_a_distance_leaves_the_
 //! general_list_by_place_not_by_the_faces_picked` tests `general._between`, an internal, and
@@ -9,8 +9,8 @@
 mod common;
 
 use serde_json::{Map, Value, json};
-use specify_core::problems::problems;
-use specify_core::rules::{Error, Intent, apply_with_defaults, questions};
+use specify_pmi::problems::problems;
+use specify_pmi::rules::{Error, Intent, apply_with_defaults, questions};
 
 fn plate() -> Value {
     common::case("parts/plate")
@@ -165,12 +165,11 @@ fn a_called_out_length_is_written_and_leaves_the_general_list() {
         ids.dedup();
         ids
     };
-    assert!(
-        !intent
-            .general
-            .iter()
-            .any(|g| g["kind"] == "location" && set(&g["faces"]) == set(&length["faces"]))
-    );
+    // That measurement leaves the list; the plan's first location is now hole 9's 50 from
+    // face 0, whose other direction (30 from face 1) stays a general row of its own.
+    assert!(!intent.general.iter().any(|g| g["kind"] == "location"
+        && set(&g["faces"]) == set(&length["faces"])
+        && set(&g["reference"]) == set(&length["reference"])));
 }
 
 // test_call_out.py::test_a_distance_to_a_holes_axis_is_measured_from_a_plane_along_it
@@ -241,11 +240,8 @@ fn a_call_out_that_does_not_suit_its_faces_is_refused() {
             json!({"faces": bore, "reference": top, "kind": "distance", "value": "±0.1"}),
             "along",
         ),
-        // Limits typed as limits, not deviations, are refused rather than misread.
-        (
-            json!({"faces": bore, "kind": "size", "value": "6.58/6.62"}),
-            "deviations from 6.6",
-        ),
+        // Slash bounds are now accepted and tested in limits_and_classes.rs.
+        // Dash ranges remain refused: they are ambiguous with signed deviations.
         (
             json!({"faces": top, "reference": bottom, "kind": "distance", "value": "9.9-10.1"}),
             "deviations",
@@ -355,4 +351,29 @@ fn an_added_requirement_that_is_not_an_object_is_refused() {
             other => panic!("not refused: {other:?}"),
         }
     }
+}
+
+/// #361: on the flanged spool in position mode, the bolt circle's basic ⌀90 sits on the same hole
+/// faces as the holes' own ⌀10 H11. A basic size is exact, not a second size of the holes: the review
+/// gives its questions and no "sized twice" warning, where it used to fail ("a size has no 'upper'").
+#[test]
+fn a_bolt_circle_basic_diameter_is_not_a_second_size_of_its_holes() {
+    let Some(root) = common::corpus_dir() else {
+        return;
+    };
+    let a = specify_pmi::api::analyse_file(&root.join("cadgenbench/flanged_spool_132.step"), None)
+        .unwrap();
+    let given = serde_json::json!({ "part.locating": "position tolerances" });
+    let given = given.as_object().unwrap();
+    let found =
+        specify_pmi::problems::problems(&a, given).expect("the review's problems check runs");
+    assert!(
+        found
+            .iter()
+            .all(|p| !p["message"].as_str().unwrap_or("").contains("sized twice")),
+        "{found:?}"
+    );
+    assert!(specify_pmi::rules::questions(&a, given).is_ok());
+    // The whole review the panel asks for (questions, problems, preview).
+    specify_pmi::api::review(&a, given).expect("the spool's review runs in position mode");
 }

@@ -1,7 +1,7 @@
 //! Strict projection of #65/#77 metadata additions for the frozen pre-numbering cross-engine corpus.
 //! Keep those files and their independent Python readbacks; do not recapture old evidence.
 use haecceity::p21::{Attribute, Document, RawEntity, Record};
-use specify_core::{characteristics, existing::ExistingPmi};
+use specify_pmi::{characteristics, existing::ExistingPmi};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Erase only inspection identity and stored dimension intent for comparisons with Python's pre-#65 reader. Its note
@@ -38,12 +38,12 @@ pub fn only_numbering_added(old: &[u8], new: &[u8]) -> Result<(), String> {
     let mut removed = BTreeSet::new();
     for (p, prov) in read.parts.iter().zip(&read.provenance.parts) {
         for (i, a) in p.attributes.iter().enumerate().filter(|(_, a)| {
-            a.name == characteristics::PROPERTY || a.name == specify_core::pmi_origin::PROPERTY
+            a.name == characteristics::PROPERTY || a.name == specify_pmi::pmi_origin::PROPERTY
         }) {
             if a.name == characteristics::PROPERTY && a.on.is_some() {
                 return Err("number history attached to a feature".into());
             }
-            if a.name == specify_core::pmi_origin::PROPERTY
+            if a.name == specify_pmi::pmi_origin::PROPERTY
                 && !matches!(a.on, Some(haecceity::pmi::NoteOwner::Dimension(_)))
             {
                 return Err("dimension origin attached to another entity".into());
@@ -52,7 +52,7 @@ pub fn only_numbering_added(old: &[u8], new: &[u8]) -> Result<(), String> {
         }
     }
     let old_max = old.ids().max().unwrap_or(0);
-    for (&id, e) in &new.graph().entities {
+    for (id, e) in new.iter() {
         if matches!(e, RawEntity::Simple { name, attributes, .. }
             if name == "ID_ATTRIBUTE" && id > old_max && matches!(attributes.first(),
                 Some(Attribute::String(s)) if s.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == *s)))
@@ -61,7 +61,7 @@ pub fn only_numbering_added(old: &[u8], new: &[u8]) -> Result<(), String> {
         }
     }
     // Authorship annotations on the new history are themselves new metadata.
-    let descriptions: Vec<_> = new.graph().entities.iter().filter_map(|(&id, e)|
+    let descriptions: Vec<_> = new.iter().filter_map(|(id, e)|
         matches!(e, RawEntity::Simple { name, attributes, .. } if name == "DESCRIPTION_ATTRIBUTE"
             && matches!(attributes.get(1), Some(Attribute::EntityRef(target)) if removed.contains(target)))
         .then_some(id)).collect();
@@ -135,7 +135,7 @@ pub fn comparable_number_history(bytes: &[u8]) -> Vec<u8> {
     let mut edit = Edit::new();
     for (part, prov) in read.parts.iter().zip(&read.provenance.parts) {
         for (i, a) in part.attributes.iter().enumerate() {
-            if a.name != specify_core::characteristics::PROPERTY {
+            if a.name != specify_pmi::characteristics::PROPERTY {
                 continue;
             }
             for &id in &prov.attributes[i] {

@@ -1,5 +1,5 @@
 //! Location dimensions, basic or ± from the selected datum planes:
-//! specify-core's `tests/test_locations.py`, on the oracle's captured analysis of the plate.
+//! specify-core's `tests/test_locations.py`, on the captured analysis of the plate.
 //!
 //! Each test's write and read-back is the writer's (stage 3); the intent each asserts is here.
 //! `test_only_untoleranced_locations_are_marked_basic` is not ported: it tests `mark_basic`, an
@@ -7,14 +7,14 @@
 //! dimension as basic).
 
 use serde_json::{Map, Value, json};
-use specify_core::choices::interpret;
-use specify_core::locations::parse;
-use specify_core::rules::{Intent, LOCATING, apply_with_defaults, questions};
+use specify_pmi::choices::interpret;
+use specify_pmi::locations::parse;
+use specify_pmi::rules::{Intent, LOCATING, apply_with_defaults, questions};
 
 fn plate() -> Value {
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/parts/plate.step");
-    specify_core::api::analyse(&specify_core::part::load(&path, None).unwrap()).unwrap()
+    specify_pmi::api::analyse(&specify_pmi::part::load(&path, None).unwrap()).unwrap()
 }
 
 fn answers(value: Value) -> Map<String, Value> {
@@ -217,4 +217,52 @@ fn plus_minus_locations_follow_changed_and_removed_datums() {
     let removed = apply_with_defaults(&plate, &given, true).unwrap();
     assert!(removed.datums.is_empty());
     assert!(locations(&removed).is_empty());
+}
+
+// Joint list 3.1: a location contract is planned before coincident consolidation, so a
+// General neighbour on the same station cannot swallow the contracted pattern origin.
+#[test]
+fn a_general_neighbour_does_not_swallow_a_contracted_origin() {
+    let plate = plate();
+    let qs = questions(&plate, &answers(json!({"part.locating": LOCATING[1]}))).unwrap();
+    let grid = qs
+        .iter()
+        .find(|q| q.id.starts_with("hole.location") && q.id.contains("grid"))
+        .unwrap()
+        .id
+        .clone();
+    let given = answers(json!({
+        "part.locating": LOCATING[1],
+        "part.material": "steel",
+        grid: "±0.05",
+    }));
+    let intent = apply_with_defaults(&plate, &given, true).unwrap();
+    // The grid's origin is 30 from its Y datum plane, the M5's (General) too.
+    let at_30 = |r: &&Map<String, Value>| {
+        r["kind"] == "location"
+            && r["planner"]["required"]["pattern"].get("pitch").is_none()
+            && (r["distance"].as_f64().unwrap() - 30.).abs() < 1e-6
+    };
+    let origin: Vec<_> = intent.requirements.iter().filter(at_30).collect();
+    assert_eq!(origin.len(), 1, "{origin:?}");
+    assert_eq!(origin[0]["upper"], 0.05);
+    assert!(
+        origin[0]["planner"]["required"]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("contract:")
+    );
+    let neighbour: Vec<_> = intent.general.iter().filter(at_30).collect();
+    assert_eq!(neighbour.len(), 1, "{neighbour:?}");
+    assert_eq!(neighbour[0]["general"], true);
+    let covers = |r: &Map<String, Value>| -> Vec<String> {
+        serde_json::from_value(r["planner"]["required"]["covers"].clone()).unwrap()
+    };
+    // Neither covers the other's holes.
+    assert!(
+        covers(neighbour[0])
+            .iter()
+            .all(|c| !covers(origin[0]).contains(c))
+    );
+    assert!(covers(neighbour[0]).contains(&"hole:12".to_string()));
 }

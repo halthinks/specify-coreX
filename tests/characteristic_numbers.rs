@@ -4,8 +4,7 @@ use std::path::{Path, PathBuf};
 
 use haecceity::p21::{Attribute, Document, Edit, RawEntity};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
-use specify_core::{api, characteristics, existing, part, resume, revision, rules, writer};
+use specify_pmi::{api, characteristics, existing, part, resume, revision, rules, writer};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -65,7 +64,7 @@ fn release_016_debug_history_upgrades_every_number_to_schema_2() {
             .clone(),
     );
     for (face, nominal, fit) in [(0, 10., "h6"), (3, 4.2, "H7")] {
-        let (upper, lower) = specify_core::standards::fit_limits(fit, nominal).unwrap();
+        let (upper, lower) = specify_pmi::standards::fit_limits(fit, nominal).unwrap();
         requirement(
             &mut i,
             json!({"kind":"size","faces":[face],"nominal":nominal,"fit":fit,"upper":upper,"lower":lower}),
@@ -114,7 +113,7 @@ fn release_016_debug_history_upgrades_every_number_to_schema_2() {
         upgraded.bytes,
         write(&upgraded, &rebind(&i, &upgraded)).bytes
     );
-    let report = revision::diff(&old, &upgraded, &Map::new()).unwrap();
+    let report = revision::diff(&old, &upgraded).unwrap();
     assert!(
         report.pmi.items.iter().all(|c| c.class != "renumbered"),
         "{:?}",
@@ -134,7 +133,7 @@ fn every_kind_round_trips_standard_ids_additively_and_is_exposed_in_analysis_and
         (1..=6).collect()
     );
     let doc = Document::parse(written.bytes.to_vec()).unwrap();
-    assert!(haecceity::express::validate_document(doc.graph()).is_empty());
+    assert!(haecceity::express::validate_document(&doc).is_empty());
     assert!(haecceity::express_rules::check_all(&doc).is_empty());
     for n in &ns {
         assert!(doc.referrers(n.entity).iter().any(|id| matches!(doc.get(*id),
@@ -156,10 +155,8 @@ fn every_kind_round_trips_standard_ids_additively_and_is_exposed_in_analysis_and
         analysis["characteristics"],
         serde_json::to_value(&ns).unwrap()
     );
-    assert!(
-        analysis["existing"].as_array().unwrap().is_empty(),
-        "resumed interview stays geometry-only"
-    );
+    // ADR P9: the file's PMI is read on reopening; none of it contradicts the answers.
+    assert!(analysis["resume"].get("conflicts").is_none());
     let existing = existing::read_existing(&written).unwrap();
     assert!(existing.iter().all(|e| e.number.is_some()));
     assert_eq!(
@@ -174,7 +171,7 @@ fn every_kind_round_trips_standard_ids_additively_and_is_exposed_in_analysis_and
 }
 
 #[test]
-fn additions_do_not_renumber_removals_retire_even_after_an_empty_write_and_values_can_change() {
+fn additions_do_not_renumber_and_leaving_out_removes_nothing() {
     let p = load("parts/plate.step");
     let mut i = intent(&p);
     let first = write(&p, &i);
@@ -202,47 +199,34 @@ fn additions_do_not_renumber_removals_retire_even_after_an_empty_write_and_value
         assert_eq!(now.number, n.number);
     }
     assert_eq!(ns.iter().find(|c| c.faces == [5]).unwrap().number, 7);
+    // ADR P11: leaving a requirement out, or writing a stated one with another value, changes
+    // nothing (a change or a remove is an explicit edit); nor does an empty write.
     i = rebind(&i, &added);
     i.requirements.remove(0);
     i.requirements[0].insert("upper".into(), json!(0.2));
-    let removed = write(&added, &i);
-    assert_eq!(
-        numbers(&removed)
-            .iter()
-            .map(|c| c.number)
-            .collect::<Vec<_>>(),
-        old.iter().map(|c| c.number).collect::<Vec<_>>()
+    let left_out = write(&added, &i);
+    assert_eq!(left_out.bytes, added.bytes);
+    let empty = write(
+        &added,
+        &rules::Intent::new(serde_json::to_value(&added.binding).unwrap()),
     );
-    i = rebind(&i, &removed);
-    i.requirements.insert(
-        0,
-        json!({"kind":"flatness", "faces":[5], "tolerance":0.02})
+    assert_eq!(numbers(&empty), ns);
+    // A later addition is numbered after the high-water mark.
+    let mut i = rules::Intent::new(serde_json::to_value(&empty.binding).unwrap());
+    i.requirements.push(
+        json!({"kind":"flatness", "faces":[3], "tolerance":0.02})
             .as_object()
             .unwrap()
             .clone(),
     );
-    let readded = write(&removed, &i);
     assert_eq!(
-        numbers(&readded)
+        numbers(&write(&empty, &i))
             .iter()
-            .find(|c| c.faces == [5])
+            .find(|c| c.faces == [3])
             .unwrap()
             .number,
         8
     );
-    let empty = write(
-        &readded,
-        &rules::Intent::new(serde_json::to_value(&readded.binding).unwrap()),
-    );
-    assert!(numbers(&empty).is_empty());
-    let mut i = rules::Intent::new(serde_json::to_value(&empty.binding).unwrap());
-    i.requirements.push(
-        json!({"kind":"flatness", "faces":[5], "tolerance":0.02})
-            .as_object()
-            .unwrap()
-            .clone(),
-    );
-    assert_eq!(numbers(&write(&empty, &i))[0].number, 9);
 }
 
 #[test]
@@ -266,23 +250,15 @@ fn written_general_dimensions_are_numbered_and_entityless_rows_are_not() {
             .all(|n| n.kind == "dimension" && !n.faces.is_empty())
     );
     assert_eq!(api::analyse(&result).unwrap()["characteristics"], json!(ns));
-    // Nominal-only authored dimensions still settle no interview questions (#63).
+    // `read_existing` lists only toleranced requirements (#63); the analysis lists every one
+    // (ADR P11).
     assert!(existing::read_existing(&result).unwrap().is_empty());
     assert_eq!(result.bytes, write(&result, &rebind(&i, &result)).bytes);
+    // ADR P11: leaving one out removes nothing.
     i = rebind(&i, &result);
     i.general.remove(0);
-    let removed = write(&result, &i);
-    assert_eq!(numbers(&removed)[0].number, ns[1].number);
-    i = rebind(&i, &removed);
-    i.general.push(
-        json!({"kind":"size","faces":[9],"nominal":10.,"general":true})
-            .as_object()
-            .unwrap()
-            .clone(),
-    );
-    let added = write(&removed, &i);
-    assert!(numbers(&added).iter().any(|n| n.number == 3));
-    assert!(numbers(&added).iter().any(|n| n.number == ns[1].number));
+    let left_out = write(&result, &i);
+    assert_eq!(numbers(&left_out), ns);
     // With only a row that cannot produce PMI, there is no identity or history to invent.
     i = rules::Intent::new(serde_json::to_value(&p.binding).unwrap());
     i.general.push(
@@ -320,123 +296,72 @@ fn legacy_numberless_files_expose_no_number_fields_on_every_platform() {
     }
 }
 
+/// Legacy numberless files (captured by older engines) read the same requirements, numberless,
+/// and a settings-only write adds the material without numbering or restating anything.
+/// Structural, not byte hashes (no output-hash tests).
 #[test]
-fn legacy_numberless_files_have_byte_identical_analysis_and_pmi_serialization() {
-    // Captured on macOS by unmodified main a49dc3d in a separate checkout and target dir.
-    // quiddity-rust#134: only shaft analysis was recaptured (boss 36.1 → 37.6,
-    // retained plate and its six-decimal published centre). Analysis and read hashes stay
-    // unchanged for quiddity-rust#137; settings-only writes gain its General notes callout.
-    // #77 leaves these settings-only hashes unchanged: no size/location UDA is written.
-    // v0.2.7 moves the General notes block; only settings-only writer hashes change.
-    // v0.4.1 regenerates the numbered GENERAL NOTES block and its plane view;
-    // only settings-only writer hashes change, never analysis or semantic-read hashes.
-    // Float serialization varies by platform; portable absence checks run separately above.
-    if !cfg!(target_os = "macos") {
-        return;
-    }
-    let hash = |bytes: Vec<u8>| {
-        Sha256::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    };
-    for (name, baseline) in legacy_cases() {
+fn legacy_numberless_files_read_and_take_a_settings_only_write_unnumbered() {
+    for (name, expected) in legacy_cases() {
         let p = load(&name);
-        let mut a = api::analyse(&p).unwrap();
-        // #75 adds typed planner input; the pre-existing analysis fields still match exactly.
-        let input = a
-            .as_object_mut()
-            .unwrap()
-            .shift_remove("dimensioning")
-            .unwrap();
-        serde_json::from_value::<quiddity::dimensioning::Input>(input).unwrap();
-        a.as_object_mut()
-            .unwrap()
-            .shift_remove("dimensioning_stated");
-        let pmi = existing::read_existing(&p).unwrap();
+        let kinds = |l: &part::LoadedPart| {
+            let mut out = Map::new();
+            for e in existing::read_existing(l).unwrap() {
+                let key = format!("{}/{}", e.kind, e.r#type);
+                let n = out.get(&key).and_then(Value::as_u64).unwrap_or(0);
+                out.insert(key, json!(n + 1));
+            }
+            Value::Object(out)
+        };
+        // general dimensions are rows (Paul, 2026-11-21). Counts include the optional
+        // plane lengths and unowned hole locations read from the geometry.
+        assert_eq!(kinds(&p), expected["existing"], "{name}: PMI read");
+        let a = api::analyse(&p).unwrap();
         assert_eq!(
-            hash(serde_json::to_vec(&a).unwrap()),
-            baseline["analysis_sha256"],
-            "{name}: analysis bytes"
+            a["table"]["rows"].as_array().unwrap().len() as u64,
+            expected["table_rows"].as_u64().unwrap(),
+            "{name}: feature table"
         );
-        assert_eq!(
-            hash(serde_json::to_vec(&pmi).unwrap()),
-            baseline["pmi_sha256"],
-            "{name}: PMI read bytes"
-        );
+        if name == "resume-alpha6/shaft.step.gz" {
+            // D8: the imported position tolerance already locates hole 14.
+            assert!(
+                a["table"]["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| { row["id"] != "location:holes:2.6-14" }),
+                "{name}: duplicate location on positioned hole 14"
+            );
+        }
+        assert!(a.get("characteristics").is_none(), "{name}");
         let mut i = rules::Intent::new(serde_json::to_value(&p.binding).unwrap());
         i.part.insert("material".into(), json!("steel"));
         let answers = json!({"part.material":"steel"})
             .as_object()
             .unwrap()
             .clone();
-        let output = writer::write_bytes(&p, &i, Some(&answers)).unwrap().0;
+        let written = back(writer::write_bytes(&p, &i, Some(&answers)).unwrap().0);
+        // The file's requirements stay as they were, unnumbered; the material is the file's
+        // (ADR P11: not stored as an answer).
         assert_eq!(
-            hash(output),
-            baseline["settings_only_writer_sha256"],
-            "{name}: settings-only writer with v0.4.1 GENERAL NOTES layout"
+            kinds(&written),
+            expected["existing"],
+            "{name}: after the write"
+        );
+        assert!(numbers(&written).is_empty(), "{name}");
+        assert_eq!(
+            existing::part_settings(&written).unwrap()["material"],
+            "steel"
+        );
+        assert!(
+            resume::stored(&written.bytes)[&0]["answers"]
+                .get("part.material")
+                .is_none()
         );
     }
 }
 
 #[test]
-fn revised_part_correspondence_carries_numbers_and_retirement_with_the_answers() {
-    let old = load("revisions/hole_removed.old.step.gz");
-    let new = load("revisions/hole_removed.new.step.gz");
-    let a = api::analyse(&old).unwrap();
-    let answers = json!({"hole.function:holes:6":"fit:H7", "hole.function:holes:7":"fit:H7", "hole.function:holes:8":"fit:H7", "hole.function:holes:9":"fit:H7"}).as_object().unwrap().clone();
-    let i = api::preview(&a, &answers).unwrap();
-    let old = back(writer::write_bytes(&old, &i, Some(&answers)).unwrap().0);
-    let ns = numbers(&old);
-    assert_eq!(ns.len(), 4);
-    let revised = revision::diff(&old, &new, &Map::new()).unwrap();
-    assert!(revised.answers.contains_key(characteristics::CARRY));
-    let i = api::preview(&api::analyse(&new).unwrap(), &revised.answers).unwrap();
-    let written = back(
-        writer::write_bytes(&new, &i, Some(&revised.answers))
-            .unwrap()
-            .0,
-    );
-    let now = numbers(&written);
-    assert_eq!(now.len(), 3);
-    for n in ns.iter().filter(|n| n.faces != [7]) {
-        let mapped = if n.faces[0] > 7 {
-            n.faces[0] - 1
-        } else {
-            n.faces[0]
-        };
-        assert_eq!(
-            now.iter().find(|c| c.faces == [mapped]).unwrap().number,
-            n.number
-        );
-    }
-    assert!(
-        !resume::answers_for(&written)
-            .unwrap()
-            .unwrap()
-            .contains_key(characteristics::CARRY),
-        "transport is consumed, never reapplied on resume"
-    );
-    let mut i = rebind(&i, &written);
-    i.requirements.push(
-        json!({"kind":"flatness", "faces":[4],"tolerance":0.02})
-            .as_object()
-            .unwrap()
-            .clone(),
-    );
-    let final_part = write(&written, &i);
-    assert_eq!(
-        numbers(&final_part)
-            .iter()
-            .find(|c| c.kind == "geometric_tolerance")
-            .unwrap()
-            .number,
-        ns.iter().map(|c| c.number).max().unwrap() + 1
-    );
-}
-
-#[test]
-fn older_quiddity_written_pmi_keeps_numbers_on_upgrade_to_024() {
+fn older_quiddity_written_pmi_keeps_every_number_on_a_save() {
     let p = load("resume-alpha6/ftc10-reid.step.gz");
     // Add standard numeric ids to the committed OLD writer's PMI without regenerating any
     // old semantic records. This simulates numbering in a producer predating this kernel.
@@ -505,136 +430,92 @@ fn older_quiddity_written_pmi_keeps_numbers_on_upgrade_to_024() {
             .filter(|c| !old_ids.contains(&c.number))
             .all(|c| c.number > old_max)
     );
-    // Coincident basics now carry their complete semantic feature groups, and
-    // pitches use aligned member witnesses. Superseded per-member rows retire.
-    eprintln!("retired old-kernel location numbers: {retired:?}");
-    assert_eq!(retained, 15);
-    assert_eq!(
-        retired,
-        [
-            103, 106, 108, 110, 111, 112, 113, 114, 115, 117, 118, 119, 120, 121, 122, 123, 124,
-            125, 126, 127, 128, 129, 130, 131, 132, 134, 135, 136, 137, 138, 141, 142, 143, 144,
-            145, 149, 150, 151, 152, 153, 155, 157, 158, 159, 160
-        ]
-        .into_iter()
-        .collect()
-    );
+    // ADR P11: a save never re-plans what the file states, so nothing retires: every old
+    // number is kept on its requirement.
+    assert!(retired.is_empty(), "{retired:?}");
+    assert_eq!(retained, old_ids.len());
 }
 
 #[test]
-fn an_added_control_on_the_same_face_cannot_take_an_existing_controls_number() {
+fn foreign_pmi_append_keeps_original_bytes_and_numbers_and_adds_no_equal_requirement() {
     let p = load("parts/plate.step");
-    let mut i = rules::Intent::new(serde_json::to_value(&p.binding).unwrap());
-    i.requirements.push(
-        json!({"kind":"flatness","faces":[4],"tolerance":0.05})
-            .as_object()
-            .unwrap()
-            .clone(),
-    );
-    let first = write(&p, &i);
-    i = rebind(&i, &first);
-    i.requirements.insert(
-        0,
-        json!({"kind":"flatness","faces":[4],"tolerance":0.02})
-            .as_object()
-            .unwrap()
-            .clone(),
-    );
-    let added = write(&first, &i);
-    assert_eq!(
-        numbers(&added).iter().map(|c| c.number).collect::<Vec<_>>(),
-        [2, 1]
-    );
-    i = rebind(&i, &added);
-    i.requirements.remove(1);
-    let removed = write(&added, &i);
-    assert_eq!(numbers(&removed)[0].number, 2);
-}
-
-#[test]
-fn foreign_pmi_append_keeps_original_bytes_and_numbers_even_for_equal_requirements() {
-    let p = load("parts/plate.step");
-    let i = intent(&p);
+    let mut i = intent(&p);
     // Without stored answers the second write uses lossless Add, including a shared datum.
     let first = back(writer::write_bytes(&p, &i, None).unwrap().0);
     let original = numbers(&first);
-    let added = back(
-        writer::write_bytes(&first, &rebind(&i, &first), None)
-            .unwrap()
-            .0,
-    );
+    // ADR P11: what the file states is not written again; a new part note is added beside it
+    // (in the Notes view).
+    i.part.insert("coating".into(), json!("Anodise, clear"));
+    let (added, report) = writer::write_bytes(&first, &rebind(&i, &first), None).unwrap();
+    let added = back(added);
     let after = numbers(&added);
-    assert_eq!(after.len(), 11); // the existing datum is reused, five new requirements
-    assert_eq!(
-        after.iter().map(|c| c.number).collect::<BTreeSet<_>>(),
-        (1..=11).collect()
+    assert_eq!(after, original); // nothing restated, nothing renumbered
+    assert!(
+        report.written.iter().any(|w| w.contains("Anodise")),
+        "{report:?}"
     );
     for n in original {
         assert!(after.contains(&n));
     }
     let doc = Document::parse(first.bytes.to_vec()).unwrap();
     let new = Document::parse(added.bytes.to_vec()).unwrap();
-    for id in doc.ids() {
-        assert_eq!(
-            doc.span(id).map(|s| &doc.bytes()[s]),
-            new.span(id).map(|s| &new.bytes()[s])
-        );
+    // haecceity v0.4.8 (#198): the first write added the kernel's own Notes saved view; Add
+    // reuses it for the added notes, rewriting that view and its Notes model in place and
+    // retiring only its private camera support. Every other original entity keeps its bytes.
+    let views = haecceity::pmi::read(&doc, std::slice::from_ref(&first.definition))
+        .unwrap()
+        .saved_views;
+    // quiddity 0.7.0-rc.8: the written "PMI callouts" view has a camera, so it reads back as a
+    // saved view too, beside the Notes view.
+    let names: Vec<_> = views.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(
+        names.iter().filter(|n| **n == "Notes").count(),
+        1,
+        "{views:?}"
+    );
+    assert!(names.contains(&"PMI callouts"), "{views:?}");
+    let view = views.iter().find(|v| v.name == "Notes").unwrap();
+    let mut camera = BTreeSet::new();
+    let mut pending = vec![view.camera];
+    while let Some(id) = pending.pop() {
+        if camera.insert(id) {
+            haecceity::p21::visit_attributes(doc.get(id).unwrap(), &mut |a| {
+                if let Attribute::EntityRef(r) = a {
+                    pending.push(*r);
+                }
+            });
+        }
     }
-}
-
-#[test]
-fn stale_revision_transport_cannot_reuse_numbers_retired_in_the_destination_file() {
-    let old = load("revisions/hole_removed.old.step.gz");
-    let new = load("revisions/hole_removed.new.step.gz");
-    let answers = json!({"hole.function:holes:6":"fit:H7"})
-        .as_object()
-        .unwrap()
-        .clone();
-    let i = api::preview(&api::analyse(&old).unwrap(), &answers).unwrap();
-    let old = back(writer::write_bytes(&old, &i, Some(&answers)).unwrap().0);
-    let r = revision::diff(&old, &new, &Map::new()).unwrap();
-    let mut i = api::preview(&api::analyse(&new).unwrap(), &r.answers).unwrap();
-    let new = back(writer::write_bytes(&new, &i, Some(&r.answers)).unwrap().0);
-    i = rebind(&i, &new);
-    let extra = json!({"kind":"flatness","faces":[4],"tolerance":0.02})
-        .as_object()
-        .unwrap()
-        .clone();
-    i.requirements.push(extra.clone());
-    let added = back(writer::write_bytes(&new, &i, Some(&r.answers)).unwrap().0);
-    let retired = numbers(&added)
-        .into_iter()
-        .find(|c| c.kind == "geometric_tolerance")
-        .unwrap()
-        .number;
-    i = rebind(&i, &added);
-    i.requirements.pop();
-    let removed = back(writer::write_bytes(&added, &i, Some(&r.answers)).unwrap().0);
-    i = rebind(&i, &removed);
-    i.requirements.push(extra);
-    let readded = back(
-        writer::write_bytes(&removed, &i, Some(&r.answers))
-            .unwrap()
-            .0,
-    );
-    assert!(
-        numbers(&readded)
-            .iter()
-            .find(|c| c.kind == "geometric_tolerance")
-            .unwrap()
-            .number
-            > retired
-    );
-    // The transport is also bound to its intended target geometry, even on a direct writer
-    // call that does not go through the browser's answer-shape checks.
-    let unrelated = load("parts/pin.step");
-    let empty = rules::Intent::new(serde_json::to_value(&unrelated.binding).unwrap());
-    assert!(
-        writer::write_bytes(&unrelated, &empty, Some(&r.answers))
-            .unwrap_err()
-            .to_string()
-            .contains("different geometry")
-    );
+    for id in doc.ids() {
+        let (old, kept) = (
+            doc.span(id).map(|s| &doc.bytes()[s]),
+            new.span(id).map(|s| &new.bytes()[s]),
+        );
+        if old == kept {
+            continue;
+        }
+        if id == view.id || id == view.representation {
+            assert!(kept.is_some(), "the Notes view #{id} is rewritten in place");
+        } else if let Some(grown) = callouts_grown(&doc, &new, id) {
+            // quiddity 0.7.0-rc.9 (#418): Add extends the "PMI callouts" view in place with the
+            // added callouts, keeping every item it had.
+            assert!(
+                grown,
+                "#{id}: the PMI callouts view keeps every item it had"
+            );
+        } else {
+            assert!(
+                camera.contains(&id) && kept.is_none(),
+                "#{id} changed but is not the Notes view's private camera support"
+            );
+        }
+    }
+    assert!(report.saved_view_findings.iter().any(|f| {
+        f.kind == "fact"
+            && f.ids == [view.id]
+            && f.detail
+                .contains("reused the writer-owned Notes saved view")
+    }));
 }
 
 #[test]
@@ -680,11 +561,15 @@ fn imported_shared_features_numeric_ids_are_reserved_without_numbering_old_requi
         numbers(&imported).is_empty(),
         "a geometric feature id is not a requirement number"
     );
-    let added = back(
-        writer::write_bytes(&imported, &rebind(&i, &imported), None)
+    // ADR P11: the imported size is the file's, so a new requirement is added beside it.
+    let mut more = rebind(&i, &imported);
+    more.requirements = vec![
+        json!({"kind":"flatness","faces":[4],"tolerance":0.05})
+            .as_object()
             .unwrap()
-            .0,
-    );
+            .clone(),
+    ];
+    let added = back(writer::write_bytes(&imported, &more, None).unwrap().0);
     assert_eq!(numbers(&added)[0].number, 41);
     assert!(
         existing::read_existing(&added).unwrap()[0].number.is_none(),
@@ -825,7 +710,11 @@ type WalkItem<'a> = (&'a str, &'a str, &'a [usize], &'a [usize]);
 fn assert_walk(p: &part::LoadedPart, expected: &[WalkItem<'_>]) {
     let mut ns = numbers(p);
     ns.sort_by_key(|c| c.number);
-    assert_eq!(ns.len(), expected.len());
+    let walk: Vec<_> = ns
+        .iter()
+        .map(|n| (n.number, &n.kind, &n.r#type, &n.faces, &n.reference))
+        .collect();
+    assert_eq!(ns.len(), expected.len(), "walk {walk:?}");
     for (i, (n, &(kind, ty, faces, reference))) in ns.iter().zip(expected).enumerate() {
         assert_eq!(
             (
@@ -999,17 +888,13 @@ fn category_order_fixture_from_the_013_era_keeps_numbers_on_noop_and_rewrite() {
     ];
     assert_walk(&old, &category);
     let i = intent(&old);
-    // #77 upgrades written legacy dimensions with origin/source; their stored numbers
-    // and original category walk still win. A subsequent unchanged write keeps its bytes.
+    // ADR P11: a save never re-plans what the file states, so the legacy dimensions keep
+    // their form (no #77 origin upgrade), numbers and category walk. A subsequent unchanged
+    // write keeps its bytes.
     let upgraded = write(&old, &i);
     assert_walk(&upgraded, &category);
     assert!(numbers(&old).iter().all(|n| n.origin.is_none()));
-    assert!(
-        numbers(&upgraded)
-            .iter()
-            .filter(|n| n.kind == "dimension")
-            .all(|n| n.origin.is_some())
-    );
+    assert_eq!(numbers(&upgraded), numbers(&old));
     assert_eq!(
         upgraded.bytes,
         write(&upgraded, &rebind(&i, &upgraded)).bytes
@@ -1057,20 +942,26 @@ fn first_shaft_walk_uses_front_shoulders_then_end_on_holes_and_side_width() {
         &written,
         &[
             // A thread carries its drill. Locations require real face supports;
-            // the drill floor is not an independent part length (#75).
+            // the drill floor is not an independent part length (#75). The plan locates
+            // planes 10 and 8 from the flats 2, 6 (4.9, 1.9), the curved end (faces 0, 1, at
+            // its tangent, #314) 7.4 from the flats, and planes 12 and 4 from that end (6.375,
+            // 1.625), where general.rs measured 12 from 4.
+            // No datum B: every position is from A alone, so nothing cites the end seat 7, 11
+            // (the norm). It is still the lengths' origin, as the axis's flat end.
             ("datum", "A", &[0], &[]),
-            ("datum", "B", &[7, 11], &[]),
+            ("dimension", "Location_LinearDistance", &[10], &[2, 6]),
+            ("dimension", "Location_LinearDistance", &[0, 1], &[2, 6]),
             ("dimension", "Location_LinearDistance", &[5], &[7, 11]),
             ("dimension", "Location_LinearDistance", &[3], &[7, 11]),
             ("dimension", "Location_LinearDistance", &[9], &[7, 11]),
+            ("dimension", "Location_LinearDistance", &[12], &[0, 1]),
+            ("dimension", "Location_LinearDistance", &[4], &[0, 1]),
             ("dimension", "Location_LinearDistance", &[13], &[7, 11]),
-            ("dimension", "Location_LinearDistance", &[8], &[10]),
-            ("dimension", "Location_LinearDistance", &[2, 6], &[10]),
+            ("dimension", "Location_LinearDistance", &[8], &[2, 6]),
             ("geometric_tolerance", "Position", &[15], &[]),
             ("geometric_tolerance", "Position", &[14], &[]),
             ("thread", "Internal", &[15], &[]),
             ("thread", "Internal", &[14], &[]),
-            ("dimension", "Location_LinearDistance", &[12], &[4]),
             ("surface_texture", "Ra", &[], &[]),
         ],
     );
@@ -1116,7 +1007,7 @@ fn bore_to_bore_location_uses_the_end_on_view_even_when_both_axes_are_parallel()
 #[test]
 fn presentation_shapes_keep_requirement_ids_history_and_face_supports() {
     // quiddity-rust#137: a sized datum is split, multi-face supports are composite and
-    // locations own non-datum aspects. #135 must report #65 ids on the semantic roots.
+    // v0.4.5 locations reference datum features directly. #135 reports #65 ids on the roots.
     let p = load("parts/GRM-02_shaft.step");
     let mut i = rules::Intent::new(serde_json::to_value(&p.binding).unwrap());
     for d in [
@@ -1144,6 +1035,7 @@ fn presentation_shapes_keep_requirement_ids_history_and_face_supports() {
             parts.iter().any(|p| p.name == "COMPOSITE_SHAPE_ASPECT"),
         None => false,
     }));
+    let mut datum_endpoints = 0;
     for id in doc.ids() {
         if let Some(RawEntity::Simple {
             name, attributes, ..
@@ -1154,17 +1046,41 @@ fn presentation_shapes_keep_requirement_ids_history_and_face_supports() {
                 let Attribute::EntityRef(target) = a else {
                     panic!("location aspect reference")
                 };
-                assert!(
-                    !matches!(doc.get(*target), Some(RawEntity::Simple { name, .. }) if name == "DATUM_FEATURE")
-                );
-                assert!(
-                    !matches!(doc.get(*target), Some(RawEntity::Complex { parts, .. }) if parts.iter().any(|p| p.name == "DATUM_FEATURE"))
-                );
+                match doc.get(*target).unwrap() {
+                    RawEntity::Simple { name, .. } => assert_eq!(name, "SHAPE_ASPECT"),
+                    RawEntity::Complex { parts, .. } => {
+                        assert!(parts.iter().any(|p| p.name == "DATUM_FEATURE"));
+                        assert!(parts.iter().any(|p| p.name == "COMPOSITE_SHAPE_ASPECT"));
+                        datum_endpoints += 1;
+                    }
+                }
             }
+        }
+    }
+    assert_eq!(
+        datum_endpoints, 1,
+        "the B endpoint must directly reuse its datum feature"
+    );
+    // Complex shared datum carriers need the same ownership stamp as simple ones.
+    for id in doc.ids() {
+        if let Some(RawEntity::Complex { parts, .. }) = doc.get(id)
+            && parts.iter().any(|p| p.name == "DATUM_FEATURE")
+        {
+            let shape = parts.iter().find(|p| p.name == "SHAPE_ASPECT").unwrap();
+            assert_eq!(
+                shape.attributes[1],
+                Attribute::String(writer::PMI_PROVENANCE.into())
+            );
         }
     }
     let defs = haecceity::step::read_part_definitions(doc.bytes()).unwrap();
     let read = haecceity::pmi::read(&doc, &defs).unwrap();
+    assert!(
+        !read
+            .findings
+            .iter()
+            .any(|f| f.kind == haecceity::pmi::FindingKind::Unresolved && f.entity == "datum")
+    );
     let ids = &read.identifiers.parts[0];
     let decoded: BTreeSet<_> = ids
         .datums
@@ -1181,7 +1097,7 @@ fn presentation_shapes_keep_requirement_ids_history_and_face_supports() {
             .iter()
             .any(|a| a.name == characteristics::PROPERTY)
     );
-    assert!(haecceity::express::validate_document(doc.graph()).is_empty());
+    assert!(haecceity::express::validate_document(&doc).is_empty());
     assert!(haecceity::express_rules::check_all(&doc).is_empty());
     assert_eq!(written.bytes, write(&written, &rebind(&i, &written)).bytes);
     i.requirements[0].insert("upper".into(), json!(0.2));
@@ -1200,4 +1116,369 @@ fn presentation_shapes_keep_requirement_ids_history_and_face_supports() {
             .all(|e| e.number.is_some()
                 && e.provenance.as_deref() == Some("specify-core:written:v1"))
     );
+}
+
+/// A rules change alters nothing (ADR P11, use case 4): a file Specify 0.1.15 wrote with the
+/// old curve-length depth keeps characteristic 13, with its type and faces, on a save, though
+/// today's rules would state that depth as a linear distance.
+#[test]
+fn a_rules_change_alters_nothing_the_enclosure_depth_keeps_13_and_its_type() {
+    let old = load("characteristic-numbers-enclosure-curve-depth.step.gz");
+    let prior = numbers(&old);
+    let depth = prior.iter().find(|c| c.number == 13).unwrap();
+    assert_eq!(depth.r#type, "Size_CurveLength");
+    assert_eq!(depth.faces, [3, 24, 25, 26]);
+    let answers = resume::answers_for(&old).unwrap().unwrap();
+    let analysis = api::analyse(&old).unwrap();
+    let intent = rules::apply_with_defaults(&analysis, &answers, true).unwrap();
+    let saved = back(
+        writer::write_bytes(&old, &intent, Some(&answers))
+            .unwrap()
+            .0,
+    );
+    let current = numbers(&saved);
+    let depth = current.iter().find(|c| c.number == 13).unwrap();
+    assert_eq!(depth.r#type, "Size_CurveLength");
+    assert_eq!(depth.faces, [3, 24, 25, 26]);
+    let shape = |rows: &[characteristics::Characteristic]| {
+        rows.iter()
+            .map(|c| (c.number, c.kind.clone(), c.r#type.clone(), c.faces.clone()))
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(shape(&current), shape(&prior));
+}
+
+/// The same for CTC-04 (both captures): the old depth keeps 59 as a curve length, and the
+/// legacy General span keeps 67; nothing retires. Every number the file has keeps its item and
+/// value. The plan's new requirements take new numbers after the last: the six step-level
+/// stations on the inclined faces 393 and 400, new stage-2 step-level stations on inclined
+/// faces (quiddity rc.4). Nothing the file already locates is located again (D8: 517, which
+/// the file locates from 381 with 423 and 429, is not).
+#[test]
+fn a_rules_change_alters_nothing_ctc04_keeps_its_depth_and_span() {
+    // The new rows: (reference, faces, value).
+    let new_rows: BTreeSet<(Vec<u64>, Vec<u64>, String)> = [
+        (vec![234], vec![393, 399], "120"),
+        (vec![234], vec![393, 398], "190"),
+        (vec![234], vec![400, 406], "380"),
+        (vec![234], vec![400, 405], "310"),
+        (vec![482], vec![393, 398, 399, 400, 405, 406], "225"),
+        (vec![482], vec![393, 395, 400, 402], "75"),
+    ]
+    .into_iter()
+    .map(|(r, f, v)| (r, f, v.to_owned()))
+    .collect();
+    let items = |p: &part::LoadedPart| -> std::collections::BTreeMap<u64, Value> {
+        api::analyse(p).unwrap()["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| Some((item["number"].as_u64()?, item.clone())))
+            .collect()
+    };
+    let ids = |item: &Value, key: &str| -> Vec<u64> {
+        item[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_u64().unwrap())
+            .collect()
+    };
+    for name in [
+        "characteristic-numbers-ctc04-main.step.gz",
+        "characteristic-numbers-ctc04-main-equal-span.step.gz",
+    ] {
+        let old = load(name);
+        let prior = numbers(&old);
+        assert_eq!(
+            prior.iter().find(|c| c.number == 59).unwrap().r#type,
+            "Size_CurveLength"
+        );
+        let answers = resume::answers_for(&old).unwrap().unwrap();
+        let intent =
+            rules::apply_with_defaults(&api::analyse(&old).unwrap(), &answers, true).unwrap();
+        let (bytes, report) = writer::write_bytes(&old, &intent, Some(&answers)).unwrap();
+        let written = back(bytes);
+        let current = numbers(&written);
+        let depth = current.iter().find(|c| c.number == 59).unwrap();
+        assert_eq!(depth.r#type, "Size_CurveLength", "{name}");
+        let span = current.iter().find(|c| c.number == 67).unwrap();
+        assert_eq!(span.faces, [393, 400]);
+        assert_eq!(span.r#type, "Location_LinearDistance", "{name}");
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("retired")),
+            "{name}: {:?}",
+            report.warnings
+        );
+        // Every number the file has keeps its item and value.
+        let (before, after) = (items(&old), items(&written));
+        for c in &prior {
+            let now = current
+                .iter()
+                .find(|n| n.number == c.number)
+                .unwrap_or_else(|| panic!("{name}: #{} lost", c.number));
+            assert_eq!(
+                (&now.kind, &now.r#type, &now.faces, &now.reference),
+                (&c.kind, &c.r#type, &c.faces, &c.reference),
+                "{name}: #{}",
+                c.number
+            );
+            assert_eq!(
+                after.get(&c.number).map(|item| &item["value"]),
+                before.get(&c.number).map(|item| &item["value"]),
+                "{name}: #{}",
+                c.number
+            );
+        }
+        // The new requirements take the numbers after the last, and are the six stations.
+        let last = prior.iter().map(|c| c.number).max().unwrap();
+        let added: Vec<u64> = current
+            .iter()
+            .map(|c| c.number)
+            .filter(|n| *n > last)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            added,
+            (last + 1..=last + new_rows.len() as u64).collect::<Vec<_>>(),
+            "{name}"
+        );
+        assert_eq!(current.len(), prior.len() + new_rows.len(), "{name}");
+        let got: BTreeSet<(Vec<u64>, Vec<u64>, String)> = added
+            .iter()
+            .map(|n| {
+                let item = &after[n];
+                (
+                    ids(item, "faces"),
+                    ids(item, "faces2"),
+                    item["text"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(got, new_rows, "{name}");
+    }
+}
+
+/// `new` with `old`'s requirements carried onto it (ADR P11: `carry`, where `diff`'s answers
+/// carried the number history before 0.3.0).
+fn carried(old: &part::LoadedPart, new: &part::LoadedPart) -> part::LoadedPart {
+    let file = |p: &part::LoadedPart| part::File::of_bytes(&p.path, p.bytes.to_vec()).unwrap();
+    let outcome = specify_pmi::carry::carry(&file(old), &file(new)).unwrap();
+    assert!(outcome.report.numbers_carried, "{:#?}", outcome.report);
+    back(outcome.bytes.unwrap())
+}
+
+#[test]
+fn revised_part_correspondence_carries_numbers_and_retirement() {
+    let old = load("revisions/hole_removed.old.step.gz");
+    let new = load("revisions/hole_removed.new.step.gz");
+    let a = api::analyse(&old).unwrap();
+    let answers = json!({"hole.function:holes:6":"fit:H7", "hole.function:holes:7":"fit:H7", "hole.function:holes:8":"fit:H7", "hole.function:holes:9":"fit:H7"}).as_object().unwrap().clone();
+    let i = api::preview(&a, &answers).unwrap();
+    let old = back(writer::write_bytes(&old, &i, Some(&answers)).unwrap().0);
+    let ns = numbers(&old);
+    assert_eq!(ns.len(), 4);
+    let written = carried(&old, &new);
+    let now = numbers(&written);
+    assert_eq!(now.len(), 3);
+    for n in ns.iter().filter(|n| n.faces != [7]) {
+        let mapped = if n.faces[0] > 7 {
+            n.faces[0] - 1
+        } else {
+            n.faces[0]
+        };
+        assert_eq!(
+            now.iter().find(|c| c.faces == [mapped]).unwrap().number,
+            n.number
+        );
+    }
+    assert!(
+        !resume::answers_for(&written)
+            .unwrap()
+            .unwrap_or_default()
+            .contains_key(characteristics::CARRY),
+        "transport is consumed, never stored"
+    );
+    let mut i = rules::Intent::new(serde_json::to_value(&written.binding).unwrap());
+    i.requirements.push(
+        json!({"kind":"flatness", "faces":[4],"tolerance":0.02})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let final_part = write(&written, &i);
+    assert_eq!(
+        numbers(&final_part)
+            .iter()
+            .find(|c| c.kind == "geometric_tolerance")
+            .unwrap()
+            .number,
+        ns.iter().map(|c| c.number).max().unwrap() + 1
+    );
+}
+
+#[test]
+fn a_carried_history_cannot_reuse_numbers_retired_in_the_destination_file() {
+    let old = load("revisions/hole_removed.old.step.gz");
+    let new = load("revisions/hole_removed.new.step.gz");
+    let answers = json!({"hole.function:holes:6":"fit:H7"})
+        .as_object()
+        .unwrap()
+        .clone();
+    let i = api::preview(&api::analyse(&old).unwrap(), &answers).unwrap();
+    let old = back(writer::write_bytes(&old, &i, Some(&answers)).unwrap().0);
+    let new = carried(&old, &new);
+    let extra = |p: &part::LoadedPart| {
+        let mut i = rules::Intent::new(serde_json::to_value(&p.binding).unwrap());
+        i.requirements.push(
+            json!({"kind":"flatness","faces":[4],"tolerance":0.02})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        i
+    };
+    let flatness = |p: &part::LoadedPart| {
+        numbers(p)
+            .into_iter()
+            .find(|c| c.kind == "geometric_tolerance")
+            .map(|c| c.number)
+    };
+    let added = write(&new, &extra(&new));
+    let retired = flatness(&added).unwrap();
+    let removed = back(
+        writer::apply::apply(
+            &added,
+            &specify_pmi::edits::parse_value(json!({"items": {"remove": [format!("#{retired}")]}}))
+                .unwrap(),
+        )
+        .unwrap()
+        .bytes,
+    );
+    assert_eq!(flatness(&removed), None);
+    let readded = write(&removed, &extra(&removed));
+    assert!(flatness(&readded).unwrap() > retired);
+    // A number history is bound to its target geometry, even on a direct writer call.
+    let unrelated = load("parts/pin.step");
+    let empty = rules::Intent::new(serde_json::to_value(&unrelated.binding).unwrap());
+    let transport = json!({characteristics::CARRY: {"schema": 2,
+        "faces": resume::fingerprint(&new).unwrap(), "high_water": 1, "entries": []}});
+    assert!(
+        writer::write_bytes(&unrelated, &empty, transport.as_object())
+            .unwrap_err()
+            .to_string()
+            .contains("different geometry")
+    );
+}
+
+/// #319 (checked on rc.3 main, not reproduced): a file saved by an earlier release keeps its
+/// characteristic numbers when it is reopened and saved with rows that release did not plan.
+/// GRM-02 is saved without its curved-end locations (#314, new since 0.3), as an earlier
+/// release planned it; reopened and saved with every default, each earlier number stays on
+/// its requirement and the curved-end rows are numbered after them, never first.
+#[test]
+fn rows_new_since_an_earlier_save_are_numbered_after_its_rows() {
+    let loaded = load("parts/GRM-02_shaft.step");
+    let intent = |p: &part::LoadedPart| {
+        let analysis = api::analyse(p).unwrap();
+        let mut answers = json!({"part.material": "steel"})
+            .as_object()
+            .unwrap()
+            .clone();
+        loop {
+            match rules::apply_with_defaults(&analysis, &answers, true) {
+                Ok(intent) => break intent,
+                Err(e) => {
+                    let msg = e.to_string();
+                    let (id, _) = msg.split_once(": choose ").expect(&msg);
+                    assert!(!answers.contains_key(id), "{msg}");
+                    answers.insert(id.to_owned(), json!("none"));
+                }
+            }
+        }
+    };
+    let to_curved_end = |row: &Map<String, Value>| {
+        use quiddity::dimensioning::{Kind, Required};
+        row.get("planner")
+            .and_then(|planner| {
+                serde_json::from_value::<Required>(planner["required"].clone()).ok()
+            })
+            .is_some_and(|r| match r.kind {
+                Kind::Location { from, to, .. } => {
+                    from.feature.starts_with("end:") || to.feature.starts_with("end:")
+                }
+                _ => false,
+            })
+    };
+    let mut earlier = intent(&loaded);
+    let before = earlier.general.len() + earlier.requirements.len();
+    earlier.general.retain(|r| !to_curved_end(r));
+    earlier.requirements.retain(|r| !to_curved_end(r));
+    let dropped = before - earlier.general.len() - earlier.requirements.len();
+    assert!(dropped > 0, "GRM-02 plans locations to a curved end");
+    let first = back(writer::write_bytes(&loaded, &earlier, None).unwrap().0);
+    let old = numbers(&first);
+    assert!(!old.is_empty());
+
+    let now = intent(&first);
+    assert!(
+        now.general
+            .iter()
+            .chain(&now.requirements)
+            .any(to_curved_end),
+        "reopened, the curved-end rows are planned"
+    );
+    let second = back(writer::write_bytes(&first, &now, None).unwrap().0);
+    let new = numbers(&second);
+    let high = old.iter().map(|c| c.number).max().unwrap();
+    for o in &old {
+        let n = new
+            .iter()
+            .find(|c| c.number == o.number)
+            .unwrap_or_else(|| panic!("#{} retired: {o:?}", o.number));
+        assert_eq!((&n.kind, &n.r#type), (&o.kind, &o.r#type), "#{}", o.number);
+        assert_eq!(
+            (&n.faces, &n.reference),
+            (&o.faces, &o.reference),
+            "#{}",
+            o.number
+        );
+    }
+    let added: Vec<u64> = new
+        .iter()
+        .map(|c| c.number)
+        .filter(|n| !old.iter().any(|o| o.number == *n))
+        .collect();
+    assert!(added.len() >= dropped, "{added:?}");
+    assert!(added.iter().all(|n| *n > high), "{added:?} after #{high}");
+}
+
+/// For the "PMI callouts" view's draughting model `id`: whether the rewrite kept its name and
+/// context and every item it had (`None` when `id` is not that model in both documents).
+fn callouts_grown(old: &Document, new: &Document, id: u64) -> Option<bool> {
+    use haecceity::p21::{Attribute, RawEntity};
+    let parts = |doc: &Document| match doc.get(id)? {
+        RawEntity::Simple {
+            name, attributes, ..
+        } if name == "DRAUGHTING_MODEL"
+            && matches!(attributes.first(), Some(Attribute::String(s)) if s == "PMI callouts") =>
+        {
+            let items: BTreeSet<u64> = match attributes.get(1) {
+                Some(Attribute::List(items)) => items
+                    .iter()
+                    .filter_map(|a| match a {
+                        Attribute::EntityRef(r) => Some(*r),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => BTreeSet::new(),
+            };
+            Some((items, attributes.get(2).cloned()))
+        }
+        _ => None,
+    };
+    let (before, context) = parts(old)?;
+    let (after, now) = parts(new)?;
+    Some(context == now && before.is_subset(&after))
 }

@@ -2,7 +2,7 @@
 mod common;
 
 use serde_json::{Map, Value, json};
-use specify_core::{api, choices, rules, serve::Server};
+use specify_pmi::{api, choices, rules, serve::Server};
 
 fn string_post() -> Value {
     common::case("corpus/gramel/string_post")
@@ -133,7 +133,7 @@ fn full_thread_is_a_text_edit_and_defaults_stay_suggestions() {
 #[test]
 fn answered_m2_without_depth_preserves_alpha7_semantics_and_pins_presentation_bytes() {
     use haecceity::{p21::Document, pmi, step::read_part_definitions};
-    use specify_core::{part, writer};
+    use specify_pmi::{part, writer};
     let loaded = part::load_bytes(
         "shaft.step",
         std::fs::read(common::fixtures().join("parts/GRM-02_shaft.step")).unwrap(),
@@ -169,26 +169,64 @@ fn answered_m2_without_depth_preserves_alpha7_semantics_and_pins_presentation_by
     let current = part::load_bytes("shaft.step", bytes.clone()).unwrap();
     assert_eq!(
         common::numbering::legacy_existing(
-            specify_core::existing::read_existing(&baseline).unwrap()
+            specify_pmi::existing::read_existing(&baseline).unwrap()
         ),
-        common::numbering::legacy_existing(
-            specify_core::existing::read_existing(&current).unwrap()
-        ),
+        common::numbering::legacy_existing(specify_pmi::existing::read_existing(&current).unwrap()),
         "quiddity-rust#137 must preserve every legacy semantic PMI field"
     );
     assert_eq!(
-        specify_core::existing::part_settings(&baseline).unwrap(),
-        specify_core::existing::part_settings(&current).unwrap()
+        specify_pmi::existing::part_settings(&baseline).unwrap(),
+        specify_pmi::existing::part_settings(&current).unwrap()
     );
     let numbered = part::load(
         &common::fixtures().join("thread-depth-numbered.step.gz"),
         None,
     )
     .unwrap();
-    // This is also the WASM byte pin: #137 callouts, aspects and #65 numbering.
-    // v0.4.4 adds the M2 thread callout and reserves its feature stack; recapture only this output.
-    // Keep the historical alpha.7 input and every semantic readback check unchanged.
-    assert_eq!(bytes.as_slice(), numbered.bytes.as_slice());
+    // What the former byte pin against `thread-depth-numbered` protected, asserted
+    // structurally (no output bytes): #137 callouts and #65 numbering read back as that
+    // capture's, the v0.4.4 M2 thread callout stays on bore 15, and v0.4.8's #198 Notes saved
+    // view and material and #193's RP 4.1 FILE_DESCRIPTION reference and `note`/`label`
+    // curve-set names are written. Keep the historical alpha.7 input and every semantic
+    // readback check unchanged.
+    let without_entities = |p: &specify_pmi::part::LoadedPart| {
+        let mut numbers = specify_pmi::characteristics::read(p).unwrap();
+        for c in &mut numbers {
+            c.entity = 0;
+        }
+        numbers
+    };
+    assert_eq!(without_entities(&current), without_entities(&numbered));
+    assert_eq!(
+        specify_pmi::existing::read_existing(&current).unwrap(),
+        specify_pmi::existing::read_existing(&numbered).unwrap()
+    );
+    assert_eq!(
+        specify_pmi::existing::part_settings(&current).unwrap(),
+        specify_pmi::existing::part_settings(&numbered).unwrap()
+    );
+    assert!(
+        specify_pmi::existing::read_existing(&current)
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "note" && e.r#type == "internal thread" && e.faces == [15])
+    );
+    // ADR P11: the tap writes PMI, so it is not stored; the file states it.
+    assert_eq!(
+        specify_pmi::resume::answers_for(&current).unwrap(),
+        Some(specify_pmi::feature_table::storable(&given))
+    );
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    for needle in [
+        "'CAx-IF Rec.Pracs.---Representation and Presentation of Product Manufacturing \
+         Information (PMI)---4.1---",
+        "DRAUGHTING_MODEL('Notes'",
+        "DEFAULT_MODEL_GEOMETRIC_VIEW('Notes'",
+        "TESSELLATED_CURVE_SET('note'",
+        "TESSELLATED_CURVE_SET('label'",
+    ] {
+        assert!(text.contains(needle), "{needle}");
+    }
     for (source, answers) in [(loaded, given.clone()), (baseline, given)] {
         let analysis = api::analyse(&source).unwrap();
         let mut complete = rules::with_all_defaults(&analysis, &answers).unwrap();
@@ -246,7 +284,7 @@ fn gramel_defaults_edit_step_pmi_and_resume() {
         ),
     ] {
         let Some(path) = path else { continue };
-        let loaded = specify_core::part::load(&path, None).unwrap();
+        let loaded = specify_pmi::part::load(&path, None).unwrap();
         let a = api::analyse(&loaded).unwrap();
         let qs = rules::questions(&a, &Map::new()).unwrap();
         let q = qs
@@ -283,7 +321,7 @@ fn gramel_defaults_edit_step_pmi_and_resume() {
             full
         );
         let (bytes, _) =
-            specify_core::writer::write_bytes(&loaded, &intent, Some(&accepted)).unwrap();
+            specify_pmi::writer::write_bytes(&loaded, &intent, Some(&accepted)).unwrap();
         let defs = read_part_definitions(&bytes).unwrap();
         let doc = Document::parse(bytes.clone()).unwrap();
         let read = pmi::read(&doc, &defs).unwrap();
@@ -301,25 +339,24 @@ fn gramel_defaults_edit_step_pmi_and_resume() {
             panic!("a length")
         };
         assert_eq!(length.value.to_string().parse::<f64>().unwrap(), full);
-        let reopened = specify_core::part::load_bytes("edited.step", bytes).unwrap();
-        assert_eq!(
-            specify_core::resume::answers_for(&reopened)
-                .unwrap()
-                .unwrap()[&q.id],
-            edited
-        );
+        let reopened = specify_pmi::part::load_bytes("edited.step", bytes).unwrap();
+        // ADR P11: the depth writes PMI (the attribute above), so it is not stored; the file
+        // states it. So does the ⌀ of a turned step on a datum's own faces (#339).
+        let stored = specify_pmi::resume::answers_for(&reopened)
+            .unwrap()
+            .unwrap();
+        assert!(stored.get("_specify").is_none(), "{stored:?}");
+        assert_eq!(stored, specify_pmi::feature_table::storable(&accepted));
         let a = api::analyse(&reopened).unwrap();
-        assert_eq!(a["resume"]["answers"][&q.id], edited);
-        let resumed = a["resume"]["answers"].as_object().unwrap();
-        assert_eq!(
-            api::preview(&a, resumed)
-                .unwrap()
-                .requirements
-                .iter()
-                .find(|r| r["kind"] == "thread" && r["side"] == "internal")
-                .unwrap()["full_thread"],
-            full
-        );
+        assert!(a["resume"]["answers"].get(&q.id).is_none());
+        // ADR P11: the file states the edited depth, so its row is stated, not asked again.
+        let row = a["table"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == q.id.as_str())
+            .unwrap();
+        assert_eq!(row["state"], "stated", "{row}");
     }
 }
 
@@ -334,10 +371,23 @@ fn issue_21_eight_mm_m2_drill_suggests_six_point_five_and_accepts_six() {
         .as_array_mut()
         .unwrap()
         .iter_mut()
-        .find(|f| f["family"] == "holes" && f["record"]["diameter"] == 1.6)
+        .find(|f| f["family"] == "holes" && common::near_json(&f["record"]["diameter"], 1.6))
         .unwrap();
     let fid = hole["id"].as_str().unwrap().to_string();
+    let faces = hole["faces"].clone();
     hole["record"]["depth"] = json!(8.0);
+    // #316: a blind depth is the plan's, from the face the hole opens on; the reported 8 mm
+    // drill is that depth.
+    for planned in a["dimensioning"]["holes"].as_array_mut().unwrap() {
+        if planned["support"]["faces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| faces.as_array().unwrap().contains(f))
+        {
+            planned["depth"] = json!(8.0);
+        }
+    }
     let id = format!("hole.full_thread:{fid}");
     let q = rules::questions(&a, &Map::new())
         .unwrap()
@@ -355,7 +405,7 @@ fn issue_21_eight_mm_m2_drill_suggests_six_point_five_and_accepts_six() {
         .iter()
         .find(|r| r["kind"] == "thread")
         .unwrap();
-    assert_eq!(thread["drill_depth"], 8.0);
+    common::assert_near(&thread["drill_depth"], 8.0);
     assert_eq!(thread["full_thread"], 6.0);
 }
 
@@ -443,4 +493,63 @@ fn the_requested_five_mm_syntax_and_depth_limits_are_preserved() {
         choices::with_default_full_thread("tapped:M2@2.3", Some(4.0)),
         "tapped:M2@2.3"
     );
+}
+
+/// #316: the spindle sample's ⌀4.2 tapped hole is 10 deep from the face it opens on (the bore
+/// depth the plan states), 9.2 below its entry chamfer. Thread depths are checked against 10.
+#[test]
+fn a_thread_depth_is_checked_against_the_depth_from_the_opening_face() {
+    let loaded =
+        specify_pmi::part::load(&common::fixtures().join("spindle-sample.step"), None).unwrap();
+    let a = api::analyse(&loaded).unwrap();
+    let q = rules::questions(&a, &Map::new())
+        .unwrap()
+        .into_iter()
+        .find(|q| q.id.starts_with("hole.function:") && common::near_json(q.diameter, Some(4.2)))
+        .expect("the spindle's ⌀4.2 hole");
+    assert_eq!(q.depth, Some(10.));
+    // M5: 0.8 pitch, so at most 10 − 3 × 0.8 = 7.6 mm of full thread.
+    let typed = |text: &str| choices::interpret(&q.id, text, &q.options, q.diameter, q.depth);
+    assert_eq!(typed("M5 tapped, 7 mm full thread").unwrap(), "tapped:M5@7");
+    let refused = typed("M5 tapped, 8 mm full thread")
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("this 10 mm deep hole"), "{refused}");
+    assert!(refused.contains("at most 7.6 mm"), "{refused}");
+    assert_eq!(choices::full_thread_depth("7", "M5", 10.).unwrap(), 7.);
+    let feature = q.feature.clone().unwrap();
+    let given = Map::from_iter([
+        (q.id.clone(), json!("tapped:M5")),
+        (format!("hole.full_thread:{feature}"), json!("7")),
+    ]);
+    let intent = rules::preview(&a, &given).unwrap();
+    let thread = intent
+        .requirements
+        .iter()
+        .find(|r| r["kind"] == "thread")
+        .unwrap();
+    assert_eq!(thread["full_thread"], 7.);
+    assert_eq!(thread["drill_depth"], 10.);
+}
+
+/// A tapped blind hole under a counterbore is drilled from the counterbore floor, not from the
+/// face (quiddity's `Hole::drill`: the bore's length plus any mouth chamfer, without the recess).
+/// CTC-04's ⌀12 drill-point holes under ⌀20 × 20 counterbores are 40 deep from the face and 20
+/// from the floor: a thread depth typed for them is checked against 20.
+#[test]
+fn a_counterbored_holes_thread_depth_is_checked_against_its_drilling_depth() {
+    let Some(corpus) = common::corpus_dir() else {
+        return;
+    };
+    let loaded =
+        specify_pmi::part::load(&corpus.join("nist/nist_ctc_04_asme1_rd.stp"), None).unwrap();
+    let a = api::analyse(&loaded).unwrap();
+    let q = rules::questions(&a, &Map::new())
+        .unwrap()
+        .into_iter()
+        .find(|q| {
+            q.id.starts_with("hole.function:") && q.diameter == Some(12.) && q.depth.is_some()
+        })
+        .expect("CTC-04's counterbored ⌀12 holes");
+    assert_eq!(q.depth, Some(20.));
 }

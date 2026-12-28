@@ -1,5 +1,5 @@
-//! The child-process protocol a host such as a web app's server speaks: specify-core's
-//! `tests/test_serve.py`, against the built binary over pipes (`specify-core serve`), plus the
+//! The child-process protocol a host such as a web app's server speaks: specify-pmi's
+//! `tests/test_serve.py`, against the built binary over pipes (`specify-pmi serve`), plus the
 //! protocol's promises: every stdout line is a reply, malformed lines are answered and the
 //! child carries on, and the child exits 0 when stdin closes.
 
@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use serde_json::{Value, json};
-use specify_core::serve::Server;
+use specify_pmi::serve::Server;
 
 fn part(stem: &str) -> PathBuf {
     common::fixtures()
@@ -19,8 +19,42 @@ fn part(stem: &str) -> PathBuf {
 }
 
 #[test]
+fn serve_write_applies_an_edit_list_and_keeps_a_stored_decision() {
+    let dir = std::env::temp_dir().join(format!("serve-write-edits-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("decided.step");
+    let output = dir.join("written.step");
+    let source = specify_pmi::part::load(&part("assembly"), Some(0)).unwrap();
+    let saved = common::apply_edits(&source, json!({"none": ["part.general_tolerance"]}));
+    std::fs::write(&input, saved.bytes).unwrap();
+    let result = Server::default().reply(&json!({
+        "id": 1, "op": "write", "step": input, "output": output, "part": 0,
+        "edits": {"fill": {"part.material": "steel"}},
+    }));
+    assert_eq!(result["ok"], true, "{result}");
+    let reopened = specify_pmi::api::analyse_file(&output, Some(0)).unwrap();
+    assert!(
+        reopened["table"]["decided_none"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("part.general_tolerance")),
+        "serve write replaced the saved general-tolerance decision"
+    );
+    // An edit list that cannot be applied writes nothing and names the entry.
+    let refused_output = dir.join("refused.step");
+    let refused = Server::default().reply(&json!({
+        "id": 2, "op": "write", "step": input, "output": refused_output,
+        "edits": {"fill": {"no.such.id": "x"}},
+    }));
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["error"]["code"], "invalid", "{refused}");
+    assert!(!refused_output.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn full_thread_depth_is_exposed_and_edited_over_serve() {
-    let analysis = specify_core::api::analyse_file(&part("GRM-02_shaft"), None).unwrap();
+    let analysis = specify_pmi::api::analyse_file(&part("GRM-02_shaft"), None).unwrap();
     let mut child = Session::start();
     let asked = child.ask(&json!({"id":1, "op":"questions", "analysis":analysis, "answers":{}}));
     assert_eq!(asked["ok"], true, "{asked}");
@@ -48,7 +82,7 @@ fn full_thread_depth_is_exposed_and_edited_over_serve() {
     child.finish();
 }
 
-/// A `specify-core serve` child, asked one line at a time.
+/// A `specify-pmi serve` child, asked one line at a time.
 struct Session {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -57,7 +91,7 @@ struct Session {
 
 impl Session {
     fn start() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_specify-core"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_specify-pmi"))
             .arg("serve")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -100,7 +134,7 @@ impl Session {
 /// test_serve.py::test_a_session_over_the_pipe
 #[test]
 fn a_session_over_the_pipe() {
-    let dir = std::env::temp_dir().join(format!("specify-core-serve-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("specify-pmi-serve-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut child = Session::start();
     assert_eq!(
@@ -132,8 +166,7 @@ fn a_session_over_the_pipe() {
 
     let out = dir.join("plate-pmi.step");
     let written = child.ask(&json!({
-        "id": 5, "op": "write", "step": part("plate"), "analysis": analysis,
-        "answers": answers, "output": out, "accept_defaults": true,
+        "id": 5, "op": "write", "step": part("plate"), "edits": answers, "output": out,
     }));
     assert_eq!(written["ok"], json!(true), "{written}");
     assert!(
@@ -141,10 +174,6 @@ fn a_session_over_the_pipe() {
             .as_array()
             .unwrap()
             .contains(&json!("material 6082-T6"))
-    );
-    assert_eq!(
-        written["result"]["intent"]["part"]["material"],
-        json!("6082-T6")
     );
     assert!(
         std::fs::read_to_string(&out)
@@ -173,23 +202,19 @@ fn errors_are_structured_and_the_child_survives() {
     child.finish();
 }
 
-/// test_serve.py::test_unanswered_questions_are_listed
+/// A write of an analysis and answers (before 0.4.0) is refused, saying what to send.
 #[test]
-fn unanswered_questions_are_listed() {
-    let out = Server::default().reply(&json!({
-        "id": 8, "op": "write", "step": "x",
-        "analysis": {"binding": {}, "faces": [], "features": [], "existing": []},
-        "answers": {}, "output": "y",
-    }));
-    assert_eq!(out["error"]["code"], json!("incomplete"));
-    assert!(
-        out["error"]["missing"]
-            .as_array()
+fn a_whole_intent_write_is_refused() {
+    for extra in [json!({"analysis": {}, "answers": {}}), json!({"parts": []})] {
+        let mut request = json!({"id": 8, "op": "write", "step": "x", "output": "y"});
+        request
+            .as_object_mut()
             .unwrap()
-            .contains(&json!("part.material"))
-    );
-    // A single part's refusal names no part.
-    assert!(out["error"].get("part").is_none());
+            .extend(extra.as_object().unwrap().clone());
+        let out = Server::default().reply(&request);
+        assert_eq!(out["error"]["code"], json!("invalid"), "{out}");
+        assert!(out["error"]["message"].as_str().unwrap().contains("edits"));
+    }
 }
 
 /// test_serve.py::test_a_crash_inside_one_request_is_reported
@@ -247,8 +272,8 @@ fn missing_fields_and_unknown_ops_are_invalid() {
 /// call-out for a hole.
 #[test]
 fn what_was_typed_is_interpreted() {
-    let analysis = specify_core::api::analyse_file(&part("plate"), None).unwrap();
-    let qs = specify_core::api::questions(&analysis, &Default::default()).unwrap();
+    let analysis = specify_pmi::api::analyse_file(&part("plate"), None).unwrap();
+    let qs = specify_pmi::api::questions(&analysis, &Default::default()).unwrap();
     let q = qs
         .iter()
         .find(|q| q.id.starts_with("hole.function:") && q.default == Some(json!("tapped:M5")))
@@ -262,4 +287,93 @@ fn what_was_typed_is_interpreted() {
         json!({"value": "tapped:M5", "code": "M5 tapped", "callout": "M5×0.8-6H, ⌀4.2 tap drill"}),
         "{out}"
     );
+}
+
+#[test]
+fn a_dropped_carried_datum_is_required_not_defaulted() {
+    let new = common::fixtures().join("revisions/plate_split.new.step.gz");
+    let after = specify_pmi::part::load(&new, None).unwrap();
+    // An answers file whose datum could not be applied to this geometry, as one carried by an
+    // earlier `diff` was (diff no longer writes answers: ADR P11).
+    let carried = json!({"part.material":"6061-T6", "_specify": {
+        "evidence": specify_pmi::resume::evidence(&after).unwrap(),
+        "unresolved": {"datum.A": "face 4 has no match in the new part"},
+    }});
+    let analysis = specify_pmi::api::analyse(&after).unwrap();
+    let mut server = Server::default();
+    let asked =
+        server.reply(&json!({"id":2,"op":"questions","analysis":analysis,"answers":carried}));
+    assert_eq!(asked["ok"], true, "{asked}");
+    let q = asked["result"]["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["id"] == "datum.A")
+        .unwrap();
+    assert_eq!(q["default"], json!(null));
+    assert_eq!(q["attention"], "required");
+    assert!(
+        q["reason"]
+            .as_str()
+            .unwrap()
+            .contains("face 4 has no match in the new part")
+    );
+}
+
+#[test]
+fn serve_write_refuses_saved_answers_on_changed_geometry() {
+    let old = specify_pmi::part::load(
+        &common::fixtures().join("revisions/plate_split.old.step.gz"),
+        None,
+    )
+    .unwrap();
+    let new_path = common::fixtures().join("revisions/plate_split.new.step.gz");
+    // Answers saved with the old geometry's evidence.
+    let saved = json!({"part.material":"6061-T6", "datum.A":[4], "_specify": {
+        "evidence": specify_pmi::resume::evidence(&old).unwrap(),
+        "unresolved": {},
+    }});
+    let output =
+        std::env::temp_dir().join(format!("serve-stale-evidence-{}.step", std::process::id()));
+    let _ = std::fs::remove_file(&output);
+    let mut server = Server::default();
+    let reply = server.reply(&json!({"id":1,"op":"write","step":new_path,
+        "output":output,"edits":saved}));
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["error"]["code"], "invalid", "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("stale answers")
+    );
+    assert!(!output.exists());
+}
+
+#[test]
+fn analyse_accepts_and_validates_max_deviation_mm() {
+    let mut child = Session::start();
+    let good =
+        child.ask(&json!({"op":"analyse", "step":part("mesh_cylinder"), "max_deviation_mm":0.01}));
+    assert_eq!(good["ok"], true, "{good}");
+    assert_eq!(good["result"]["mesh"]["max_deviation_mm"], 0.01);
+    assert!(
+        good["result"]["mesh"]["achieved_deviation_mm"]
+            .as_f64()
+            .unwrap()
+            <= 0.01
+    );
+    for value in [json!(0), json!(-1), json!("NaN"), json!(true)] {
+        let bad = child
+            .ask(&json!({"op":"analyse", "step":part("mesh_cylinder"), "max_deviation_mm":value}));
+        assert_eq!(bad["ok"], false);
+        assert_eq!(bad["error"]["code"], "invalid");
+        assert!(
+            bad["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("positive finite")
+        );
+    }
+    child.finish();
 }

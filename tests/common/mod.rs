@@ -1,38 +1,19 @@
-//! The Python oracle, for integration tests: captured cases, scenarios, and a comparison with
-//! known differences.
+//! Shared test support: the captured cases (`tests/fixtures/oracle/`), the corpus, and a
+//! JSON comparison (`compare`, and `assert_near` for computed numbers).
 //!
-//! Each integration test that uses it says `mod common;`. The oracle is
-//! `tests/fixtures/oracle/`, written by `tools/capture.py` from specify-core (Python); its
-//! README lists every artifact. Comparing Rust output with it:
-//!
-//! ```ignore
-//! mod common;
-//! use common::{Tolerances, cases, check_known, compare};
-//!
-//! #[test]
-//! fn features_match_the_oracle() {
-//!     let tolerances = Tolerances::default().with("faces[*].area", 1e-6, 0.0);
-//!     let mut differences = Vec::new();
-//!     for case in cases() {
-//!         let Some(input) = case.input() else { continue }; // a corpus file not here: skipped
-//!         let Some(python) = case.artifact("analysis") else { continue };
-//!         let rust = /* the port's analysis of `input`, as JSON */;
-//!         differences.extend(compare(&case.name, &python, &rust, &tolerances));
-//!     }
-//!     check_known("features", &differences); // once per area, in that area's sweep
-//! }
-//! ```
-//!
-//! A difference must match an entry of `tests/fixtures/known_differences/<area>.json` (see its
-//! README): `check_known` fails on any that does not, and on any entry that matched nothing.
-//! A sweep that crosses areas filters through other areas' files with `explained`, which
-//! asserts nothing.
+//! Each integration test that uses it says `mod common;`. The captured cases are frozen inputs:
+//! each case names its input file (committed, or in the corpus) and its sha256, and some carry
+//! an analysis, answers or a file written by specify-core 0.2.x that tests read as inputs. The
+//! README in `tests/fixtures/oracle/` lists them.
 
 // Each test crate uses a different part of this module.
 #![allow(dead_code)]
 
+pub mod accept_all;
 pub(crate) mod corpus;
+pub mod depths;
 pub mod numbering;
+pub mod whole_intent;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -43,19 +24,34 @@ use std::sync::{Mutex, OnceLock};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-/// The verdicts a known difference may carry.
-pub const VERDICTS: [&str; 6] = [
-    "rust-correct",
-    "rust-wrong",
-    "equivalent",
-    "undetermined",
-    "not-applicable",
-    "resolved",
-];
-
 /// `tests/fixtures`.
 pub fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+/// Turn choices already made by an interview into a list of fills and approvals. The
+/// supplied values win over suggestions. An optional BOM or process needs its own opt-in.
+pub fn approve_edits(analysis: &Value, given: &Map<String, Value>) -> Value {
+    let offered = specify_pmi::rules::with_all_defaults(analysis, given).unwrap();
+    let mut fill = given.clone();
+    let mut accept = Vec::new();
+    for row in analysis["table"]["rows"].as_array().unwrap() {
+        let id = row["id"].as_str().unwrap();
+        if row["state"] != "gap" || fill.contains_key(id) || id.starts_with("hole.full_thread:") {
+            continue;
+        }
+        if let Some(value) = offered.get(id)
+            && id != "part.process"
+            && !id.starts_with("bom.")
+        {
+            if *value == row["suggestion"] {
+                accept.push(id);
+            } else {
+                fill.insert(id.to_string(), value.clone());
+            }
+        }
+    }
+    serde_json::json!({"fill": fill, "accept_suggestions": accept})
 }
 
 /// `tests/fixtures/oracle`.
@@ -79,18 +75,6 @@ pub fn corpus_dir() -> Option<PathBuf> {
     dir
 }
 
-/// Optional live Python checks must opt into an explicit environment. Frozen captures
-/// remain the default comparison; never discover another checkout on the host.
-pub fn live_python() -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::var_os("SPECIFY_TEST_PYTHON")?);
-    assert!(
-        path.is_file(),
-        "SPECIFY_TEST_PYTHON is not a file: {}",
-        path.display()
-    );
-    Some(path)
-}
-
 /// A gzipped JSON file, parsed. Panics if it cannot be read: a fixture is broken.
 pub fn read_json_gz(path: &Path) -> Value {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
@@ -101,10 +85,28 @@ pub fn read_json_gz(path: &Path) -> Value {
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: not JSON: {e}", path.display()))
 }
 
-/// Whether `value` is a recorded Python failure (`{error, message, ..}`) rather than a result.
+/// Whether `value` is a recorded failure (`{error, message, ..}`) rather than a result.
 pub fn is_error(value: &Value) -> bool {
     value.get("error").is_some_and(Value::is_string)
         && value.get("message").is_some_and(Value::is_string)
+}
+
+/// Backfills each captured hole's bore faces (`HoleRecord.bore_faces`, which analyses from
+/// before quiddity 0.7.0-rc.4 lack) from live holes (`{id, bore_faces}`): the live hole of
+/// the same id, else the one whose bore lies among the captured hole's faces.
+pub fn with_bore_faces(features: &mut [Value], holes: &[Value]) {
+    for f in features.iter_mut().filter(|f| f["family"] == "holes") {
+        let faces = f["faces"].as_array().cloned().unwrap_or_default();
+        let found = holes.iter().find(|h| h["id"] == f["id"]).or_else(|| {
+            holes.iter().find(|h| {
+                let bores = h["bore_faces"].as_array().unwrap();
+                !bores.is_empty() && bores.iter().all(|b| faces.contains(b))
+            })
+        });
+        if let Some(h) = found {
+            f["record"]["bore_faces"] = h["bore_faces"].clone();
+        }
+    }
 }
 
 /// One captured case: an input file of one part, a file of several parts (its file-level
@@ -118,7 +120,7 @@ pub struct Case {
     /// Its directory under `tests/fixtures/oracle`.
     pub dir: PathBuf,
     /// Its `meta.json`: `kind` (`parts`, `nist`, `corpus`), `input` (relative to the kind's
-    /// root), `input_sha256`, `decompressed_sha256` for a `.gz`, `part`, versions, `answers`.
+    /// root), `input_sha256`, `decompressed_sha256` for a `.gz`, `part`, `parts`, `answers`.
     pub meta: Value,
 }
 
@@ -126,7 +128,9 @@ pub fn all_corpus() -> bool {
     std::env::var("SPECIFY_CORPUS_ALL").as_deref() == Ok("1")
 }
 
-/// Also accepts ledger globs and rule-artifact suffixes, e.g. corpus/x/y#0/questions.
+/// Whether a case runs: every committed case, and the corpus cases of `corpus::SUBSET`
+/// (all of them with `SPECIFY_CORPUS_ALL=1`). Also accepts globs and artifact suffixes, e.g.
+/// corpus/x/y#0/questions.
 pub fn case_selected(name: &str) -> bool {
     if all_corpus() || !name.starts_with("corpus/") {
         return true;
@@ -209,11 +213,10 @@ impl Case {
         self.meta["part"].as_u64().map(|k| k as usize)
     }
 
-    /// The input file both engines read, or None when it is a corpus file this run does not
-    /// have (the caller skips the case; the reason is printed). A `.gz` input is decompressed
-    /// once to a temporary file, whose path is returned. Panics when a committed input is
-    /// missing, or when the input's bytes are not those the oracle was captured from (the
-    /// oracle is stale for it).
+    /// The input file, or None when it is a corpus file this run does not have (the caller
+    /// skips the case; the reason is printed). A `.gz` input is decompressed once to a
+    /// temporary file, whose path is returned. Panics when a committed input is missing, or
+    /// when the input's bytes are not those the case was captured from.
     pub fn input(&self) -> Option<PathBuf> {
         let rel = self.meta["input"].as_str().expect("meta.input");
         let root = match self.kind() {
@@ -257,7 +260,7 @@ impl Case {
         assert_eq!(
             sha256(&stored),
             sha,
-            "{}: {} is not the file the oracle was captured from",
+            "{}: {} is not the file the case was captured from",
             self.name,
             path.display()
         );
@@ -270,15 +273,136 @@ impl Case {
         Some(decompressed(&path, inner))
     }
 
-    /// The artifact `name` (`analysis`, `questions`, `mesh`, ..: `<name>.json.gz`), if the
-    /// case has it. A Python failure is an artifact too (`is_error`).
-    pub fn artifact(&self, name: &str) -> Option<Value> {
+    /// The artifact `name` exactly as it was captured, with no refresh or backfill: for tests
+    /// about the frozen captures themselves.
+    pub fn captured(&self, name: &str) -> Option<Value> {
         let path = self.dir.join(format!("{name}.json.gz"));
         path.is_file().then(|| read_json_gz(&path))
     }
 
-    /// The STEP Python wrote (`written.step.gz`, synthetic and NIST cases), decompressed to a
-    /// temporary file; None when the case has none.
+    /// The artifact `name` (`analysis`, `apply`, `serve`, ..: `<name>.json.gz`), if the case
+    /// has it. A recorded failure is an artifact too (`is_error`).
+    pub fn artifact(&self, name: &str) -> Option<Value> {
+        let path = self.dir.join(format!("{name}.json.gz"));
+        let mut value = path.is_file().then(|| read_json_gz(&path))?;
+        // A captured analysis from before the dimensioning planner is stale (applying it with
+        // a general tolerance is refused): the case's input is analysed again instead.
+        if name == "analysis"
+            && value.get("faces").is_some()
+            && value.get("dimensioning").is_none()
+            && let Some(fresh) = self.fresh_analysis()
+        {
+            return Some(fresh);
+        }
+        if name == "analysis"
+            && value.get("faces").is_some()
+            && value.get("datum_candidates").is_none()
+            && let Some(live) = self.live_facts()
+        {
+            value["datum_candidates"] = live["datum_candidates"].clone();
+            // Each face's exact plane or axis, by id.
+            for face in value["faces"].as_array_mut().unwrap() {
+                let Some(id) = face["id"].as_u64() else {
+                    continue;
+                };
+                let Some(exact) = live["faces"].get(id as usize) else {
+                    continue;
+                };
+                for key in ["plane", "axis"] {
+                    if let Some(v) = exact.get(key) {
+                        face[key] = v.clone();
+                    }
+                }
+            }
+        }
+        if name == "analysis"
+            && let Some(features) = value.get_mut("features").and_then(Value::as_array_mut)
+            && features
+                .iter()
+                .any(|f| f["family"] == "holes" && f["record"].get("bore_faces").is_none())
+            && let Some(live) = self.live_facts()
+        {
+            with_bore_faces(features, live["holes"].as_array().unwrap());
+        }
+        Some(value)
+    }
+
+    /// The facts of the case's input that the captured 0.2.x analyses predate and the rules
+    /// read, made live: quiddity's datum candidates (`datum_candidates`), each face's exact
+    /// plane or axis (`faces`, by index) and each hole's bore faces (`holes`). None when the
+    /// input is a corpus file this run does not have. Made once per case and process.
+    fn live_facts(&self) -> Option<Value> {
+        static MADE: OnceLock<Mutex<HashMap<String, Option<Value>>>> = OnceLock::new();
+        let made = MADE.get_or_init(Default::default);
+        if let Some(found) = made.lock().unwrap().get(&self.name) {
+            return found.clone();
+        }
+        let found = self.input().and_then(|input| {
+            // Python's loader listed a part Specify's does not: CTC-02's second part is a
+            // one-face SHELL, and haecceity reads the file as its one solid. That case's
+            // captured analysis stays as captured.
+            if let Some(k) = self.part() {
+                let file = specify_pmi::part::File::read(&input)
+                    .unwrap_or_else(|e| panic!("{}: {e}", self.name));
+                if k >= file.definitions().len() {
+                    return None;
+                }
+            }
+            let loaded = specify_pmi::part::load(&input, self.part())
+                .unwrap_or_else(|e| panic!("{}: {e}", self.name));
+            let candidates = specify_pmi::api::datum_candidates(&loaded, None)
+                .unwrap_or_else(|e| panic!("{}: {e}", self.name));
+            let faces = specify_pmi::features::describe_faces(&loaded)
+                .unwrap_or_else(|e| panic!("{}: {e}", self.name));
+            // Each live hole's id and bore faces.
+            let holes: Vec<Value> = specify_pmi::features::recognise(&loaded)
+                .unwrap_or_else(|e| panic!("{}: {e}", self.name))
+                .into_iter()
+                .filter(|f| f.family == "holes")
+                .map(|f| serde_json::json!({"id": f.id, "bore_faces": f.record["bore_faces"]}))
+                .collect();
+            Some(
+                serde_json::json!({"datum_candidates": candidates, "faces": faces, "holes": holes}),
+            )
+        });
+        made.lock()
+            .unwrap()
+            .insert(self.name.clone(), found.clone());
+        found
+    }
+
+    /// A fresh analysis of the case's input, for a captured analysis that predates the
+    /// dimensioning planner (Paul's rule: read the file again, never trust a stale analysis).
+    /// None when the input is a corpus file this run does not have. Made once per case.
+    fn fresh_analysis(&self) -> Option<Value> {
+        static MADE: OnceLock<Mutex<HashMap<String, Option<Value>>>> = OnceLock::new();
+        let made = MADE.get_or_init(Default::default);
+        if let Some(found) = made.lock().unwrap().get(&self.name) {
+            return found.clone();
+        }
+        let found = self.input().and_then(|input| {
+            // As for live facts: a part Specify's loader does not list keeps its capture.
+            if let Some(k) = self.part() {
+                let file = specify_pmi::part::File::read(&input)
+                    .unwrap_or_else(|e| panic!("{}: {e}", self.name));
+                if k >= file.definitions().len() {
+                    return None;
+                }
+            }
+            let loaded = specify_pmi::part::load(&input, self.part())
+                .unwrap_or_else(|e| panic!("{}: {e}", self.name));
+            Some(
+                specify_pmi::api::analyse(&loaded).unwrap_or_else(|e| panic!("{}: {e}", self.name)),
+            )
+        });
+        made.lock()
+            .unwrap()
+            .insert(self.name.clone(), found.clone());
+        found
+    }
+
+    /// The STEP specify-core 0.2.x wrote (`written.step.gz`, synthetic and NIST cases),
+    /// decompressed to a temporary file; None when the case has none.
     pub fn written_step(&self) -> Option<PathBuf> {
         let path = self.dir.join("written.step.gz");
         if !path.is_file() {
@@ -287,12 +411,6 @@ impl Case {
         let bytes = gunzip(&std::fs::read(&path).expect("written.step.gz"));
         Some(decompressed(&path, &sha256(&bytes)))
     }
-}
-
-/// An artifact of the oracle as a whole (`interpret`), if captured.
-pub fn oracle_artifact(name: &str) -> Option<Value> {
-    let path = oracle_dir().join(format!("{name}.json.gz"));
-    path.is_file().then(|| read_json_gz(&path))
 }
 
 /// The sha256 of `bytes`, lower-case hex.
@@ -311,7 +429,7 @@ fn gunzip(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `gz` decompressed to `<temp>/specify-core-oracle/<sha>/<name without .gz>`, once per
+/// `gz` decompressed to `<temp>/specify-pmi-oracle/<sha>/<name without .gz>`, once per
 /// process and reused across processes; panics unless its sha256 is `expected`.
 pub fn decompressed(gz: &Path, expected: &str) -> PathBuf {
     static DONE: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
@@ -326,7 +444,7 @@ pub fn decompressed(gz: &Path, expected: &str) -> PathBuf {
         .or_else(|| name.strip_suffix(".GZ"))
         .unwrap_or_else(|| panic!("{}: not a .gz", gz.display()));
     let dir = std::env::temp_dir()
-        .join("specify-core-oracle")
+        .join("specify-pmi-oracle")
         .join(expected);
     let out = dir.join(name);
     let fresh = std::fs::read(&out).is_ok_and(|bytes| sha256(&bytes) == expected);
@@ -335,7 +453,7 @@ pub fn decompressed(gz: &Path, expected: &str) -> PathBuf {
         assert_eq!(
             sha256(&bytes),
             expected,
-            "{}: decompressed bytes are not those the oracle was captured from",
+            "{}: decompressed bytes are not those the case was captured from",
             gz.display()
         );
         std::fs::create_dir_all(&dir).expect("temporary directory");
@@ -357,13 +475,10 @@ pub struct Scenario {
     pub case: String,
     pub answers: Value,
     pub why: String,
-    /// The Python test (file::function) it comes from.
+    /// The specify-core test (file::function) it comes from.
     pub from: String,
     /// The whole input (`accept_defaults`, `write` when present).
     pub spec: Value,
-    /// Python's result: `questions`, `open`, `problems`, `preview`, `apply` (and `write`,
-    /// `readback` when the scenario writes), each a value or a failure (`is_error`).
-    pub result: Option<Value>,
 }
 
 /// Every scenario, sorted by name.
@@ -391,13 +506,11 @@ pub fn scenarios() -> Vec<Scenario> {
             let spec: Value =
                 serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             let text = |key: &str| spec[key].as_str().unwrap_or_default().to_owned();
-            let result = dir.join(format!("{name}.result.json.gz"));
             Scenario {
                 case: text("case"),
                 answers: spec["answers"].clone(),
                 why: text("why"),
                 from: text("from"),
-                result: result.is_file().then(|| read_json_gz(&result)),
                 spec,
                 name,
             }
@@ -410,15 +523,15 @@ pub fn scenarios() -> Vec<Scenario> {
 // Comparison
 // ---------------------------------------------------------------------------------------------
 
-/// One place where the Rust value is not Python's. `None` on one side: the key or element is
-/// missing there. Paths read `faces[3].area`, `features[id=holes:3].faces[0]` (an array aligned
-/// by a key); the root is `""`.
+/// One place where two JSON values differ. `None` on one side: the key or element is missing
+/// there. Paths read `faces[3].area`, `features[id=holes:3].faces[0]` (an array aligned by a
+/// key); the root is `""`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Difference {
     pub case: String,
     pub path: String,
-    pub python: Option<Value>,
-    pub rust: Option<Value>,
+    pub expected: Option<Value>,
+    pub actual: Option<Value>,
 }
 
 impl fmt::Display for Difference {
@@ -436,11 +549,11 @@ impl fmt::Display for Difference {
         };
         write!(
             f,
-            "{} {}: python {} rust {}",
+            "{} {}: expected {} actual {}",
             self.case,
             self.path,
-            show(&self.python),
-            show(&self.rust)
+            show(&self.expected),
+            show(&self.actual)
         )
     }
 }
@@ -499,17 +612,17 @@ impl Tolerances {
     }
 }
 
-/// Every difference between `python` and `rust` (objects by key, in any order; arrays by
+/// Every difference between `expected` and `actual` (objects by key, in any order; arrays by
 /// index or by key; numbers within `tolerances`; everything else exactly). Missing and extra
 /// keys and elements are differences too.
 pub fn compare(
     case: &str,
-    python: &Value,
-    rust: &Value,
+    expected: &Value,
+    actual: &Value,
     tolerances: &Tolerances,
 ) -> Vec<Difference> {
     let mut out = Vec::new();
-    walk(case, "", python, rust, tolerances, &mut out);
+    walk(case, "", expected, actual, tolerances, &mut out);
     out
 }
 
@@ -524,20 +637,15 @@ fn join(path: &str, key: &str) -> String {
 fn walk(
     case: &str,
     path: &str,
-    python: &Value,
-    rust: &Value,
+    expected: &Value,
+    actual: &Value,
     tol: &Tolerances,
     out: &mut Vec<Difference>,
 ) {
     let differ = |out: &mut Vec<Difference>| {
-        out.push(Difference {
-            case: case.to_owned(),
-            path: path.to_owned(),
-            python: Some(python.clone()),
-            rust: Some(rust.clone()),
-        })
+        out.push(missing(case, path.to_owned(), Some(expected), Some(actual)))
     };
-    match (python, rust) {
+    match (expected, actual) {
         (Value::Object(p), Value::Object(r)) => {
             for (key, pv) in p {
                 let at = join(path, key);
@@ -599,17 +707,22 @@ fn walk(
                 differ(out);
             }
         }
-        _ if python == rust => {}
+        _ if expected == actual => {}
         _ => differ(out),
     }
 }
 
-fn missing(case: &str, path: String, python: Option<&Value>, rust: Option<&Value>) -> Difference {
+fn missing(
+    case: &str,
+    path: String,
+    expected: Option<&Value>,
+    actual: Option<&Value>,
+) -> Difference {
     Difference {
         case: case.to_owned(),
         path,
-        python: python.cloned(),
-        rust: rust.cloned(),
+        expected: expected.cloned(),
+        actual: actual.cloned(),
     }
 }
 
@@ -629,9 +742,87 @@ fn by_key<'a>(items: &'a [Value], key: &str) -> Option<BTreeMap<String, &'a Valu
     Some(out)
 }
 
+/// How near a computed number must be to the number a test expects (#320): within
+/// `1e-9` absolute (mm, degrees or whatever the number measures) or `1e-9` relative to the
+/// larger magnitude, whichever is wider. Computed values differ in their last digits between
+/// platforms (CI Linux planned `4.8999999999999995` where macOS planned `4.9`), so a test never
+/// compares a computed number exactly or as text; ids, names, kinds and counts still compare
+/// exactly.
+pub const NEAR: f64 = 1e-9;
+
+/// The `NEAR` tolerances: numbers within `NEAR` absolute or relative, everything else exactly.
+pub fn near_tolerances() -> Tolerances {
+    Tolerances {
+        relative: NEAR,
+        absolute: NEAR,
+        ..Tolerances::default()
+    }
+}
+
+/// Whether two computed numbers are equal within `NEAR`.
+pub fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() <= (NEAR * a.abs().max(b.abs())).max(NEAR)
+}
+
+/// Whether `actual` matches `expected` structurally (as JSON): numbers within `NEAR`,
+/// everything else (strings, booleans, keys, array lengths) exactly.
+pub fn near_json(actual: impl serde::Serialize, expected: impl serde::Serialize) -> bool {
+    let (actual, expected) = (to_json(actual), to_json(expected));
+    compare("", &expected, &actual, &near_tolerances()).is_empty()
+}
+
+/// Asserts `actual` matches `expected` structurally (as JSON: a number, an `Option`, an array,
+/// a tuple or a `Value`): numbers within `NEAR`, everything else exactly. A failure lists each
+/// difference by its path (e.g. `[1].distance`).
+#[track_caller]
+pub fn assert_near(actual: impl serde::Serialize, expected: impl serde::Serialize) {
+    assert_near_msg(actual, expected, "")
+}
+
+/// `assert_near` with a note in the failure message.
+#[track_caller]
+pub fn assert_near_msg(
+    actual: impl serde::Serialize,
+    expected: impl serde::Serialize,
+    note: impl fmt::Display,
+) {
+    let (actual, expected) = (to_json(actual), to_json(expected));
+    let differences = compare("", &expected, &actual, &near_tolerances());
+    if !differences.is_empty() {
+        let listed: Vec<String> = differences
+            .iter()
+            .map(|d| {
+                let show =
+                    |v: &Option<Value>| v.as_ref().map_or("(missing)".into(), Value::to_string);
+                let at = if d.path.is_empty() {
+                    "(the value)"
+                } else {
+                    &d.path
+                };
+                format!(
+                    "  {at}: expected {} actual {}",
+                    show(&d.expected),
+                    show(&d.actual)
+                )
+            })
+            .collect();
+        panic!(
+            "not equal within {NEAR}: {note}\n{}\n  expected: {expected}\n  actual: {actual}",
+            listed.join("\n")
+        );
+    }
+}
+
+fn to_json(value: impl serde::Serialize) -> Value {
+    serde_json::to_value(value).expect("a test value serialises to JSON")
+}
+
 /// Whether `text` matches `glob`, where `*` matches any run of characters (including none,
 /// dots and brackets) and every other character only itself.
 pub fn glob_match(glob: &str, text: &str) -> bool {
+    if !glob.contains('*') {
+        return glob == text;
+    }
     let (g, t): (Vec<char>, Vec<char>) = (glob.chars().collect(), text.chars().collect());
     let (mut gi, mut ti) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
@@ -653,239 +844,69 @@ pub fn glob_match(glob: &str, text: &str) -> bool {
     g[gi..].iter().all(|&c| c == '*')
 }
 
-// ---------------------------------------------------------------------------------------------
-// Known differences
-// ---------------------------------------------------------------------------------------------
+pub mod upgrade;
 
-/// An entry of `tests/fixtures/known_differences/<area>.json`: the differences whose case and
-/// path match its globs, what they are (`pattern`), whether Rust or Python is right
-/// (`verdict`), and what was checked to say so (`evidence`).
-#[derive(Debug, Clone)]
-pub struct KnownDifference {
-    pub case: String,
-    pub path: String,
-    pub pattern: String,
-    pub verdict: String,
-    pub evidence: String,
+/// Apply the public edit-list representation and report every refusal on failure.
+pub fn apply_edits(
+    part: &specify_pmi::part::LoadedPart,
+    list: Value,
+) -> specify_pmi::writer::apply::Applied {
+    let list = specify_pmi::edits::parse_value(list).unwrap();
+    specify_pmi::writer::apply::apply(part, &list).unwrap_or_else(|errors| panic!("{errors:#?}"))
 }
 
-impl KnownDifference {
-    pub fn matches(&self, difference: &Difference) -> bool {
-        glob_match(&self.case, &difference.case) && glob_match(&self.path, &difference.path)
+/// quiddity 0.7.0-rc.9 (#418): a save extends the part's written "PMI callouts" view in place
+/// (its DRAUGHTING_MODEL record rewritten) instead of adding a numbered copy. `old` and `new` are
+/// one record's text before and after: whether they are that view, with its name and context
+/// kept, every item it dropped gone from `after`, and every item it gained new to it.
+pub fn callouts_rewrite(before: &str, after: &str, old: &str, new: &str) -> bool {
+    fn parts(text: &str) -> Option<(&str, Vec<&str>, &str)> {
+        let (head, rest) = text.split_once("=DRAUGHTING_MODEL('PMI callouts")?;
+        let (name, rest) = rest.split_once("',(")?;
+        let (items, context) = rest.split_once("),")?;
+        let _ = head;
+        Some((name, items.split(',').map(str::trim).collect(), context))
     }
-}
-
-/// `tests/fixtures/known_differences/<area>.json`.
-pub fn known_differences_file(area: &str) -> PathBuf {
-    fixtures()
-        .join("known_differences")
-        .join(format!("{area}.json"))
-}
-
-/// The entries of `path` (none if it does not exist yet), each checked: every field a
-/// non-empty string, the verdict one of `VERDICTS`. Panics naming every bad entry.
-pub fn load_known(path: &Path) -> Vec<KnownDifference> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
+    let defined = |file: &str, id: &str| {
+        file.starts_with(&format!("{id}=")) || file.contains(&format!("\n{id}="))
     };
-    let value: Value =
-        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: not JSON: {e}", path.display()));
-    let Value::Array(items) = value else {
-        panic!("{}: not a JSON array of entries", path.display());
+    let (Some((name, was, context)), Some((name2, now, context2))) = (parts(old), parts(new))
+    else {
+        return false;
     };
-    let mut bad = Vec::new();
-    let mut out = Vec::new();
-    for (i, item) in items.iter().enumerate() {
-        match entry(item) {
-            Ok(known) => out.push(known),
-            Err(why) => bad.push(format!("  entry {i}: {why}")),
-        }
-    }
-    assert!(
-        bad.is_empty(),
-        "{}: bad entries:\n{}",
-        path.display(),
-        bad.join("\n")
-    );
-    out
-}
-
-fn entry(item: &Value) -> Result<KnownDifference, String> {
-    let empty = Map::new();
-    let fields = item.as_object().unwrap_or(&empty);
-    let field = |key: &str| match fields.get(key) {
-        Some(Value::String(s)) if !s.trim().is_empty() => Ok(s.clone()),
-        _ => Err(format!("'{key}' must be a non-empty string")),
-    };
-    let known = KnownDifference {
-        case: field("case")?,
-        path: field("path")?,
-        pattern: field("pattern")?,
-        verdict: field("verdict")?,
-        evidence: field("evidence")?,
-    };
-    if !VERDICTS.contains(&known.verdict.as_str()) {
-        return Err(format!(
-            "verdict '{}' is not one of {}",
-            known.verdict,
-            VERDICTS.join(", ")
-        ));
-    }
-    if let Some(extra) = fields
-        .keys()
-        .find(|k| !["case", "path", "pattern", "verdict", "evidence"].contains(&k.as_str()))
-    {
-        return Err(format!("unknown field '{extra}'"));
-    }
-    Ok(known)
-}
-
-/// The asserting check, called once by `area`'s own full oracle sweep: every difference must
-/// match an entry of `known_differences/<area>.json`, and every entry must match some
-/// difference (else it is stale), for selected corpus cases. Unselected history is retained
-/// for SPECIFY_CORPUS_ALL=1. Unknown and returning resolved differences always fail.
-/// Panics listing every unmatched difference and every stale
-/// entry; otherwise prints a tally of the differences by verdict.
-pub fn check_known(area: &str, differences: &[Difference]) {
-    let path = known_differences_file(area);
-    let entries = load_known(&path);
-    check_known_with(&path.display().to_string(), &entries, differences);
-}
-
-/// `check_known` against `entries` (named `source` in messages), for testing the harness.
-pub fn check_known_with(source: &str, entries: &[KnownDifference], differences: &[Difference]) {
-    let mut used = vec![0usize; entries.len()];
-    let mut tally: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut unmatched = Vec::new();
-    for difference in differences {
-        match entries
+    name == name2
+        && context == context2
+        && was
             .iter()
-            .position(|e| e.verdict != "resolved" && e.matches(difference))
-        {
-            Some(i) => {
-                used[i] += 1;
-                *tally.entry(entries[i].verdict.as_str()).or_default() += 1;
+            .filter(|i| !now.contains(i))
+            .all(|i| !defined(after, i))
+        && now
+            .iter()
+            .filter(|i| !was.contains(i))
+            .all(|i| !defined(before, i))
+}
+
+/// `before` with each "PMI callouts" view record replaced by its rewrite in `after`, where that
+/// rewrite is [`callouts_rewrite`]'s: the file as an append-only save of rc.9 leaves it.
+pub fn with_callouts_from(before: &str, after: &str) -> String {
+    before
+        .split_inclusive('\n')
+        .map(|line| {
+            let Some((id, _)) = line.split_once('=') else {
+                return line.to_string();
+            };
+            if !line.contains("=DRAUGHTING_MODEL('PMI callouts") {
+                return line.to_string();
             }
-            None => unmatched.push(format!("  {difference}")),
-        }
-    }
-    let stale: Vec<String> = entries
-        .iter()
-        .zip(&used)
-        .filter(|(e, n)| e.verdict != "resolved" && **n == 0 && case_selected(&e.case))
-        .map(|(e, _)| format!("  case {} path {} ({})", e.case, e.path, e.pattern))
-        .collect();
-    let mut problems = Vec::new();
-    // Preserve corrected entries as negative regression assertions, rather than deleting
-    // stale history. They never explain a departure and fail even if an active entry also
-    // covers the returning difference.
-    for entry in entries.iter().filter(|e| e.verdict == "resolved") {
-        if let Some(difference) = differences.iter().find(|d| entry.matches(d)) {
-            problems.push(format!(
-                "resolved difference returned in {source}: {difference}; {}",
-                entry.evidence
-            ));
-        }
-    }
-    if !unmatched.is_empty() {
-        problems.push(format!(
-            "{} difference(s) with no entry in {source}:\n{}",
-            unmatched.len(),
-            unmatched.join("\n")
-        ));
-    }
-    if !stale.is_empty() {
-        problems.push(format!(
-            "{} stale entr(ies) in {source}, matching no difference:\n{}",
-            stale.len(),
-            stale.join("\n")
-        ));
-    }
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
-    let counts: Vec<String> = tally.iter().map(|(v, n)| format!("{v} {n}")).collect();
-    println!(
-        "{source}: {} difference(s) explained ({})",
-        differences.len(),
-        if counts.is_empty() {
-            "none".to_owned()
-        } else {
-            counts.join(", ")
-        }
-    );
-}
-
-/// The non-asserting filter, for sweeps that cross areas: the differences no entry of the
-/// named areas' files matches. No stale check, no tally.
-pub fn explained(areas: &[&str], differences: &[Difference]) -> Vec<Difference> {
-    let entries: Vec<KnownDifference> = areas
-        .iter()
-        .flat_map(|area| load_known(&known_differences_file(area)))
-        .collect();
-    explained_with(&entries, differences)
-}
-
-/// `explained` against `entries`, for testing the harness.
-pub fn explained_with(entries: &[KnownDifference], differences: &[Difference]) -> Vec<Difference> {
-    differences
-        .iter()
-        .filter(|d| {
-            !entries
-                .iter()
-                .any(|e| e.verdict != "resolved" && e.matches(d))
+            let now = after
+                .split_inclusive('\n')
+                .find(|l| l.starts_with(&format!("{id}=")));
+            match now {
+                Some(now) if callouts_rewrite(before, after, line.trim_end(), now.trim_end()) => {
+                    now.to_string()
+                }
+                _ => line.to_string(),
+            }
         })
-        .cloned()
         .collect()
 }
-
-/// Whether `option` is a turned-diameter thread Python cannot offer (stream S3, issue #3): an
-/// ISO 261 fine pitch (`thread:M10x1.25`), or a coarse size beyond Python's coarse table
-/// (`thread:M30`).
-pub fn is_thread_beyond_python(option: &str) -> bool {
-    option.strip_prefix("thread:").is_some_and(|spec| {
-        spec.contains('x')
-            || specify_core::standards::lookup(&specify_core::standards::PITCH, spec).is_none()
-    })
-}
-
-/// `rust` without the threads that Rust's `diameter.fit` questions offer beyond Python's (see
-/// [`is_thread_beyond_python`]), from their `options` and `choices`, wherever such a question
-/// sits in the value. Applied to Rust's side before comparing with the oracle, so whatever
-/// else a diameter question offers must still equal Python's exactly.
-pub fn without_threads_beyond_python(rust: &Value) -> Value {
-    match rust {
-        Value::Array(items) => {
-            Value::Array(items.iter().map(without_threads_beyond_python).collect())
-        }
-        Value::Object(map) => {
-            let diameter = map
-                .get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| id.starts_with("diameter.fit:"));
-            let mut out = Map::new();
-            for (key, v) in map {
-                let kept = match (diameter, key.as_str(), v) {
-                    (true, "options", Value::Array(options)) => Value::Array(
-                        options
-                            .iter()
-                            .filter(|o| !o.as_str().is_some_and(is_thread_beyond_python))
-                            .cloned()
-                            .collect(),
-                    ),
-                    (true, "choices", Value::Array(choices)) => Value::Array(
-                        choices
-                            .iter()
-                            .filter(|c| !c["value"].as_str().is_some_and(is_thread_beyond_python))
-                            .cloned()
-                            .collect(),
-                    ),
-                    _ => without_threads_beyond_python(v),
-                };
-                out.insert(key.clone(), kept);
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
-}
-
-pub mod upgrade;

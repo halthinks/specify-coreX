@@ -2,7 +2,7 @@
 //!
 //! Everything downstream (recognition, existing PMI, intent, the writer and the browser's
 //! picking) refers to faces by their position in one part's face list. A part is numbered on its
-//! own shape, not on a placed instance, in specify-core's order (OpenCascade's
+//! own shape, not on a placed instance, in specify-pmi's order (OpenCascade's
 //! `TopExp::MapShapes`), which haecceity's [`PartDefinition`] reproduces: face `i` is the face
 //! read from `definition.faces[i]`. Both engines therefore number the same file's faces alike
 //! and the binding keeps [`LOADER_VERSION`] 2 (docs/design.md, "Face numbering is the same in
@@ -16,7 +16,7 @@
 //! and U9, met; the stand-ins that read the file placed back and rebuilt the part are gone).
 //!
 //! What differs from Python: a gzipped file (by its magic bytes) is read decompressed, and bound
-//! by its STEP text's hash, where specify-core refuses it (maintainer decision 2026-10-15); a file's parts are haecceity's product definitions, so a product whose
+//! by its STEP text's hash, where specify-pmi refuses it (maintainer decision 2026-10-15); a file's parts are haecceity's product definitions, so a product whose
 //! shape is a solid plus surface models (NIST CTC-02, 04, 05) is one part here where
 //! OpenCascade's XCAF splits it into a part per shape (see `parts`, question Q7); a file with
 //! several root shapes, which Python refuses ("expected one part"), is read; part names follow
@@ -25,16 +25,16 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use haecceity::Part;
 use haecceity::step::{PartDefinition, Placement, StepError, StepFile};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Bumped whenever a change here could renumber faces for the same bytes. 2 is specify-core's
+/// Bumped whenever a change here could renumber faces for the same bytes. 2 is specify-pmi's
 /// (an assembly holding one solid is numbered on the solid), kept because haecceity numbers faces
-/// as specify-core does (question Q1).
+/// as specify-pmi does (question Q1).
 pub const LOADER_VERSION: u32 = 2;
 
 /// What face indices are only valid against (Python's `Binding`): the file's bytes, the part's
@@ -89,9 +89,20 @@ pub struct LoadedPart {
     /// The edges (indices into `part.edges`) whose curve haecceity could not resolve: the part's
     /// own `Part::unresolved_edges`.
     pub unresolved_edges: Vec<usize>,
+    /// quiddity's recognition of `part`, made on first use and kept ([`LoadedPart::recognition`]).
+    /// Callers that build a `LoadedPart` themselves start it as `Default::default()`.
+    pub recognition: OnceLock<quiddity::correspondence::Recognition>,
 }
 
 impl LoadedPart {
+    /// quiddity's recognition of the part: made on the first call and shared by every later one,
+    /// so a part analysed and then diffed (or diffed against several revisions) is recognised
+    /// once. The part is never changed after it is loaded, so the result cannot go stale.
+    pub fn recognition(&self) -> &quiddity::correspondence::Recognition {
+        self.recognition
+            .get_or_init(|| quiddity::correspondence::recognise(&self.part))
+    }
+
     /// The `#N` of the `ADVANCED_FACE` (or `FACE_SURFACE`) face `index` was read from (Python's
     /// `face_ranks` and `requirements.face_entities_of`). Panics if `index` is not a face of the
     /// part, as indexing does.
@@ -135,14 +146,15 @@ pub struct PartSummary {
     pub placements: Vec<Placement>,
 }
 
-/// Why a file or part could not be loaded. The messages are specify-core's where it has one.
+/// Why a file or part could not be loaded. The messages are specify-pmi's where it has one.
 #[derive(Debug)]
 pub enum LoadError {
     /// The file could not be read or parsed as STEP (Python: `cannot read STEP file {path}`);
     /// the reason follows.
     Unreadable { path: PathBuf, reason: String },
-    /// The file holds no shape with faces.
-    NoFaces { path: PathBuf },
+    /// The file holds no shape with faces. `more` is what else haecceity says of it, as it
+    /// says it: that it carries PMI, readable without geometry (quiddity 0.7.1, #457).
+    NoFaces { path: PathBuf, more: Option<String> },
     /// haecceity refused the file's geometry or structure, for the reason given.
     Step { path: PathBuf, reason: String },
     /// A file of several parts was loaded without saying which; the parts' names, in order.
@@ -168,7 +180,13 @@ impl fmt::Display for LoadError {
             LoadError::Unreadable { path, reason } => {
                 write!(f, "cannot read STEP file {}: {reason}", path.display())
             }
-            LoadError::NoFaces { path } => write!(f, "{}: no shape with faces", path.display()),
+            LoadError::NoFaces { path, more } => {
+                write!(f, "{}: no shape with faces", path.display())?;
+                if let Some(more) = more {
+                    write!(f, "; {more}")?;
+                }
+                Ok(())
+            }
             LoadError::Step { path, reason } => write!(f, "{}: {reason}", path.display()),
             LoadError::Assembly { path, names } => {
                 let names: Vec<String> = names
@@ -233,7 +251,7 @@ pub fn load_all(path: &Path) -> Result<Vec<LoadedPart>, LoadError> {
 /// No part's own geometry is built.
 ///
 /// The parts are haecceity's: one per product definition whose shape has faces, in
-/// specify-core's order. Where OpenCascade's XCAF makes a part of each shape representation of
+/// specify-pmi's order. Where OpenCascade's XCAF makes a part of each shape representation of
 /// one product (a solid with surface models beside it, as in NIST CTC-02, 04 and 05), this lists
 /// the product once with all its faces, the solid's first.
 #[cfg(not(target_arch = "wasm32"))]
@@ -286,6 +304,7 @@ impl File {
         if step.parts.is_empty() {
             return Err(LoadError::NoFaces {
                 path: path.to_path_buf(),
+                more: None,
             });
         }
         let doc =
@@ -413,6 +432,7 @@ impl File {
             rebuilt: false,
             unresolved_faces,
             unresolved_edges,
+            recognition: OnceLock::new(),
         })
     }
 }
@@ -429,6 +449,22 @@ pub fn gunzip(bytes: &[u8]) -> Option<std::io::Result<Vec<u8>>> {
     })
 }
 
+/// haecceity's words for a file with no shape with faces; what follows them, if anything, says more.
+const NO_FACES: &str = "no solid or shell with faces";
+
+impl LoadError {
+    /// A [`LoadError::NoFaces`] that says nothing more says so with `None`.
+    fn without_empty(self) -> LoadError {
+        match self {
+            LoadError::NoFaces { path, more } => LoadError::NoFaces {
+                path,
+                more: more.filter(|m| !m.is_empty()),
+            },
+            other => other,
+        }
+    }
+}
+
 fn step_error(path: &Path, error: StepError) -> LoadError {
     let path = path.to_path_buf();
     match error {
@@ -436,10 +472,16 @@ fn step_error(path: &Path, error: StepError) -> LoadError {
             path,
             reason: error.to_string(),
         },
-        // read_step's refusal of a file with no faces at all (step.rs, `read_placed`).
-        StepError::Incomplete(ref why) if why == "no solid or shell with faces" => {
-            LoadError::NoFaces { path }
+        // read_step's refusal of a file with no faces at all (step.rs, `read_placed`), and what
+        // else it says of the file (that it carries PMI), kept for the person to read.
+        StepError::Incomplete(ref why) if why.starts_with(NO_FACES) => LoadError::NoFaces {
+            path,
+            more: why[NO_FACES.len()..]
+                .trim_start_matches([';', ',', ' '])
+                .to_owned()
+                .into(),
         }
+        .without_empty(),
         _ => LoadError::Step {
             path,
             reason: error.to_string(),

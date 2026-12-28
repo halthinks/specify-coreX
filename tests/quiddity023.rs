@@ -1,7 +1,7 @@
 //! Consumer regressions for quiddity #123 and #127; the recognition schema stays 6.
 mod common;
 use serde_json::{Map, json};
-use specify_core::{api, features, part, resume, revision, rules, writer};
+use specify_pmi::{api, features, part, resume, revision, rules, writer};
 use std::path::{Path, PathBuf};
 
 fn fixture(name: &str) -> PathBuf {
@@ -72,8 +72,12 @@ fn body_and_face_grooves_are_listed_without_duplicate_questions_or_intent() {
             .unwrap()
             .load(None)
             .unwrap();
-        assert_eq!(resume::answers_for(&back).unwrap(), Some(answers));
-        let diff = revision::diff(&loaded, &loaded, &Map::new()).unwrap();
+        // ADR P11: stored are the answers that leave no PMI behind.
+        assert_eq!(
+            resume::answers_for(&back).unwrap(),
+            Some(specify_pmi::feature_table::storable(&answers))
+        );
+        let diff = revision::diff(&loaded, &loaded).unwrap();
         assert!(diff.features.is_empty(), "{name}: {:?}", diff.features);
     }
 }
@@ -101,6 +105,15 @@ fn suppressed_od_boss_answers_are_visible_in_stored_and_shared_recovery() {
     legacy["features"] =
         serde_json::from_slice(&std::fs::read(fixture("turned_body_disc.v022.json")).unwrap())
             .unwrap();
+    // The 0.2.2 records predate quiddity's hole bore faces: backfilled from the live holes.
+    let live_holes: Vec<_> = a["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["family"] == "holes")
+        .map(|f| json!({"id": f["id"], "bore_faces": f["record"]["bore_faces"]}))
+        .collect();
+    common::with_bore_faces(legacy["features"].as_array_mut().unwrap(), &live_holes);
     let defaults = rules::with_all_defaults(&a, &seed()).unwrap();
     assert_eq!(
         defaults,
@@ -135,7 +148,25 @@ fn suppressed_od_boss_answers_are_visible_in_stored_and_shared_recovery() {
     }
     let a = api::analyse(&loaded).unwrap();
     let intent = rules::apply_with_defaults(&a, &seed(), true).unwrap();
-    let (bytes, _) = writer::write_bytes(&loaded, &intent, Some(&answers)).unwrap();
+    // D11 (#126): given now, an answer on the suppressed boss names nothing the part has, so
+    // it refuses the write, named with its reason, rather than being dropped.
+    let refused = writer::write_bytes(&loaded, &intent, Some(&answers)).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains(&format!("Invalid answers: {key}: unknown feature {old_id}")),
+        "{refused}"
+    );
+    // Stored by an older build (injected into this part's own payload, so the same faces),
+    // it is recovered visibly on reopening: unresolved with its value, never resumed.
+    let (bytes, _) = writer::write_bytes(&loaded, &intent, Some(&seed())).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    let mut payload = serde_json::Value::Object(resume::stored(text.as_bytes())[&0].clone());
+    let before = resume::encode(&payload);
+    payload["answers"][&key] = json!("g6");
+    let bytes = text
+        .replace(&before, &resume::encode(&payload))
+        .into_bytes();
     let back = part::File::of_bytes(Path::new("saved.step"), bytes)
         .unwrap()
         .load(None)
@@ -174,7 +205,7 @@ fn profiles_and_inside_rounds_keep_material_side_and_plain_descriptions() {
     assert_eq!(
         profiles
             .iter()
-            .filter(|f| f["record"]["radius"] == 203.2)
+            .filter(|f| common::near_json(&f["record"]["radius"], 203.2))
             .count(),
         4
     );
@@ -196,7 +227,7 @@ fn profiles_and_inside_rounds_keep_material_side_and_plain_descriptions() {
             f["description"],
             format!("R{radius} {side} profile surface")
         );
-        assert_eq!(f["record"]["radius"], radius);
+        common::assert_near(&f["record"]["radius"], radius);
         assert_eq!(f["record"]["side"], side);
         assert!(f["record"]["sweep"].as_f64().unwrap() < std::f64::consts::PI);
         assert_eq!(
@@ -212,7 +243,7 @@ fn profiles_and_inside_rounds_keep_material_side_and_plain_descriptions() {
         .filter(|f| {
             f["family"] == "fillets"
                 && f["record"]["side"] == "concave"
-                && f["record"]["radius"] == 6.35
+                && common::near_json(&f["record"]["radius"], 6.35)
         })
         .flat_map(|f| f["faces"].as_array().unwrap())
         .map(|i| i.as_u64().unwrap() as usize)
@@ -236,7 +267,7 @@ fn profiles_and_inside_rounds_keep_material_side_and_plain_descriptions() {
         .filter(|f| {
             f["family"] == "fillets"
                 && f["record"]["side"] == "concave"
-                && f["record"]["radius"] == 6.35
+                && common::near_json(&f["record"]["radius"], 6.35)
         })
         .flat_map(|f| f["faces"].as_array().unwrap())
         .map(|i| i.as_u64().unwrap() as usize)
@@ -262,22 +293,20 @@ fn profiles_and_inside_rounds_keep_material_side_and_plain_descriptions() {
         p.features.push(pmi::Feature::Items(vec![pmi::Anchor::Face(
             pmi::FaceIndex(i),
         )]));
-        p.dimensions.push(pmi::Dimension {
-            kind: pmi::DimensionKind::Size {
+        let mut dimension = pmi::Dimension::new(
+            pmi::DimensionKind::Size {
                 feature,
                 kind,
                 path: None,
                 angle: None,
             },
-            nominal: Some(pmi::Value::length(
-                pmi::Decimal::parse(&radius.to_string()).unwrap(),
-                pmi::LengthUnit::Millimetre,
-            )),
-            tolerance: pmi::DimTolerance::None,
-            qualifier: None,
-            modifiers: vec![],
-            principle: None,
-        });
+            pmi::DimTolerance::None,
+        );
+        dimension.nominal = Some(pmi::Value::length(
+            pmi::Decimal::parse(&radius.to_string()).unwrap(),
+            pmi::LengthUnit::Millimetre,
+        ));
+        p.dimensions.push(dimension);
     }
     let doc = haecceity::p21::Document::parse(loaded.bytes.to_vec()).unwrap();
     let defs = haecceity::step::read_part_definitions(&loaded.bytes).unwrap();
@@ -290,7 +319,7 @@ fn profiles_and_inside_rounds_keep_material_side_and_plain_descriptions() {
     )
     .unwrap();
     let imported = part::load_bytes("radius.step", doc.apply(&edit).unwrap().bytes).unwrap();
-    let existing = specify_core::existing::read_existing(&imported).unwrap();
+    let existing = specify_pmi::existing::read_existing(&imported).unwrap();
     for (i, kind) in [(cylinder, "Size_Radius"), (caps[0], "Size_SphericalRadius")] {
         assert!(
             existing

@@ -1,7 +1,12 @@
 //! For #79: STEP is the assembly BOM authority; no entity-number identities.
+#[path = "common/carry_values.rs"]
+mod carry_values;
+
+mod common;
+
 use haecceity::p21::{self, Attribute as A, Document, Edit, RawEntity};
 use serde_json::{Map, Value, json};
-use specify_core::{api, bom, part, resume, revision, rules, writer};
+use specify_pmi::{api, bom, carry, part, resume, rules, writer};
 use std::path::{Path, PathBuf};
 
 fn fixture() -> part::File {
@@ -59,9 +64,9 @@ fn round_trip_lossless_resumed_and_noop_with_sources_and_standard_material() {
         );
     }
     assert!(
-        haecceity::express::validate_document(doc.graph()).is_empty(),
+        haecceity::express::validate_document(&doc).is_empty(),
         "{:?}",
-        haecceity::express::validate_document(doc.graph())
+        haecceity::express::validate_document(&doc)
     );
     assert!(
         haecceity::express_rules::check_all(&doc).is_empty(),
@@ -75,10 +80,15 @@ fn round_trip_lossless_resumed_and_noop_with_sources_and_standard_material() {
     assert_eq!(rows[0].optional.value, true);
     assert_eq!(rows[0].description.source, "answered");
     assert_eq!(rows[0].material.value, "brass");
-    assert_eq!(rows[0].material.source, "answered");
+    // ADR P11 (D5a): the material read from the file is the file's, whoever wrote it.
+    assert_eq!(rows[0].material.source, "file");
     let back = file(bytes.clone());
     for (p, a) in back.load_all().unwrap().iter().zip(answers()) {
-        assert_eq!(resume::answers_for(p).unwrap(), Some(a));
+        // ADR P11: the material writes PMI, so it is not stored; the BOM answers are.
+        assert_eq!(
+            resume::answers_for(p).unwrap(),
+            Some(specify_pmi::feature_table::storable(&a))
+        );
     }
     assert_eq!(write(&back, &answers()), bytes);
     let p = back.load(Some(0)).unwrap();
@@ -121,7 +131,7 @@ fn no_bom_answers_add_no_bom_records() {
             Some(complete),
         ));
     }
-    let bytes = api::write_bytes(f.bytes().as_ref().clone(), &jobs)
+    let bytes = common::whole_intent::write_bytes(f.bytes().as_ref().clone(), &jobs)
         .unwrap()
         .0;
     assert!(!String::from_utf8_lossy(&bytes).contains(bom::PROPERTY));
@@ -213,91 +223,6 @@ fn added(source: &part::File) -> part::File {
     ));
     file(doc.apply(&edit).unwrap().bytes)
 }
-fn removed(source: &part::File, part: usize) -> part::File {
-    let doc = Document::parse(source.bytes().as_ref().clone()).unwrap();
-    let shape = source.definitions()[part].shape;
-    let mut edit = Edit::new();
-    for id in doc.ids() {
-        if attrs(&doc, id, "SHAPE_DEFINITION_REPRESENTATION")
-            .is_some_and(|a| a[0] == A::EntityRef(shape))
-        {
-            edit.remove(id);
-        }
-    }
-    file(doc.apply(&edit).unwrap().bytes)
-}
-#[test]
-fn adding_removing_and_readding_retires_numbers_with_geometric_identity() {
-    let first = file(write(&fixture(), &answers()));
-    let fresh = fixture();
-    let expanded = added(&fresh);
-    assert_eq!(expanded.definitions().len(), 3);
-    let mut given = answers();
-    given[0].extend(
-        revision::diff(
-            &first.load(Some(0)).unwrap(),
-            &expanded.load(Some(0)).unwrap(),
-            &Map::new(),
-        )
-        .unwrap()
-        .answers,
-    );
-    given.push(json!({"bom.make_buy":"made"}).as_object().unwrap().clone());
-    let grown = file(write(&expanded, &given));
-    let rows = bom::read(&grown).unwrap();
-    assert_eq!(
-        rows.iter()
-            .map(|r| r.item_number.value.clone())
-            .collect::<Vec<_>>(),
-        vec![json!(1), json!(2), json!(3)]
-    );
-    let shrunk = removed(&expanded, 0);
-    assert_eq!(shrunk.definitions().len(), 2);
-    // Stripping an old leaf's shape changes which indexes are loaded, not identities.
-    let mut surviving = given[1..].to_vec();
-    surviving[0].extend(
-        revision::diff(
-            &grown.load(Some(1)).unwrap(),
-            &shrunk.load(Some(0)).unwrap(),
-            &Map::new(),
-        )
-        .unwrap()
-        .answers,
-    );
-    let shrunk_written = file(write(&shrunk, &surviving));
-    assert_eq!(
-        bom::read(&shrunk_written)
-            .unwrap()
-            .iter()
-            .map(|r| r.item_number.value.clone())
-            .collect::<Vec<_>>(),
-        vec![json!(2), json!(3)]
-    );
-    let restored = added(&shrunk);
-    let mut a = surviving;
-    a[0].extend(
-        revision::diff(
-            &shrunk_written.load(Some(0)).unwrap(),
-            &restored.load(Some(0)).unwrap(),
-            &Map::new(),
-        )
-        .unwrap()
-        .answers,
-    );
-    let mut restored_answers = given[0].clone();
-    restored_answers.remove(bom::CARRY);
-    a.push(restored_answers);
-    let restored = file(write(&restored, &a));
-    assert_eq!(
-        bom::read(&restored)
-            .unwrap()
-            .iter()
-            .map(|r| r.item_number.value.clone())
-            .collect::<Vec<_>>(),
-        vec![json!(2), json!(3), json!(4)]
-    );
-}
-
 #[test]
 fn exported_description_and_revision_are_file_data_and_overrides_append() {
     let f = fixture();
@@ -324,23 +249,6 @@ fn exported_description_and_revision_are_file_data_and_overrides_append() {
 }
 
 #[test]
-fn revision_transport_retains_history_without_entity_ids() {
-    let first = file(write(&fixture(), &answers()));
-    let old = first.load(Some(0)).unwrap();
-    let new = fixture().load(Some(0)).unwrap();
-    let carried = revision::diff(&old, &new, &Map::new()).unwrap().answers;
-    assert!(carried.contains_key(bom::CARRY));
-    let mut a = answers();
-    a[0].extend(carried);
-    assert_eq!(
-        bom::read_bytes(write(&fixture(), &a)).unwrap()[0]
-            .item_number
-            .value,
-        1
-    );
-}
-
-#[test]
 fn gramil_acceptance() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bom/gramil.step.gz");
     let source = part::File::read(&path).unwrap();
@@ -352,6 +260,14 @@ fn gramil_acceptance() {
             "bought"
         };
         assert_eq!(row.make_buy.value, expected, "{name}");
+        // Bought hardware (grub screw, washers, pan-head screws) is proposed from stock.
+        let stock = if expected == "bought" {
+            "from stock"
+        } else {
+            "to be made"
+        };
+        assert_eq!(row.stock.value, stock, "{name}");
+        assert_eq!(row.stock.source, "default", "{name}");
     }
     let a: Vec<_> = source
         .parts()
@@ -441,23 +357,19 @@ fn gramil_acceptance() {
         serde_json::to_vec_pretty(&rows).unwrap(),
     )
     .unwrap();
-    // A real 1 x 3.6 x 23 mm channel shim, matching gramil's Box construction.
+    println!("gramil artifacts: {}", dir.display());
+
+    // A variant revision (a real 1 x 3.6 x 23 mm channel shim added, matching gramil's Box
+    // construction) keeps the existing item numbers through the BOM history carry carries.
     let variant = part::File::read(
         &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bom/gramil-spacer.step.gz"),
     )
     .unwrap();
-    let mut variant_answers = a.clone();
-    variant_answers[0].extend(
-        revision::diff(
-            &file(std::fs::read(dir.join("gramil.step")).unwrap())
-                .load(Some(0))
-                .unwrap(),
-            &variant.load(Some(0)).unwrap(),
-            &Map::new(),
-        )
-        .unwrap()
-        .answers,
+    let variant = carried(
+        &file(std::fs::read(dir.join("gramil.step")).unwrap()),
+        &variant,
     );
+    let mut variant_answers = a.clone();
     variant_answers.push(json!({"bom.make_buy":"made","bom.description":"Channel-width shim, 1 mm","bom.optional":"yes","bom.stock":"from stock","part.material":"Brass"}).as_object().unwrap().clone());
     let variant_bytes = write(&variant, &variant_answers);
     let variant_rows = bom::read_bytes(variant_bytes.clone()).unwrap();
@@ -482,7 +394,6 @@ fn gramil_acceptance() {
         serde_json::to_vec_pretty(&variant_rows).unwrap(),
     )
     .unwrap();
-    println!("gramil artifacts: {}", dir.display());
 }
 
 #[test]
@@ -518,14 +429,8 @@ fn existing_source_material_category_and_numeric_find_numbers_survive() {
     );
     let bytes = doc.apply(&edit).unwrap().bytes;
     let doc = Document::parse(bytes.clone()).unwrap();
-    let pmi = haecceity::pmi::PartPmi {
-        material: Some(haecceity::pmi::Material {
-            id: "Aluminium 6061".into(),
-            name: None,
-            density: None,
-        }),
-        ..Default::default()
-    };
+    let mut pmi = haecceity::pmi::PartPmi::default();
+    pmi.material = Some(haecceity::pmi::Material::new("Aluminium 6061".into()));
     let (edit, _) = haecceity::pmi::write(
         &doc,
         source.definitions(),
@@ -619,43 +524,6 @@ fn invalid_optional_and_transport_are_refused_and_destination_history_wins() {
 }
 
 #[test]
-fn entity_renumbering_and_part_reordering_do_not_establish_identity() {
-    let original = fixture();
-    let numbered = file(write(&original, &answers()));
-    let doc = Document::parse(original.bytes().as_ref().clone()).unwrap();
-    let source = String::from_utf8(original.bytes().as_ref().clone()).unwrap();
-    let renumbered = regex::Regex::new(r"#(\d+)")
-        .unwrap()
-        .replace_all(&source, |c: &regex::Captures| {
-            format!("#{}", doc.max_id() + 1 - c[1].parse::<u64>().unwrap())
-        });
-    let reordered = file(renumbered.as_bytes().to_vec());
-    let new_parts = reordered.load_all().unwrap();
-    let mut a: Vec<_> = new_parts
-        .iter()
-        .map(|p| {
-            let k = if p.name == "plate" { 0 } else { 1 };
-            answers()[k].clone()
-        })
-        .collect();
-    let old = numbered.load(Some(0)).unwrap();
-    let new = new_parts.iter().find(|p| p.name == "plate").unwrap();
-    a[0].extend(
-        revision::diff(&old, new, &Map::new())
-            .unwrap()
-            .answers
-            .into_iter()
-            .filter(|(k, _)| k == bom::CARRY),
-    );
-    for row in bom::read_bytes(write(&reordered, &a)).unwrap() {
-        assert_eq!(
-            row.item_number.value,
-            if row.name.value == "plate" { 1 } else { 2 }
-        );
-    }
-}
-
-#[test]
 fn pmi_and_bom_share_one_verified_write_and_partial_edits_keep_other_rows() {
     let source = fixture();
     let loaded = source.load(Some(0)).unwrap();
@@ -677,7 +545,7 @@ fn pmi_and_bom_share_one_verified_write_and_partial_edits_keep_other_rows() {
     let bytes = writer::write_bytes(&loaded, &intent, Some(&a)).unwrap().0;
     let back = file(bytes.clone());
     let part = back.load(Some(0)).unwrap();
-    assert_eq!(specify_core::characteristics::read(&part).unwrap().len(), 1);
+    assert_eq!(specify_pmi::characteristics::read(&part).unwrap().len(), 1);
     assert_eq!(
         bom::read(&back).unwrap()[0].description.value,
         "Plate with datum A"
@@ -697,57 +565,126 @@ fn pmi_and_bom_share_one_verified_write_and_partial_edits_keep_other_rows() {
         .unwrap()
         .clone();
     let bytes = writer::write_bytes(&other, &intent, Some(&a)).unwrap().0;
-    let rows = bom::read_bytes(bytes).unwrap();
+    let rows = bom::read_bytes(bytes.clone()).unwrap();
     assert_eq!(rows[0].description.value, "Plate with datum A");
     assert_eq!(rows[1].stock.value, "from stock");
-}
 
-#[test]
-fn an_assembly_with_every_part_renamed_keeps_bom_answers_and_numbers() {
-    let source = fixture();
-    let old = file(write(&source, &answers()));
-    let doc = Document::parse(source.bytes().as_ref().clone()).unwrap();
-    let mut edit = Edit::new();
-    for id in doc.ids() {
-        if let Some(mut a) = attrs(&doc, id, "PRODUCT")
-            && matches!(a.get(1),Some(A::String(s)) if s=="plate" || s=="pin")
-        {
-            let A::String(name) = &a[1] else { panic!() };
-            a[1] = A::String(format!("renamed {name}"));
-            edit.replace(id, p21::simple("PRODUCT", a));
-        }
-        if let Some(mut a) = attrs(&doc, id, "NEXT_ASSEMBLY_USAGE_OCCURRENCE")
-            && matches!(a.get(1),Some(A::String(s)) if s=="plate" || s=="pin")
-        {
-            let A::String(name) = &a[1] else { panic!() };
-            a[1] = A::String(format!("renamed {name}"));
-            edit.replace(id, p21::simple("NEXT_ASSEMBLY_USAGE_OCCURRENCE", a));
-        }
+    let assembly = file(bytes);
+    let plate = assembly.load(Some(0)).unwrap();
+    let changed = json!({"change": {"bom.description": {
+        "to": "Revised plate", "expect": "Plate with datum A"
+    }}});
+    let check = writer::apply::check(&plate, &changed.to_string());
+    assert!(check.applicable, "BOM change refused: {}", check.message());
+    let table = specify_pmi::api::analyse(&plate).unwrap()["table"].clone();
+    let row = table["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "bom.description")
+        .unwrap();
+    assert_eq!(row["state"], "stated");
+    assert_eq!(row["value"], "Plate with datum A");
+    let equal_fill = json!({"fill": {"bom.description": row["value"]}});
+    let equal = writer::apply::check(&plate, &equal_fill.to_string());
+    assert!(equal.applicable, "{}", equal.message());
+    assert_eq!(equal.unchanged, [r#"fill["bom.description"]"#]);
+    for (list, entry, message) in [
+        (
+            json!({"clear": ["bom.description"]}),
+            r#"clear["bom.description"]"#,
+            r#"the file states "Plate with datum A" for bom.description; use change with {"to": "<new value>", "expect": "Plate with datum A"}"#,
+        ),
+        (
+            json!({"fill": {"bom.description": "Revised plate"}}),
+            r#"fill["bom.description"]"#,
+            r#"the file already states "Plate with datum A" for bom.description; to replace it, use change with "to": "Revised plate", "expect": "Plate with datum A""#,
+        ),
+        (
+            json!({"change": {"bom.description": {"to": "Revised plate", "expect": "Wrong plate"}}}),
+            r#"change["bom.description"]"#,
+            r#"expected "Wrong plate" but the file states "Plate with datum A": it has changed since you read it; read it again and send the change with "expect": "Plate with datum A""#,
+        ),
+    ] {
+        let check = writer::apply::check(&plate, &list.to_string());
+        let failures =
+            writer::apply::apply(&plate, &specify_pmi::edits::parse_value(list).unwrap())
+                .unwrap_err();
+        assert_eq!(check.failures, failures);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].entry, entry);
+        assert_eq!(failures[0].reason, message);
     }
-    let new = file(doc.apply(&edit).unwrap().bytes);
-    let compared = revision::assembly::diff(
-        &old.load_all().unwrap(),
-        &new.load_all().unwrap(),
-        &Map::new(),
+    let apply = |plate: &part::LoadedPart, list| {
+        writer::apply::apply(plate, &specify_pmi::edits::parse_value(list).unwrap())
+            .unwrap_or_else(|failures| panic!("{failures:?}"))
+    };
+    let applied = apply(&plate, changed);
+    let revised = file(applied.bytes);
+    let reopened = bom::read(&revised).unwrap();
+    assert_eq!(reopened[0].description.value, "Revised plate");
+    assert_eq!(reopened[1], rows[1]);
+
+    let doc = Document::parse(revised.bytes().as_ref().clone()).unwrap();
+    let pd = attrs(
+        &doc,
+        revised.definitions()[0].product_definition,
+        "PRODUCT_DEFINITION",
     )
     .unwrap();
-    let transport = compared.answers();
-    assert_eq!(transport.len(), 2);
-    let a: Vec<_> = new
-        .parts()
+    let A::EntityRef(formation) = pd[2] else {
+        panic!("expected a product formation reference");
+    };
+    let mut fields = attrs(&doc, formation, "PRODUCT_DEFINITION_FORMATION").unwrap();
+    fields.push(A::Enum("NOT_KNOWN".into()));
+    let mut edit = Edit::new();
+    edit.replace(
+        formation,
+        p21::simple("PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE", fields),
+    );
+    let unknown = file(doc.apply(&edit).unwrap().bytes);
+    let plate = unknown.load(Some(0)).unwrap();
+    let analysis = api::analyse(&plate).unwrap();
+    let make_buy = analysis["table"]["rows"]
+        .as_array()
+        .unwrap()
         .iter()
-        .map(|p| {
-            let mut a = transport[&p.name].as_object().unwrap().clone();
-            a.insert("bom.stock".into(), json!("from stock"));
-            a
-        })
-        .collect();
-    let rows = bom::read_bytes(write(&new, &a)).unwrap();
-    assert_eq!(rows[0].item_number.value, 1);
-    assert_eq!(rows[1].item_number.value, 2);
-    assert_eq!(rows[0].description.value, "Mounting plate");
-    assert_eq!(rows[1].description.value, "Locating pin");
-    assert_eq!(rows[0].material.value, "brass");
+        .find(|row| row["id"] == "bom.make_buy")
+        .unwrap();
+    assert_eq!(make_buy["state"], "gap", "native .NOT_KNOWN. is a gap");
+    assert_eq!(make_buy["suggestion"], "made");
+    let with_stock = apply(
+        &plate,
+        json!({
+            "fill": {"bom.make_buy": "made"},
+            "accept_suggestions": ["bom.stock"]
+        }),
+    );
+    let with_stock = file(with_stock.bytes);
+    let filled = bom::read(&with_stock).unwrap();
+    assert_eq!(filled[0].make_buy.value, "made");
+    assert_eq!(filled[0].make_buy.source, "answered");
+    let plate = with_stock.load(Some(0)).unwrap();
+    let bought = apply(
+        &plate,
+        json!({
+            "change": {"bom.make_buy": {"to": "bought", "expect": "made"}}
+        }),
+    );
+    let old = file(bought.bytes);
+    let bought = bom::read(&old).unwrap();
+    assert_eq!(bought[0].make_buy.value, "bought");
+    assert_eq!(bought[0].stock.value, "from stock");
+    assert_eq!(bought[0].stock.source, "default");
+
+    let outcome = carry::carry(&old, &unknown).unwrap();
+    assert!(
+        outcome.report.refused.is_empty(),
+        "{:?}",
+        outcome.report.refused
+    );
+    let carried = bom::read_bytes(outcome.bytes.unwrap()).unwrap();
+    assert_eq!(carried[0].make_buy, bought[0].make_buy);
 }
 
 #[test]
@@ -847,4 +784,684 @@ fn explicit_bom_suggestions_are_not_answers_and_current_file_data_wins() {
     assert_eq!(rows[0].description.source, "file");
     assert_eq!(rows[0].revision.value, "B");
     assert_eq!(rows[0].revision.source, "file");
+}
+
+#[test]
+fn the_stock_proposal_follows_make_buy() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bom/gramil.step.gz");
+    let source = part::File::read(&path).unwrap();
+    let screw = source
+        .parts()
+        .iter()
+        .position(|p| p.name.to_lowercase().contains("screw"))
+        .expect("gramil has a screw");
+    let p = source.load(Some(screw)).unwrap();
+    let analysis = api::analyse_reporting_in(&source, &p).unwrap().0;
+    let suggestion = |id: &str| {
+        api::questions(&analysis, &Map::new())
+            .unwrap()
+            .into_iter()
+            .find(|q| q.id == id)
+            .unwrap()
+            .suggestions[0]
+            .clone()
+    };
+    assert_eq!(suggestion("bom.make_buy"), "bought");
+    // Stock is not asked (#149) but still proposed with the rest, following make/buy.
+    assert!(
+        api::questions(&analysis, &Map::new())
+            .unwrap()
+            .iter()
+            .all(|q| q.id != "bom.stock")
+    );
+
+    let accepted = |answers: Map<String, Value>| {
+        let mut intent = api::preview(&analysis, &answers).unwrap();
+        bom::accept_suggestions(&analysis, &answers, &mut intent).unwrap();
+        intent.part["bom"]["stock"].clone()
+    };
+    assert_eq!(accepted(Map::new()), "from stock");
+    // An explicit make/buy answer decides the stock proposal; not known proposes none.
+    let made = json!({"bom.make_buy": "made"}).as_object().unwrap().clone();
+    assert_eq!(accepted(made), "to be made");
+    let unknown = json!({"bom.make_buy": "not known"})
+        .as_object()
+        .unwrap()
+        .clone();
+    assert_eq!(accepted(unknown), Value::Null);
+    // An explicit stock answer is never replaced.
+    let chosen = json!({"bom.make_buy": "made", "bom.stock": "from stock"})
+        .as_object()
+        .unwrap()
+        .clone();
+    let mut intent = api::preview(&analysis, &chosen).unwrap();
+    bom::accept_suggestions(&analysis, &chosen, &mut intent).unwrap();
+    assert!(
+        !intent.part["bom_suggestions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("stock"))
+    );
+}
+
+/// #149: several products and no NEXT_ASSEMBLY_USAGE_OCCURRENCE, so no BOM can be written.
+/// `two_parts_without_an_assembly.step` is `a_file_with_two_parts_must_say_which.step` with its
+/// assembly product and the two occurrences placing its parts removed.
+#[test]
+fn bom_is_not_asked_where_it_cannot_be_written() {
+    let f = part::File::read(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/parts/two_parts_without_an_assembly.step"),
+    )
+    .unwrap();
+    // The read-only BOM still lists the products.
+    assert_eq!(bom::read(&f).unwrap().len(), 2);
+    let given = json!({"part.material":"6061-T6"})
+        .as_object()
+        .unwrap()
+        .clone();
+    let mut jobs = Vec::new();
+    let mut stale = Vec::new();
+    for p in f.load_all().unwrap() {
+        assert_eq!(p.part_count, 2);
+        let analysis = api::analyse_reporting_in(&f, &p).unwrap().0;
+        assert!(analysis.get("bom").is_none());
+        let questions = api::questions(&analysis, &given).unwrap();
+        assert!(questions.iter().all(|q| !q.id.starts_with("bom.")));
+        let complete = rules::with_all_defaults(&analysis, &given).unwrap();
+        assert!(complete.keys().all(|key| !key.starts_with("bom.")));
+        // `--bom` is refused as on a single part: there is nothing to accept.
+        let mut intent = api::apply(&analysis, &given, true).unwrap();
+        let refused = bom::accept_suggestions(&analysis, &given, &mut intent).unwrap_err();
+        assert!(refused.starts_with("bom_no_assembly: "), "{refused}");
+        assert!(refused.contains("no assembly structure"), "{refused}");
+        jobs.push((
+            api::apply(&analysis, &given, true).unwrap(),
+            Some(given.clone()),
+        ));
+        // A stale answer from before this fix is refused by the writer, not a panic.
+        let mut answers = given.clone();
+        answers.insert("bom.make_buy".into(), json!("made"));
+        stale.push((
+            api::apply(&analysis, &answers, true).unwrap(),
+            Some(answers),
+        ));
+    }
+    let bytes = common::whole_intent::write_bytes(f.bytes().as_ref().clone(), &jobs)
+        .unwrap()
+        .0;
+    assert!(!String::from_utf8_lossy(&bytes).contains(bom::PROPERTY));
+    let refused = common::whole_intent::write_bytes(f.bytes().as_ref().clone(), &stale)
+        .err()
+        .unwrap()
+        .to_string();
+    // The same code, wherever the writer's error is wrapped.
+    assert!(
+        refused.contains("bom_no_assembly: BOM writing requires an assembly product definition"),
+        "{refused}"
+    );
+
+    // No regression: an assembly the BOM is written into still asks it of every part.
+    let f = fixture();
+    for p in f.load_all().unwrap() {
+        let analysis = api::analyse_reporting_in(&f, &p).unwrap().0;
+        let questions = api::questions(&analysis, &Map::new()).unwrap();
+        assert!(questions.iter().any(|q| q.id == "bom.make_buy"));
+    }
+}
+
+/// The BOM questions' attention, prompts and proposals (#149 follow-on).
+fn bom_questions(analysis: &Value) -> Vec<rules::Question> {
+    api::questions(analysis, &Map::new())
+        .unwrap()
+        .into_iter()
+        .filter(|q| q.id.starts_with("bom."))
+        .collect()
+}
+
+#[test]
+fn bom_questions_are_routine_with_their_proposal_as_the_reason() {
+    let f = fixture();
+    // A made part: its name is no standard part. Its part number is the file's, so not asked.
+    let plate = api::analyse_reporting_in(&f, &f.load(Some(0)).unwrap())
+        .unwrap()
+        .0;
+    let qs = bom_questions(&plate);
+    let ids: Vec<_> = qs.iter().map(|q| q.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "bom.make_buy",
+            "bom.description",
+            "bom.revision",
+            "bom.optional"
+        ]
+    );
+    for q in &qs {
+        assert_eq!(q.attention, "routine", "{}", q.id);
+        assert!(q.default.is_none(), "{}", q.id);
+        assert_eq!(q.why, "Shown in the drawing's parts list.");
+        assert_eq!(q.to_dict()["optional"], true);
+    }
+    let prompts: Vec<_> = qs.iter().map(|q| q.prompt.as_str()).collect();
+    assert_eq!(
+        prompts,
+        [
+            "Made or bought?",
+            "Description",
+            "Revision",
+            "Optional item?"
+        ]
+    );
+    assert_eq!(qs[0].suggestions, [json!("made")]);
+    assert_eq!(qs[0].reason, "Proposed: made (it isn't a standard part)");
+    assert_eq!(qs[1].suggestions, [json!("plate")]);
+    assert!(qs[2].suggestions.is_empty());
+    assert_eq!(qs[3].suggestions, [json!("no")]);
+    // No BOM field is written by accepting defaults.
+    let merged = rules::with_all_defaults(&plate, &Map::new()).unwrap();
+    assert!(merged.keys().all(|k| !k.starts_with("bom.")));
+
+    // A standard bolt: proposed bought, still routine.
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bom/gramil.step.gz");
+    let gramil = part::File::read(&path).unwrap();
+    let bolt = gramil
+        .parts()
+        .iter()
+        .position(|p| p.name == "pan-head screw M2x6")
+        .unwrap();
+    let screw = api::analyse_reporting_in(&gramil, &gramil.load(Some(bolt)).unwrap())
+        .unwrap()
+        .0;
+    let qs = bom_questions(&screw);
+    assert!(qs.iter().all(|q| q.attention == "routine"));
+    assert_eq!(qs[0].suggestions, [json!("bought")]);
+    assert_eq!(qs[0].reason, "Proposed: bought (a standard screw)");
+    // A project part number.
+    let shaft = gramil
+        .parts()
+        .iter()
+        .position(|p| p.name == "GRM-02 shaft")
+        .unwrap();
+    let shaft = api::analyse_reporting_in(&gramil, &gramil.load(Some(shaft)).unwrap())
+        .unwrap()
+        .0;
+    assert_eq!(
+        bom_questions(&shaft)[0].reason,
+        "Proposed: made (the name carries a part number)"
+    );
+
+    // The one check: a standard-hardware name on a part recognised with machined pockets.
+    // Synthesised from a pocketed part's own analysis given the BOM row of a "hex bolt".
+    let pocketed = part::File::read(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/parts/default_datum_a_takes_every_coplanar_face.step"),
+    )
+    .unwrap();
+    let mut conflict = api::analyse(&pocketed.load(None).unwrap()).unwrap();
+    assert!(
+        conflict["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["family"] == "pockets")
+    );
+    let mut row = plate["bom"].clone();
+    row["name"]["value"] = json!("hex bolt");
+    row["make_buy"]["value"] = json!("bought");
+    conflict["bom"] = row;
+    let qs = bom_questions(&conflict);
+    let checks: Vec<_> = qs.iter().filter(|q| q.attention == "check").collect();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].id, "bom.make_buy");
+    assert_eq!(checks[0].suggestions, [json!("made")]);
+    assert_eq!(
+        checks[0].reason,
+        "Its name says bolt, but it has machined pockets: made to your drawing, or bought?"
+    );
+}
+
+/// Change only the fingerprint version in each BOM history entry.
+fn aged(bytes: Vec<u8>, entries: usize, version: u8) -> part::File {
+    let text = String::from_utf8(bytes).unwrap();
+    let current = quiddity::correspondence::FINGERPRINT_VERSION;
+    assert_eq!(text.matches(current).count(), entries);
+    file(
+        text.replace(current, &format!("quiddity-rust/fingerprint/{version}"))
+            .into_bytes(),
+    )
+}
+#[test]
+fn a_history_fingerprinted_before_quiddity_0_5_keeps_its_numbers() {
+    let old = aged(write(&fixture(), &answers()), 2, 3);
+    let rows = bom::read_bytes(write(&old, &answers())).unwrap();
+    assert_eq!(rows[0].item_number.value, 1);
+    assert_eq!(rows[1].item_number.value, 2);
+    assert_eq!(rows[0].description.value, "Mounting plate");
+    assert_eq!(rows[1].description.value, "Locating pin");
+}
+
+#[test]
+fn a_history_with_version_4_fingerprints_keeps_its_numbers() {
+    let old = aged(write(&fixture(), &answers()), 2, 4);
+    assert_eq!(item_numbers(write(&old, &answers())), [json!(1), json!(2)]);
+}
+
+/// `new` with `old`'s BOM carried onto it (ADR P11: `carry`, where `diff`'s answers carried it
+/// before 0.3.0).
+fn carried(old: &part::File, new: &part::File) -> part::File {
+    let outcome = carry::carry(old, new).unwrap();
+    assert!(outcome.report.bom_carried, "{:#?}", outcome.report);
+    file(outcome.bytes.unwrap())
+}
+
+#[test]
+fn adding_removing_and_readding_retires_numbers_with_geometric_identity() {
+    let first = file(write(&fixture(), &answers()));
+    let expanded = added(&fixture());
+    assert_eq!(expanded.definitions().len(), 3);
+    let mut given = answers();
+    given.push(json!({"bom.make_buy":"made"}).as_object().unwrap().clone());
+    let grown = file(write(&carried(&first, &expanded), &given));
+    assert_eq!(
+        item_numbers(grown.bytes().as_ref().clone()),
+        [json!(1), json!(2), json!(3)]
+    );
+    let shrunk = removed(&expanded, 0);
+    assert_eq!(shrunk.definitions().len(), 2);
+    // Stripping an old leaf's shape changes which indexes are loaded, not identities.
+    let surviving = given[1..].to_vec();
+    let shrunk_written = file(write(&carried(&grown, &shrunk), &surviving));
+    assert_eq!(
+        item_numbers(shrunk_written.bytes().as_ref().clone()),
+        [json!(2), json!(3)]
+    );
+    // added() clones the first surviving shape: this new part is a pin, not the removed
+    // plate. Old answers bound to the plate's geometry are refused on it; keep the evidence.
+    let restored = added(&shrunk);
+    let old_plate = grown.load(Some(0)).unwrap();
+    let new_pin = restored.load(Some(2)).unwrap();
+    assert_ne!(old_plate.binding.face_count, new_pin.binding.face_count);
+    assert_eq!(
+        resume::fingerprint(&new_pin).unwrap(),
+        resume::fingerprint(&restored.load(Some(0)).unwrap()).unwrap()
+    );
+    let mut plate_answers = given[0].clone();
+    plate_answers.insert(
+        "_specify".into(),
+        json!({"evidence": resume::evidence(&old_plate).unwrap()}),
+    );
+    let stale = writer::write_bytes(
+        &new_pin,
+        &rules::Intent::new(serde_json::to_value(&new_pin.binding).unwrap()),
+        Some(&plate_answers),
+    )
+    .unwrap_err();
+    assert!(stale.to_string().contains("stale answers"), "{stale}");
+    // The removed plate's number stays retired: the restored part takes the next one.
+    let mut a = surviving;
+    a.push(json!({"bom.make_buy":"made"}).as_object().unwrap().clone());
+    assert_eq!(
+        item_numbers(write(&carried(&shrunk_written, &restored), &a)),
+        [json!(2), json!(3), json!(4)]
+    );
+}
+
+#[test]
+fn revision_transport_retains_history_without_entity_ids() {
+    let first = file(write(&fixture(), &answers()));
+    let revised = carried(&first, &fixture());
+    assert_eq!(bom::read(&revised).unwrap()[0].item_number.value, 1);
+    assert_eq!(
+        bom::read_bytes(write(&revised, &answers())).unwrap()[0]
+            .item_number
+            .value,
+        1
+    );
+}
+
+#[test]
+fn entity_renumbering_and_part_reordering_do_not_establish_identity() {
+    let original = fixture();
+    let numbered = file(write(&original, &answers()));
+    let doc = Document::parse(original.bytes().as_ref().clone()).unwrap();
+    let source = String::from_utf8(original.bytes().as_ref().clone()).unwrap();
+    let renumbered = regex::Regex::new(r"#(\d+)")
+        .unwrap()
+        .replace_all(&source, |c: &regex::Captures| {
+            format!("#{}", doc.max_id() + 1 - c[1].parse::<u64>().unwrap())
+        });
+    let reordered = file(renumbered.as_bytes().to_vec());
+    let revised = carried(&numbered, &reordered);
+    let a: Vec<_> = revised
+        .load_all()
+        .unwrap()
+        .iter()
+        .map(|p| answers()[if p.name == "plate" { 0 } else { 1 }].clone())
+        .collect();
+    for rows in [
+        bom::read(&revised).unwrap(),
+        bom::read_bytes(write(&revised, &a)).unwrap(),
+    ] {
+        for row in rows {
+            assert_eq!(
+                row.item_number.value,
+                if row.name.value == "plate" { 1 } else { 2 }
+            );
+        }
+    }
+}
+
+#[test]
+fn an_assembly_with_every_part_renamed_keeps_bom_answers_and_numbers() {
+    let source = fixture();
+    let old = file(write(&source, &answers()));
+    let new = carried(&old, &renamed(&source));
+    let a: Vec<_> = new
+        .parts()
+        .iter()
+        .map(|_| {
+            json!({"bom.stock": "from stock"})
+                .as_object()
+                .unwrap()
+                .clone()
+        })
+        .collect();
+    let rows = bom::read_bytes(write(&new, &a)).unwrap();
+    assert_eq!(rows[0].item_number.value, 1);
+    assert_eq!(rows[1].item_number.value, 2);
+    assert_eq!(rows[0].description.value, "Mounting plate");
+    assert_eq!(rows[1].description.value, "Locating pin");
+    assert_eq!(rows[0].material.value, "brass");
+    assert_eq!(rows[0].stock.value, "from stock");
+    let report = carry::carry(&old, &renamed(&source)).unwrap().report;
+    assert!(report.bom_numbers_carried);
+    assert!(
+        report
+            .markdown()
+            .contains("item numbers with the old BOM history")
+    );
+}
+
+#[test]
+fn a_part_removed_from_an_old_history_keeps_its_number_retired() {
+    let first = file(write(&fixture(), &answers()));
+    let expanded = added(&fixture());
+    let mut given = answers();
+    given.push(json!({"bom.make_buy":"made"}).as_object().unwrap().clone());
+    // Two history records, each of three entries: the carry's, then the write's.
+    let grown = aged(write(&carried(&first, &expanded), &given), 6, 3);
+    assert_eq!(
+        item_numbers(grown.bytes().as_ref().clone()),
+        [json!(1), json!(2), json!(3)]
+    );
+    let shrunk = removed(&expanded, 0);
+    let surviving = given[1..].to_vec();
+    let shrunk_written = file(write(&carried(&grown, &shrunk), &surviving));
+    assert_eq!(
+        item_numbers(shrunk_written.bytes().as_ref().clone()),
+        [json!(2), json!(3)]
+    );
+    // The removed plate's number stays retired: a part added now takes the next one.
+    let restored = added(&shrunk);
+    let mut a = surviving;
+    a.push(json!({"bom.make_buy":"made"}).as_object().unwrap().clone());
+    assert_eq!(
+        item_numbers(write(&carried(&shrunk_written, &restored), &a)),
+        [json!(2), json!(3), json!(4)]
+    );
+}
+
+#[test]
+fn a_removed_assembly_part_reports_every_stated_characteristic() {
+    let source = added(&fixture());
+    let parts = source.load_all().unwrap();
+    let index = parts.iter().position(|p| p.name == "plate").unwrap();
+    let edits = specify_pmi::edits::parse_value(json!({
+        "accept_suggestions": ["hole.function:holes:11"]
+    }))
+    .unwrap();
+    let old = file(writer::apply::apply(&parts[index], &edits).unwrap().bytes);
+    let old_part = old.load(Some(index)).unwrap();
+    let characteristics = specify_pmi::characteristics::read(&old_part).unwrap();
+    assert!(!characteristics.is_empty());
+    let outcome = carry::carry(&old, &removed(&source, index)).unwrap();
+    let report = outcome.report;
+    carry_values::numbered_requirements_are_in_output_or_reported(
+        &old,
+        &file(outcome.bytes.unwrap()),
+        &json!(report),
+    );
+    assert!(report.written, "{:?}", report.refused);
+    for characteristic in characteristics {
+        let number = format!("#{}", characteristic.number);
+        assert!(
+            report.not_carried.iter().any(|n| {
+                n.part.as_deref() == Some(old_part.name.as_str())
+                    && n.number.as_deref() == Some(number.as_str())
+            }),
+            "{number} on {} is missing from not_carried",
+            old_part.name
+        );
+    }
+}
+
+#[test]
+fn renamed_parts_of_an_old_history_keep_their_numbers() {
+    let source = fixture();
+    let old = aged(write(&source, &answers()), 2, 3);
+    let rows = bom::read(&carried(&old, &renamed(&source))).unwrap();
+    assert_eq!(rows[0].item_number.value, 1);
+    assert_eq!(rows[1].item_number.value, 2);
+    assert_eq!(rows[0].description.value, "Mounting plate");
+    assert_eq!(rows[1].description.value, "Locating pin");
+}
+
+fn removed(source: &part::File, part: usize) -> part::File {
+    let doc = Document::parse(source.bytes().as_ref().clone()).unwrap();
+    let shape = source.definitions()[part].shape;
+    let mut edit = Edit::new();
+    for id in doc.ids() {
+        if attrs(&doc, id, "SHAPE_DEFINITION_REPRESENTATION")
+            .is_some_and(|a| a[0] == A::EntityRef(shape))
+        {
+            edit.remove(id);
+        }
+    }
+    file(doc.apply(&edit).unwrap().bytes)
+}
+
+/// `source` with the plate and the pin renamed.
+fn renamed(source: &part::File) -> part::File {
+    let doc = Document::parse(source.bytes().as_ref().clone()).unwrap();
+    let mut edit = Edit::new();
+    for id in doc.ids() {
+        if let Some(mut a) = attrs(&doc, id, "PRODUCT")
+            && matches!(a.get(1), Some(A::String(s)) if s == "plate" || s == "pin")
+        {
+            let A::String(name) = &a[1] else { panic!() };
+            a[1] = A::String(format!("renamed {name}"));
+            edit.replace(id, p21::simple("PRODUCT", a));
+        }
+        if let Some(mut a) = attrs(&doc, id, "NEXT_ASSEMBLY_USAGE_OCCURRENCE")
+            && matches!(a.get(1), Some(A::String(s)) if s == "plate" || s == "pin")
+        {
+            let A::String(name) = &a[1] else { panic!() };
+            a[1] = A::String(format!("renamed {name}"));
+            edit.replace(id, p21::simple("NEXT_ASSEMBLY_USAGE_OCCURRENCE", a));
+        }
+    }
+    file(doc.apply(&edit).unwrap().bytes)
+}
+
+fn item_numbers(bytes: Vec<u8>) -> Vec<Value> {
+    bom::read_bytes(bytes)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.item_number.value)
+        .collect()
+}
+
+/// Every entity's record text, by id.
+fn records(bytes: &[u8]) -> std::collections::BTreeMap<u64, String> {
+    let doc = Document::parse(bytes.to_vec()).unwrap();
+    doc.ids()
+        .map(|id| {
+            let span = doc.span(id).unwrap();
+            (id, String::from_utf8_lossy(&doc.bytes()[span]).into_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn a_new_assembly_states_its_own_bom_values_and_they_stand() {
+    // NEW: the renamed assembly, its plate described by its own BOM; its pin states nothing.
+    let source = fixture();
+    let old = file(write(&source, &answers()));
+    let own = vec![
+        json!({"bom.description": "Base plate, revised", "bom.make_buy": "made"})
+            .as_object()
+            .unwrap()
+            .clone(),
+        Map::new(),
+    ];
+    let new = file(write(&renamed(&source), &own));
+    let new_rows = bom::read(&new).unwrap();
+    let outcome = carry::carry(&old, &new).unwrap();
+    let report = &outcome.report;
+    let bytes = outcome.bytes.clone().unwrap();
+    // Untouched entities keep their bytes: the carry only appends.
+    let (before, after) = (records(new.bytes().as_ref()), records(&bytes));
+    for (id, text) in &before {
+        assert_eq!(after.get(id), Some(text), "#{id} of the new file changed");
+    }
+    let rows = bom::read_bytes(bytes).unwrap();
+    // The plate's own description and item number stand; the difference is listed as kept.
+    assert_eq!(rows[0].description.value, "Base plate, revised");
+    assert_eq!(rows[0].item_number.value, new_rows[0].item_number.value);
+    let kept = report
+        .kept
+        .iter()
+        .find(|k| k.new.ends_with("bom.description") && k.new.contains("plate"))
+        .unwrap_or_else(|| panic!("{report:#?}"));
+    assert_eq!(kept.old_value, "Mounting plate");
+    assert_eq!(kept.new_value, "Base plate, revised");
+    // The pin states none of its own: the old pin's answers carry.
+    assert_eq!(rows[1].description.value, "Locating pin");
+    assert!(
+        report
+            .carried
+            .iter()
+            .any(|c| c.new.ends_with("bom.description") && c.value == "Locating pin"),
+        "{report:#?}"
+    );
+    // The new file numbers its own items: its numbering stands.
+    assert!(report.bom_carried && !report.bom_numbers_carried);
+    assert!(
+        report
+            .markdown()
+            .contains("the new file's own item numbers stand"),
+        "{}",
+        report.markdown()
+    );
+}
+
+#[test]
+fn an_assembly_parts_own_pmi_is_carried_or_reported_with_its_part() {
+    // The plate of the old assembly with a flatness on a face no datum is on (PMI on no
+    // feature-and-kind): copied as the file states it (#409), on its part; anything else the
+    // part states on no feature-and-kind is reported, with its part.
+    let source = fixture();
+    let parts = source.load_all().unwrap();
+    let intents: Vec<_> = parts
+        .iter()
+        .enumerate()
+        .map(|(k, p)| {
+            let mut i = rules::Intent::new(serde_json::to_value(&p.binding).unwrap());
+            if k == 0 {
+                i.requirements.push(
+                    json!({"kind": "flatness", "faces": [0], "tolerance": 0.05})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                );
+            }
+            i
+        })
+        .collect();
+    let a = answers();
+    let jobs: Vec<_> = parts
+        .iter()
+        .zip(&intents)
+        .zip(&a)
+        .map(|((p, i), a)| (p, i, Some(a)))
+        .collect();
+    let old = file(writer::write_parts_bytes(&jobs).unwrap().0);
+    let outcome = carry::carry(&old, &renamed(&source)).unwrap();
+    let report = &outcome.report;
+    let mut expected = 0;
+    for part in old.load_all().unwrap() {
+        let table = api::analyse(&part).unwrap()["table"].clone();
+        for item in table["file_pmi"].as_array().unwrap() {
+            expected += 1;
+            if item["type"] == "Flatness" {
+                assert!(
+                    report
+                        .carried
+                        .iter()
+                        .any(|c| c.stated.as_ref() == Some(&item["text"])),
+                    "{item} of {} not carried: {}",
+                    part.name,
+                    report.markdown()
+                );
+                assert!(
+                    report.markdown().contains("renamed plate: extra.carried-1"),
+                    "{}",
+                    report.markdown()
+                );
+                continue;
+            }
+            assert!(
+                report
+                    .not_carried
+                    .iter()
+                    .any(|n| n.part.as_deref() == Some(part.name.as_str())
+                        && n.number.as_deref() == item["number"].as_str()
+                        && n.kind == item["kind"].as_str().unwrap()),
+                "{item} of {} not reported: {:#?}",
+                part.name,
+                report.not_carried
+            );
+        }
+        for row in table["rows"].as_array().unwrap() {
+            let id = row["id"].as_str().unwrap();
+            // BOM properties are carried separately from this part's PMI.
+            if row["state"] == "stated" && id != "part.material" && !id.starts_with("bom.") {
+                assert!(
+                    report
+                        .not_carried
+                        .iter()
+                        .any(|n| n.id.as_deref() == Some(id)
+                            && n.part.as_deref() == Some(part.name.as_str())),
+                    "{row}"
+                );
+            }
+        }
+    }
+    assert!(
+        expected > 0,
+        "the old plate states PMI on no feature-and-kind"
+    );
+    // Written on the plate's face 0, as the old plate states it.
+    let out = file(outcome.bytes.clone().expect("written"));
+    let plate = &out.load_all().unwrap()[0];
+    let existing = api::analyse(plate).unwrap()["existing"].clone();
+    assert!(
+        existing
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "Flatness" && e["text"] == "⏥ 0.05" && e["faces"] == json!([0])),
+        "{existing:#}"
+    );
 }
